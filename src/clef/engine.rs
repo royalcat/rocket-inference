@@ -24,7 +24,7 @@
 //! and the combine. Correctness never depends on it: consumers discard items that are not
 //! in the layer's hit set and items of earlier layers.
 
-use super::attn::causal_gqa;
+use super::attn::causal_gqa_at;
 use super::int8::{emu_matmul_gw, f16_scales_to_f32, quantize_rows};
 use super::math::matmul_nt;
 use super::model::{
@@ -885,7 +885,7 @@ pub fn engine_layer_forward(
     rope: &Rope,
     threads: usize,
 ) -> Result<LayerOut> {
-    engine_layer_forward_multi(cfg, w, eng, layer, x, &[s], rope, threads)
+    engine_layer_forward_multi(cfg, w, eng, layer, x, &[s], rope, threads, None, 0, None)
 }
 
 /// [`engine_layer_forward`] over several records whose rows are concatenated in `x`
@@ -894,6 +894,14 @@ pub fn engine_layer_forward(
 /// record), the causal scores and the router run per record, so no record attends to
 /// another; ONE `moe_add` buckets the rows of every record per expert, so each expert
 /// of the layer is read and run once. `rope` must cover the longest record.
+///
+/// With `prefix` set (a disk cache hit), `x` holds only each record's SUFFIX rows and
+/// `pos0` is their absolute start position; the attention reads the cached post-RoPE
+/// K/V first and combines them with the suffix's K/V before calling the blocked GQA
+/// kernel. The projections/router/MoE still run on the suffix rows only (the int8
+/// matmuls are row-exact). `capture`, when present, stores record 0's post-RoPE prefix
+/// K/V after this layer; it is only used on a cold pass (`pos0 = 0`). With `prefix =
+/// None`, `pos0 = 0` and `capture = None` this is bit-identical to the old engine path.
 #[allow(clippy::too_many_arguments)]
 pub fn engine_layer_forward_multi(
     cfg: &TextConfig,
@@ -904,11 +912,15 @@ pub fn engine_layer_forward_multi(
     lens: &[usize],
     rope: &dyn RopeSource,
     threads: usize,
+    prefix: Option<super::model::PrefixKv<'_>>,
+    pos0: usize,
+    capture: Option<&mut super::cache::Capture>,
 ) -> Result<LayerOut> {
     let (h, nh, nkv, d) = (cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim);
+    let kvw = nkv * d;
     let s: usize = lens.iter().sum();
     assert_eq!(x.len(), s * h);
-    // reads of this layer's experts start before the attention
+    // reads of this layer's experts start before the attention (suffix rows only)
     eng.hint_layer(layer, s);
     let n = rms_norm(x, h, &w.input_norm, cfg.eps);
     let (mut q, mut k, v) = eng.qkv(layer, &n, s)?;
@@ -917,25 +929,56 @@ pub fn engine_layer_forward_multi(
     rms_norm_rows(&mut q, d, &w.q_norm, cfg.eps);
     rms_norm_rows(&mut k, d, &w.k_norm, cfg.eps);
     let mut ctx = Vec::with_capacity(s * nh * d);
+    // Combined (cached prefix + suffix) K/V, resized lazily and reused across records.
+    let (mut ck, mut cv) = (Vec::new(), Vec::new());
     let mut off = 0;
     for (ri, &sr) in lens.iter().enumerate() {
         let rope = rope.rope(ri);
         let (qr, kr) = (
             &mut q[off * nh * d..(off + sr) * nh * d],
-            &mut k[off * nkv * d..(off + sr) * nkv * d],
+            &mut k[off * kvw..(off + sr) * kvw],
         );
-        rope.apply(qr, sr, nh);
-        rope.apply(kr, sr, nkv);
-        ctx.extend(causal_gqa(
-            cfg,
-            qr,
-            kr,
-            &v[off * nkv * d..(off + sr) * nkv * d],
-            sr,
-        ));
+        rope.apply_at(qr, sr, nh, pos0);
+        rope.apply_at(kr, sr, nkv, pos0);
+        let vr = &v[off * kvw..(off + sr) * kvw];
+        let (keys, vals, abs0) = match &prefix {
+            Some(p) => {
+                let need = (p.rows + sr) * kvw;
+                if ck.len() < need {
+                    ck.resize(need, 0.0);
+                    cv.resize(need, 0.0);
+                }
+                ck[..p.rows * kvw].copy_from_slice(&p.k[..p.rows * kvw]);
+                cv[..p.rows * kvw].copy_from_slice(&p.v[..p.rows * kvw]);
+                ck[p.rows * kvw..need].copy_from_slice(&kr[..sr * kvw]);
+                cv[p.rows * kvw..need].copy_from_slice(&vr[..sr * kvw]);
+                (&ck[..need], &cv[..need], p.rows)
+            }
+            None => (&kr[..sr * kvw], &vr[..sr * kvw], 0),
+        };
+        ctx.extend(causal_gqa_at(cfg, qr, keys, vals, sr, abs0));
         off += sr;
     }
     eng.note(Phase::Attn, t.elapsed().as_secs_f64());
+    // Capture record 0's post-RoPE prefix K/V (the first `rows` rows of k/v belong to
+    // record 0). Cold passes only: a warm pass's k/v are suffix rows at pos0 > 0.
+    if let Some(cap) = capture {
+        let rows = cap.rows();
+        if rows > 0 {
+            let first = lens.first().copied().unwrap_or(0);
+            anyhow::ensure!(
+                pos0 == 0 && rows <= first,
+                "engine cache capture of {rows} prefix rows needs pos0=0 and a first \
+                 record with at least {rows} rows (pos0={pos0}, first={first})"
+            );
+            anyhow::ensure!(
+                k.len() >= rows * kvw && v.len() >= rows * kvw,
+                "engine cache capture of {rows} rows needs at least {} K/V values",
+                rows * kvw
+            );
+            cap.layer(layer, &k[..rows * kvw], &v[..rows * kvw])?;
+        }
+    }
     drop((q, k, v));
     let proj = eng.o_proj(layer, &ctx, s)?;
     drop(ctx);

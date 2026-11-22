@@ -783,8 +783,8 @@ pub struct Backbone {
     /// When set, attention projections and the MoE run through it (the NPU / emulated
     /// placements); `None` is the f32 CPU path.
     engine: Option<Box<dyn super::engine::LayerEngine>>,
-    /// Optional disk-backed prefix K/V cache. Only the f32 CPU path uses it: whenever
-    /// `engine` is set the cache is bypassed entirely (no hit, no capture).
+    /// Optional disk-backed prefix K/V cache. Used by both the plain f32 CPU path and
+    /// the engine placements (the engine computes only the suffix rows on a hit).
     cache: Option<cache::KvCache>,
 }
 
@@ -845,8 +845,8 @@ impl Backbone {
         self.engine = Some(engine);
     }
 
-    /// Install a disk-backed prefix K/V cache. Only the plain f32 CPU path uses it;
-    /// setting an engine afterwards leaves the cache installed but bypassed.
+    /// Install a disk-backed prefix K/V cache. It is used by the plain f32 CPU path
+    /// and by the engine placements alike; a media record never hits or captures.
     pub fn set_kv_cache(&mut self, cache: cache::KvCache) {
         self.cache = Some(cache);
     }
@@ -915,14 +915,11 @@ impl Backbone {
     }
 
     /// One record through the thinker, using the prefix K/V cache when one is installed
-    /// and the plain CPU path is active. Cached records are text-only (media is never
-    /// cached); a cache failure is logged and the uncached path runs instead. The tapped
-    /// entry points stay uncached so per-layer diagnostics see every layer.
+    /// (on either placement: plain CPU or engine). Cached records are text-only (media
+    /// is never cached); a cache failure is logged and the uncached path runs instead.
+    /// The tapped entry points stay uncached so per-layer diagnostics see every layer.
     pub fn forward_record(&self, record: RecordRef<'_>, opts: &ForwardOpts) -> Result<BackboneOut> {
-        let usable = self.engine.is_none()
-            && self.cache.is_some()
-            && record.media.is_none()
-            && !record.ids.is_empty();
+        let usable = self.cache.is_some() && record.media.is_none() && !record.ids.is_empty();
         if !usable {
             return self.forward_media_tapped(record.ids, record.media, opts, &mut |_| {});
         }
@@ -1077,7 +1074,7 @@ impl Backbone {
                 outs[i].is_none()
             })
             .collect();
-        if self.cache.is_some() && self.engine.is_none() {
+        if self.cache.is_some() {
             return self.forward_batch_cached(
                 records,
                 &live,
@@ -1171,6 +1168,9 @@ impl Backbone {
                     &lens,
                     ropes.as_ref(),
                     opts.threads,
+                    None,
+                    0,
+                    None,
                 );
                 match r {
                     Ok(o) => o,
@@ -1230,8 +1230,25 @@ impl Backbone {
     /// One cache-aware pass over `records`. `plan` owns the chunk's reader and capture;
     /// a warm pass (`prefix > 0`) computes only the suffix rows and reads the prefix's
     /// K/V and final hidden state from disk, a cold pass runs everything and writes the
-    /// shared prefix. Only called on the plain f32 CPU path with a cache installed.
+    /// shared prefix. Works on the plain f32 CPU path and on the engine placements
+    /// (where the engine computes only the suffix rows). An engine that started a pass
+    /// is torn down on any error, including a cache I/O error after the first layer.
     fn run_chunk(
+        &self,
+        records: &[RecordRef<'_>],
+        plan: &mut ChunkPlan,
+        opts: &ForwardOpts,
+    ) -> Result<Vec<BackboneOut>> {
+        let res = self.run_chunk_inner(records, plan, opts);
+        if res.is_err()
+            && let Some(eng) = &self.engine
+        {
+            eng.abort_request();
+        }
+        res
+    }
+
+    fn run_chunk_inner(
         &self,
         records: &[RecordRef<'_>],
         plan: &mut ChunkPlan,
@@ -1288,20 +1305,44 @@ impl Backbone {
                 v: &pv,
                 rows: p,
             });
-            let w = self.weights.layer_weights(l)?;
-            let out = layer_forward_multi(
-                cfg,
-                &w,
-                self.weights.experts(),
-                l,
-                &x,
-                &lens,
-                ropes.as_ref(),
-                opts.threads,
-                prefix,
-                p,
-                plan.capture.as_mut().map(|c| &mut *c),
-            )?;
+            let out = if let Some(eng) = &self.engine {
+                let w = self.weights.layer_small(l)?;
+                let r = super::engine::engine_layer_forward_multi(
+                    cfg,
+                    &w,
+                    eng.as_ref(),
+                    l,
+                    &x,
+                    &lens,
+                    ropes.as_ref(),
+                    opts.threads,
+                    prefix,
+                    p,
+                    plan.capture.as_mut().map(|c| &mut *c),
+                );
+                match r {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eng.abort_request();
+                        return Err(e);
+                    }
+                }
+            } else {
+                let w = self.weights.layer_weights(l)?;
+                layer_forward_multi(
+                    cfg,
+                    &w,
+                    self.weights.experts(),
+                    l,
+                    &x,
+                    &lens,
+                    ropes.as_ref(),
+                    opts.threads,
+                    prefix,
+                    p,
+                    plan.capture.as_mut().map(|c| &mut *c),
+                )?
+            };
             x = out.hidden;
             if any_media && l < super::media::DEEPSTACK_LAYERS {
                 let mut off = 0;
@@ -1316,6 +1357,9 @@ impl Backbone {
             if opts.release_pages {
                 self.weights.release();
             }
+        }
+        if let Some(eng) = &self.engine {
+            eng.finish_request(lens.iter().sum());
         }
         // Write the captured prefix's final hidden rows (record 0's first `rows` rows).
         // The cache stores the last layer's output; the final RMSNorm is per row.

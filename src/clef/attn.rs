@@ -58,13 +58,38 @@ pub(crate) unsafe fn gemm_strided(
     }
 }
 
-/// Causal GQA attention. `q [s, heads*d]`, `k`/`v [s, kv*d]` -> context `[s, heads*d]`
-/// (`q head h` reads `kv head h / (heads / kv)`).
+/// [`causal_gqa_at`] with the queries starting at absolute position 0.
 pub fn causal_gqa(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -> Vec<f32> {
+    causal_gqa_at(cfg, q, k, v, s, 0)
+}
+
+/// Causal GQA attention with a cached prefix. `q` holds the `s` NEW rows
+/// `[s, heads*d]`; `k`/`v` hold the COMBINED prefix+suffix rows
+/// `[(pos0 + s), kv_heads*head_dim]` (prefix first, suffix after), and `pos0`
+/// is the prefix row count / absolute position of the suffix's first row.
+/// Output is the context of the `s` new rows, `[s, heads*d]`
+/// (`q head h` reads `kv head h / (heads / kv)`).
+///
+/// The math is the same blocked kernel as [`causal_gqa`], with absolute query
+/// positions `abs0 = pos0 + q0`: a row `i` of a query block may see keys
+/// `[0, abs0 + i + 1)`. When `pos0` is a multiple of [`QB`] the query blocks of
+/// the suffix align with those of a full `[pos0 + s]`-row pass, so the score
+/// GEMMs have the same `m`, `n`, `k` and operands and the result is bit-identical
+/// to the tail of `causal_gqa` over the full sequence (the cache's block size is
+/// 128 for exactly this reason). A non-aligned `pos0` is still correct, but its
+/// GEMM blocking differs and only float-band equality should be expected.
+pub fn causal_gqa_at(
+    cfg: &TextConfig,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    s: usize,
+    pos0: usize,
+) -> Vec<f32> {
     let (nh, nkv, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
-    assert_eq!(q.len(), s * nh * d);
-    assert_eq!(k.len(), s * nkv * d);
-    assert_eq!(v.len(), s * nkv * d);
+    assert_eq!(q.len(), s * nh * d, "causal_gqa_at: q length");
+    assert_eq!(k.len(), (pos0 + s) * nkv * d, "causal_gqa_at: k length");
+    assert_eq!(v.len(), (pos0 + s) * nkv * d, "causal_gqa_at: v length");
     let rep = nh / nkv;
     let scale = 1.0 / (d as f32).sqrt();
     let nblocks = s.div_ceil(QB);
@@ -74,9 +99,10 @@ pub fn causal_gqa(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -
     let parts: Vec<Vec<f32>> = tasks
         .par_iter()
         .map(|&(b, h)| {
-            let q0 = b * QB;
+            let q0 = b * QB; // relative to q (the suffix)
+            let abs0 = pos0 + q0;
             let bq = QB.min(s - q0);
-            let keys = q0 + bq; // keys [0, keys) are visible to some row of the block
+            let keys = abs0 + bq; // absolute keys [0, keys) visible to some row of the block
             let g = h / rep;
             let mut sc = vec![0f32; bq * keys];
             // SAFETY: q rows q0.. at head h, k rows 0..keys at kv head g are in range;
@@ -97,7 +123,7 @@ pub fn causal_gqa(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -
                 );
             }
             for (i, row) in sc.chunks_mut(keys).enumerate() {
-                let lim = q0 + i + 1; // visible keys: [0, lim)
+                let lim = abs0 + i + 1; // visible keys: [0, lim)
                 let max = row[..lim].iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
                 let mut sum = 0f32;
                 for x in &mut row[..lim] {
@@ -132,7 +158,7 @@ pub fn causal_gqa(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -
         .collect();
     let mut out = vec![0f32; s * nh * d];
     for (&(b, h), ctx) in tasks.iter().zip(&parts) {
-        let q0 = b * QB;
+        let q0 = b * QB; // relative output row
         for (i, row) in ctx.chunks(d).enumerate() {
             out[((q0 + i) * nh + h) * d..][..d].copy_from_slice(row);
         }
@@ -189,6 +215,62 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn prefixed_attention_matches_the_tail_of_a_full_pass_bit_for_bit() {
+        let c = cfg();
+        let qw = c.heads * c.head_dim;
+        let kvw = c.kv_heads * c.head_dim;
+        // p is a whole number of QB blocks (128) so the query blocks align; s is
+        // deliberately ragged so the last block exercises the bq < QB path.
+        for (p, s) in [(128usize, 37usize), (256, 1), (256, 129), (128, 300)] {
+            let total = p + s;
+            let mut seed = (p * 1000 + s) as u64 + 1;
+            let mut r = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+            };
+            let q: Vec<f32> = (0..total * qw).map(|_| r()).collect();
+            let k: Vec<f32> = (0..total * kvw).map(|_| r()).collect();
+            let v: Vec<f32> = (0..total * kvw).map(|_| r()).collect();
+            let want = causal_gqa(&c, &q, &k, &v, total);
+            let got = causal_gqa_at(&c, &q[p * qw..], &k, &v, s, p);
+            assert_eq!(got.len(), s * qw);
+            for (i, (a, b)) in got.iter().zip(&want[p * qw..]).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "p={p} s={s}: suffix value {i} differs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn causal_gqa_at_with_no_prefix_is_causal_gqa() {
+        let c = cfg();
+        let s = 300usize;
+        let qw = c.heads * c.head_dim;
+        let kvw = c.kv_heads * c.head_dim;
+        let mut seed = 99u64;
+        let mut r = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let q: Vec<f32> = (0..s * qw).map(|_| r()).collect();
+        let k: Vec<f32> = (0..s * kvw).map(|_| r()).collect();
+        let v: Vec<f32> = (0..s * kvw).map(|_| r()).collect();
+        let want = causal_gqa(&c, &q, &k, &v, s);
+        let got = causal_gqa_at(&c, &q, &k, &v, s, 0);
+        assert_eq!(
+            got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

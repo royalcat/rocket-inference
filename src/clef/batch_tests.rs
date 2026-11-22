@@ -901,28 +901,209 @@ fn records_without_a_capturable_state_prefix_capture_nothing() {
     assert_eq!(bb.kv_cache().unwrap().match_len(&zero).blocks, 0);
 }
 
+/// Worst `max|d|/peak` over a row range, for reporting the measured engine band.
+fn worst_band(
+    want: &super::model::BackboneOut,
+    got: &super::model::BackboneOut,
+    rows: usize,
+    from: usize,
+    to: usize,
+) -> f32 {
+    let h = want.final_hidden.len() / rows;
+    let mut worst = 0f32;
+    for row in from..to {
+        for (a, b) in [
+            (&want.final_hidden, &got.final_hidden),
+            (&want.final_normed, &got.final_normed),
+        ] {
+            let a = &a[row * h..(row + 1) * h];
+            let b = &b[row * h..(row + 1) * h];
+            let peak = a.iter().fold(0f32, |p, v| p.max(v.abs()));
+            let max = a.iter().zip(b).fold(0f32, |p, (x, y)| p.max((x - y).abs()));
+            worst = worst.max(max / peak);
+        }
+    }
+    worst
+}
+
 #[test]
-fn an_engine_bypasses_the_cache_entirely() {
+fn an_engine_uses_the_cache_and_matches_the_cold_pass() {
     let m = Arc::new(Mini::new());
     let (cache, _dir) = open_mini_cache(&m.cfg);
     let mut bb = emu_backbone(&m, 3);
-    bb.set_kv_cache(cache);
+    bb.set_kv_cache(cache.clone());
     let ids = record(71, 400);
     let rec = RecordRef {
         ids: &ids,
         media: None,
         state_end: 256,
     };
-    let want = emu_backbone(&m, 3).forward_record(rec, &opts()).unwrap();
-    let got = bb.forward_record(rec, &opts()).unwrap();
-    assert_eq!(bits(&got.final_normed), bits(&want.final_normed));
+    // A fresh cache-less engine over the same mini model is the reference.
+    let want = emu_backbone(&m, 3).forward(&ids, &opts()).unwrap();
+
+    let cold = bb.forward_record(rec, &opts()).unwrap();
+    assert_eq!(
+        cache.match_len(&ids).blocks,
+        2,
+        "cold pass captured two blocks"
+    );
+    // Capturing does not change the pass's own math.
+    assert_output_band(&want, &cold, 400, 0, 400, true);
+
+    let warm = bb.forward_record(rec, &opts()).unwrap();
+    // The prefix rows (K/V and final hidden) come straight from disk.
+    assert_output_band(&want, &warm, 400, 0, 256, true);
+    // The suffix is recomputed on 144 rows instead of 400. On the mini model every
+    // row (including the router/MoE path) still lands on exactly the same bits;
+    // report the measured band too so a real deviation can never be hidden.
+    let worst = worst_band(&want, &warm, 400, 256, 400);
+    eprintln!("engine warm-vs-cold suffix: worst max|d|/peak = {worst:.2e}");
+    assert_output_band(&want, &warm, 400, 256, 400, true);
+
     let refs = [rec];
     let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
+    assert_eq!(fwd.chunks.len(), 1);
+    assert_eq!(fwd.chunks[0].cached_rows, 256);
+    assert_eq!(fwd.chunks[0].computed_rows, 144);
+    assert!(
+        fwd.chunks[0].phases.is_some(),
+        "the engine's phases are reported on a cached pass"
+    );
+}
+
+#[test]
+fn a_cache_with_media_never_hits_or_captures_and_takes_the_uncached_media_path() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    // Same media-heavy shape as `media_records_batch_like_singles_and_media_changes_the_result`:
+    // one chunk holding two text records and two image records.
+    let recs = [record(11, 12), record(12, 20), record(13, 9), record(14, 5)];
+    let feats = [None, Some(media_for(20, 5)), Some(media_for(9, 6)), None];
+    let refs: Vec<RecordRef<'_>> = recs
+        .iter()
+        .zip(&feats)
+        .map(|(r, f)| RecordRef {
+            ids: r,
+            media: f.as_ref(),
+            state_end: r.len(),
+        })
+        .collect();
+
+    // A chunk with media disables capture in the planner, so nothing is written.
+    let plan = plan_next(&refs, &cache, 0);
+    assert_eq!(plan.prefix, 0);
+    assert!(plan.capture.is_none());
+    drop(plan);
+
+    for (name, mut bb, exact) in [
+        ("emu", emu_backbone(&m, 3), true),
+        ("cpu", cpu_backbone(&m), false),
+    ] {
+        bb.set_kv_cache(cache.clone());
+        let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
+        assert_eq!(fwd.chunks.len(), 1, "{name}");
+        assert!(
+            fwd.chunks.iter().all(|c| c.cached_rows == 0),
+            "{name}: a media chunk cannot hit the cache"
+        );
+
+        // Compare against a fresh, cache-less backbone running the same media singles.
+        for (i, r) in refs.iter().enumerate() {
+            let want = if exact {
+                emu_backbone(&m, 3)
+            } else {
+                cpu_backbone(&m)
+            }
+            .forward_media(r.ids, r.media, &opts())
+            .unwrap();
+            let got = fwd.outs[i].as_ref().unwrap();
+            if exact {
+                assert_output_band(&want, got, r.ids.len(), 0, r.ids.len(), true);
+            } else {
+                let worst = worst_band(&want, got, r.ids.len(), 0, r.ids.len());
+                eprintln!("{name} cached-path media record {i}: worst max|d|/peak = {worst:.2e}");
+                assert!(worst < 1e-4, "{name} record {i}: {worst}");
+            }
+        }
+        // Media features still take effect on the cache-aware runner.
+        let plain = bb.forward(refs[1].ids, &opts()).unwrap();
+        assert_ne!(
+            bits(&plain.final_normed),
+            bits(&fwd.outs[1].as_ref().unwrap().final_normed),
+            "{name}: media had no effect"
+        );
+
+        // A single media record with a cache installed falls back to forward_media_tapped.
+        let single = refs[1];
+        let got = bb.forward_record(single, &opts()).unwrap();
+        let want = if exact {
+            emu_backbone(&m, 3)
+        } else {
+            cpu_backbone(&m)
+        }
+        .forward_media(single.ids, single.media, &opts())
+        .unwrap();
+        assert_eq!(
+            bits(&got.final_normed),
+            bits(&want.final_normed),
+            "{name}: single media fallback"
+        );
+        assert_eq!(
+            bits(&got.final_hidden),
+            bits(&want.final_hidden),
+            "{name}: single media fallback hidden"
+        );
+
+        assert_eq!(
+            cache.match_len(&recs[0]).blocks,
+            0,
+            "{name}: nothing captured"
+        );
+        assert_eq!(
+            cache.match_len(&recs[1]).blocks,
+            0,
+            "{name}: nothing captured"
+        );
+    }
+}
+
+#[test]
+fn an_engine_cold_chunk_warms_the_next_chunk_of_the_same_batch() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    let mut bb = emu_backbone(&m, 3);
+    bb.set_kv_cache(cache);
+    let a = record(31, 400);
+    let mut b = record(32, 400);
+    b[..256].copy_from_slice(&a[..256]); // share exactly two blocks
+    let refs = [
+        RecordRef {
+            ids: &a,
+            media: None,
+            state_end: 256,
+        },
+        RecordRef {
+            ids: &b,
+            media: None,
+            state_end: 256,
+        },
+    ];
+    // 400 > 300: each record runs alone, so chunk 2 hits what chunk 1 captured.
+    let fwd = bb.forward_batch_media(&refs, &opts(), 300).unwrap();
+    assert_eq!(fwd.chunks.len(), 2);
     assert_eq!(fwd.chunks[0].cached_rows, 0);
     assert_eq!(fwd.chunks[0].computed_rows, 400);
-    assert_eq!(
-        bb.kv_cache().unwrap().match_len(&ids).blocks,
-        0,
-        "nothing captured"
-    );
+    assert_eq!(fwd.chunks[1].cached_rows, 256);
+    assert_eq!(fwd.chunks[1].computed_rows, 144);
+    assert!(fwd.chunks.iter().all(|c| c.phases.is_some()));
+
+    let plain = emu_backbone(&m, 3);
+    let want_a = plain.forward(&a, &opts()).unwrap();
+    let want_b = plain.forward(&b, &opts()).unwrap();
+    assert_output_band(&want_a, fwd.outs[0].as_ref().unwrap(), 400, 0, 400, true);
+    let got_b = fwd.outs[1].as_ref().unwrap();
+    assert_output_band(&want_b, got_b, 400, 0, 256, true);
+    let worst = worst_band(&want_b, got_b, 400, 256, 400);
+    eprintln!("engine two-chunk warm suffix: worst max|d|/peak = {worst:.2e}");
+    assert_output_band(&want_b, got_b, 400, 256, 400, true);
 }
