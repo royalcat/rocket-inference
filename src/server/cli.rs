@@ -236,6 +236,14 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 bail!("an NPU placement requires an aarch64 build with `--features npu`");
             }
             let lm_head = gen_loader::build_lm_head(model.text(), dtype.tensor_dtype(), &device);
+            let kv_cache = load.kv_cache.as_ref().and_then(|opts| {
+                crate::gemma::gemma4::cache::install(
+                    opts,
+                    &model_dir,
+                    model.text().spec(),
+                    &crate::gemma::gemma4::cache::variant(&load, model.text().spec(), qat_int8),
+                )
+            });
             let tokenizer = tokenizer()?;
             let (image_soft_tokens, video_soft_tokens) = inputs::media_soft_tokens(&model_dir);
             (
@@ -244,6 +252,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                     lm_head,
                     tokenizer,
                     device,
+                    kv_cache,
                     model_dir: model_dir.clone(),
                     pad_id: cfg.text_config.pad_token_id.unwrap_or(0),
                     eos: crate::gemma::gemma4::chat::gen_eos(&model_dir),
@@ -308,12 +317,13 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
         }
     };
 
-    if !matches!(family, Family::Clef | Family::Qwen3Embed) && load.kv_cache.is_some() {
+    if !matches!(family, Family::Clef | Family::Qwen3Embed | Family::Gemma4)
+        && load.kv_cache.is_some()
+    {
         let why = match family {
             // Both use bidirectional attention: a causal K/V prefix is not reusable.
             Family::Emb2 | Family::Decision => "does not apply (bidirectional attention)",
             Family::Intent => "is not implemented yet (P3)",
-            // Gemma 4 is causal but has no cache adapter yet.
             _ => "has no cache implementation yet",
         };
         eprintln!(

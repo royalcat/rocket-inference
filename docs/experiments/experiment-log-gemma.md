@@ -2455,3 +2455,50 @@ ROCKET_KEEP_MB=100000 ...   # previous behaviour for the A/B
 # the table A/B
 ROCKET_TABLE_F16=0 ...      # f32 table
 ```
+
+## Prefix K/V cache (Gemma 4, 2026-11-22, branch `kv-cache-models`)
+
+Design (the third adapter over the family-agnostic `f2` store, after Clef and qwen3):
+a 128-token block payload holds the post-RoPE K/V of the **non-shared** layers only,
+one K section then one V section per layer, in layer order. Sliding and full layers
+have different head dims, so each section is sized from its own `GenLayerSpec`;
+E2B's QAT checkpoint has 15 non-shared layers (35 total, 20 KV-shared) => 4,718,592
+bytes = **4.5 MiB/block** (9.00 MiB for the two captured blocks below), E4B is
+**14.0 MiB/block** (24 non-shared layers, 2 KV heads, head dims 256/512). KV-shared layers have no sections: on a warm pass `GenKv::seed_layer`
+seeds every non-shared layer from the store and `seed_shared` rebuilds the
+`shared[type_idx]` states from the source layers (`stores_shared_kv`), so they read
+the full-length prefix K/V without recomputing it. The warm prefill runs only
+`ids[p..]` at `seq_start = p` (RoPE and the causal mask use absolute positions); a
+cold pass prefills the whole prompt and then writes each layer's first `rows` K/V
+into the capture before decoding. The full-hit clamp is `p <= n-1` — the last
+prompt row produces the first generated token. Media (`soft` tokens) never hits
+or captures, because the soft-token splice is not expressible in the token-id
+chain. Install points are `serve` (`Gemma4Engine.kv_cache`) and the one-shot `gen`;
+`ROCKET_KV_CACHE_LOG=1` emits one `gemma4 kv cache pass` line with cached/computed/
+captured rows and prefill seconds, and the `chat request` log line/span carry the
+cache fields when non-zero.
+
+Gate (`cargo test --release -p rocket-inference --no-default-features gemma4_cache
+-- --ignored --nocapture`, dev host, QAT E2B checkpoint loaded in f16 with
+`--defer-towers`, 300-token prompt from `data/bench_text.txt`, greedy 4 tokens,
+top-8 collected, CPU flex):
+
+| pass | ids | wall | hit rows | captured rows | computed rows | MiB |
+|---|---|---|---|---|---|---|
+| no cache (reference) | `[1899, 31037, 236761, 1109]` | 12.4 s | 0 | 0 | 300 | 0 |
+| cold (capture) | identical | 12.4 s | 0 | 256 | 300 | 9.00 written |
+| warm (hit) | identical | 3.3 s | 256 | 0 | 44 | 9.00 read |
+
+The checkpoint load took ~20 s (3.78 GiB anon resident, QAT tables kept packed),
+so the warm prefill itself is ~3.8x faster (3.3 vs 12.4 s); end-to-end including
+decode the saving is smaller. The 4.5 MiB/block figure is the measured QAT E2B
+payload (15 non-shared layers); an earlier ~3.8 MiB estimate assumed a different
+shared-layer split. All 4 generated ids are identical in all three arms; the
+stored K/V values are f32 as-is (no requantization), and the warm pass reads them
+back unchanged before the suffix is appended. Unit gates: layout/section map for a
+synthetic 4-layer spec (2 sliding + 2 full, one KV-shared), the `plan` clamp cases
+(n<128, 128, 129, a full 256-row hit at n=300), the `GenKv`
+seed/append/shared/truncate round trip and variant sensitivity.
+
+No board measurement was taken (P2 is a dev-host gate); the same flags work on the
+aarch64 `npu` build, whose namespace key includes the placement and dtype.

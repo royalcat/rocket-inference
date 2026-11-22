@@ -113,25 +113,8 @@ pub fn install(
     }
 }
 
-/// Per-pass cache accounting, accumulated across the inputs of one server request.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CacheStats {
-    pub hit_rows: usize,
-    pub computed_rows: usize,
-    pub captured_rows: usize,
-    pub read_bytes: u64,
-    pub write_bytes: u64,
-}
-
-impl CacheStats {
-    pub fn read_mib(&self) -> f64 {
-        self.read_bytes as f64 / (1u64 << 20) as f64
-    }
-
-    pub fn write_mib(&self) -> f64 {
-        self.write_bytes as f64 / (1u64 << 20) as f64
-    }
-}
+/// Per-pass cache accounting (the shared store type; qwen3 keeps its local name).
+pub type CacheStats = crate::util::kv_cache::Stats;
 
 #[cfg(test)]
 mod tests {

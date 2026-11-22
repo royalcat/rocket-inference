@@ -9,6 +9,7 @@ use tokenizers::Tokenizer;
 use crate::cli::{FlagArgs, LoadArgs, ResolvedLoad};
 use crate::commands::{gemma4_load_dtype, input_text, require_chat, resolve};
 use crate::family::Family;
+use crate::gemma::gemma4::cache as gemma_cache;
 use crate::gemma::gemma4::chat::{self, gen_eos};
 use crate::gemma::gemma4::loader as gen_loader;
 use crate::gemma::gemma4::model::{gen_stage_stats, gen_stage_stats_reset};
@@ -211,6 +212,9 @@ fn load_intent(load: &ResolvedLoad, args: &Args) -> Result<(IntentModel, Tokeniz
 }
 
 fn run_intent(load: &ResolvedLoad, args: &Args) -> Result<()> {
+    if load.kv_cache.is_some() {
+        eprintln!("kv cache: the intent model is not implemented yet (ignoring --kv-cache-dir)");
+    }
     let (mut model, tokenizer, stops) = load_intent(load, args)?;
     let text = args.input_text()?;
     let prompt = if args.raw.unwrap_or(false) {
@@ -366,6 +370,14 @@ fn run_gemma4(load: &ResolvedLoad, args: &Args) -> Result<()> {
         bail!("an NPU placement requires an aarch64 build with `--features npu`");
     }
     let lm_head = gen_loader::build_lm_head(model.text(), dtype.tensor_dtype(), &device);
+    let cache = load.kv_cache.as_ref().and_then(|opts| {
+        gemma_cache::install(
+            opts,
+            &load.model_dir,
+            model.text().spec(),
+            &gemma_cache::variant(load, model.text().spec(), qat_int8),
+        )
+    });
     let tokenizer = crate::util::checkpoint::open_in_dir(&load.model_dir)?.tokenizer()?;
 
     let messages: Vec<chat::Message> = match &args.messages {
@@ -442,7 +454,18 @@ fn run_gemma4(load: &ResolvedLoad, args: &Args) -> Result<()> {
         &opts,
         load.attn_chunk,
         &device,
+        cache.as_ref(),
     )?;
+    if cache.is_some() {
+        println!(
+            "cache: hit {} rows, computed {}, captured {}, read {:.1} MiB, wrote {:.1} MiB",
+            stats.cache_hit_rows,
+            ids.len().saturating_sub(stats.cache_hit_rows),
+            stats.cache_captured_rows,
+            stats.cache_read_mib,
+            stats.cache_write_mib
+        );
+    }
     if let Some(path) = &args.dump_logits {
         let dump: Vec<serde_json::Value> = stats
             .top8

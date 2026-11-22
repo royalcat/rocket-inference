@@ -4,11 +4,13 @@ use std::path::Path;
 
 use anyhow::Result;
 use burn::prelude::*;
-use burn::tensor::DType;
+use burn::tensor::{DType, s};
 use tokenizers::Tokenizer;
 
+use crate::gemma::gemma4::cache as gemma_cache;
 use crate::gemma::gemma4::model::{GenKv, GenRoot, GenRopes, gen_stage_stats};
 use crate::server::telemetry;
+use crate::util::kv_cache as store;
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -116,6 +118,14 @@ pub struct GenStats {
     pub stopped: bool,
     /// Per-step top-8 `(id, logit)` (cheap; the CLI can dump it for parity checks).
     pub top8: Vec<Vec<(u32, f32)>>,
+    /// Prompt rows served from the disk K/V cache (0 without a cache).
+    pub cache_hit_rows: usize,
+    /// Prompt rows committed to a new cache chain on this pass (0 on a hit).
+    pub cache_captured_rows: usize,
+    /// K/V bytes read from the cache, in MiB.
+    pub cache_read_mib: f64,
+    /// K/V bytes written to the cache, in MiB.
+    pub cache_write_mib: f64,
 }
 
 /// Top-`k` ids and logits of a logit tensor (any rank, flattened).
@@ -239,13 +249,15 @@ pub fn generate_with_media(
     opts: &GenOptions,
     chunk: usize,
     device: &Device,
+    cache: Option<&store::KvCache>,
 ) -> Result<(Vec<u32>, GenStats)> {
     let spec = model.text().spec();
-    let max_seq = ids.len() + opts.max_new_tokens + 1;
+    let n = ids.len();
+    let max_seq = n + opts.max_new_tokens + 1;
     let ropes = GenRopes::new(spec, max_seq, DType::F32, device);
     let mut kv = GenKv::new(spec.num_layers);
     let mut stats = GenStats {
-        prompt_tokens: ids.len(),
+        prompt_tokens: n,
         ..Default::default()
     };
     let mut rng = SplitMix64(0x5EED_1234_ABCD_0001);
@@ -255,10 +267,93 @@ pub fn generate_with_media(
         burn_rocket::i8_phase_reset();
         burn_rocket::stats_reset();
     }
+
+    // A media prefix depends on the soft-token splice, not just on ids: never
+    // hit or capture one. Otherwise the plan matches qwen3's prefill — the last
+    // prompt row must be computed for the first logit, and a cold pass captures
+    // all whole blocks strictly before it.
+    let use_cache = cache.is_some() && soft.is_none();
+    let hit = cache.map(|c| c.match_len(ids));
+    let (mut prefix_rows, mut capture_blocks) =
+        gemma_cache::plan(n, hit.as_ref().map_or(0, |h| h.rows), use_cache);
+    let mut reader = None;
+    let mut capture = None;
+    if let Some(c) = cache {
+        if prefix_rows > 0 {
+            match c.reader(hit.as_ref().expect("a hit is planned only with a cache")) {
+                Ok(r) => reader = Some(r),
+                Err(e) => {
+                    tracing::warn!("K/V cache block failed validation; chain invalidated: {e:#}");
+                    c.invalidate(hit.as_ref().expect("a hit is planned only with a cache"));
+                    prefix_rows = 0;
+                    capture_blocks = n.saturating_sub(1) / store::BLOCK_TOKENS;
+                }
+            }
+        }
+        if prefix_rows == 0 && capture_blocks > 0 {
+            match c.capture(ids, capture_blocks) {
+                Ok(cap) => capture = Some(cap),
+                Err(e) => {
+                    tracing::warn!("K/V cache capture skipped: {e:#}");
+                }
+            }
+        }
+    }
+
+    if let Some(r) = reader.as_mut() {
+        let c = cache.expect("a reader implies a cache");
+        let mut failed = false;
+        for (i, ls) in spec.layers.iter().enumerate() {
+            let Some(section) = gemma_cache::section_of(spec, i) else {
+                continue;
+            };
+            let per_row = ls.n_kv_heads * ls.head_dim;
+            let mut pk = vec![0f32; prefix_rows * per_row];
+            let mut pv = vec![0f32; prefix_rows * per_row];
+            if let Err(e) = r
+                .read_f32(section, &mut pk)
+                .and_then(|_| r.read_f32(section + 1, &mut pv))
+            {
+                tracing::warn!(
+                    "K/V cache read of layer {i} failed: {e:#}; invalidating and recomputing uncached"
+                );
+                c.invalidate(hit.as_ref().expect("a hit is planned only with a cache"));
+                failed = true;
+                break;
+            }
+            let k = Tensor::<4>::from_data(
+                TensorData::new(pk, [1, ls.n_kv_heads, prefix_rows, ls.head_dim]),
+                device,
+            );
+            let v = Tensor::<4>::from_data(
+                TensorData::new(pv, [1, ls.n_kv_heads, prefix_rows, ls.head_dim]),
+                device,
+            );
+            kv.seed_layer(i, k, v);
+        }
+        if failed {
+            // The retry has no cache, so this recursion is at most one level deep.
+            return generate_with_media(
+                model, lm_head, ids, soft, pad_id, opts, chunk, device, None,
+            );
+        }
+        kv.seed_shared(spec);
+        kv.len = prefix_rows;
+    }
+
     let t0 = std::time::Instant::now();
     // NPU prefill: the packed weights are used only inside this call.
     crate::gemma::layers::set_prefill_mode(true);
-    let logits = model.prefill(ids, soft, &ropes, &mut kv, lm_head, chunk, pad_id);
+    let logits = model.prefill(
+        &ids[prefix_rows..],
+        soft,
+        &ropes,
+        &mut kv,
+        lm_head,
+        chunk,
+        pad_id,
+        prefix_rows,
+    );
     crate::gemma::layers::set_prefill_mode(false);
     if opts.collect_top8 {
         stats.top8.push(top_k(&logits, 8));
@@ -285,7 +380,55 @@ pub fn generate_with_media(
         );
     }
 
+    // Cold capture: read each layer's post-RoPE K/V prefix out of the live
+    // cache and write it into the open capture. This runs before (and is
+    // independent of) decoding, so a readback failure only drops the chain —
+    // the generation request itself still succeeds.
+    let mut captured_rows = 0usize;
+    if let Some(mut cap) = capture {
+        let rows = cap.rows();
+        let mut ok = true;
+        for (i, ls) in spec.layers.iter().enumerate() {
+            let Some(section) = gemma_cache::section_of(spec, i) else {
+                continue;
+            };
+            let Some((k, v)) = kv.layer_kv(i) else {
+                ok = false;
+                break;
+            };
+            for (sec, t) in [(section, k), (section + 1, v)] {
+                let data = t
+                    .clone()
+                    .cast(DType::F32)
+                    .slice(s![.., .., 0..rows, ..])
+                    .reshape([1, rows, ls.n_kv_heads * ls.head_dim])
+                    .into_data();
+                match data.try_to_vec::<f32>() {
+                    Ok(buf) => {
+                        if let Err(e) = cap.write_f32(sec, &buf) {
+                            tracing::warn!("K/V cache write of layer {i} failed: {e:#}");
+                            ok = false;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("K/V cache readback of layer {i} failed: {e:#}");
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if ok {
+            match cap.commit() {
+                Ok(true) => captured_rows = rows,
+                Ok(false) => tracing::debug!("K/V cache declined a capture (budget too small)"),
+                Err(e) => tracing::warn!("K/V cache capture failed: {e:#}"),
+            }
+        }
+    }
+
     let t1 = std::time::Instant::now();
+    // `context` is the FULL prompt (not the computed suffix) so the speculation
+    // history stays right; `kv.len` is n after the prefill either way.
     let (out, stopped) = decode_loop(
         model,
         lm_head,
@@ -302,6 +445,22 @@ pub fn generate_with_media(
     stats.decode_s = t1.elapsed().as_secs_f64();
     stats.generated = out.len();
     stats.stopped = stopped;
+    if let Some(c) = cache {
+        let per_row = c.layout().payload_bytes() / store::BLOCK_TOKENS;
+        stats.cache_hit_rows = prefix_rows;
+        stats.cache_captured_rows = captured_rows;
+        stats.cache_read_mib = (prefix_rows * per_row) as f64 / ((1u64 << 20) as f64);
+        stats.cache_write_mib = (captured_rows * per_row) as f64 / ((1u64 << 20) as f64);
+    }
+    if store::log_enabled() {
+        tracing::info!(
+            cached_rows = prefix_rows,
+            computed_rows = n - prefix_rows,
+            captured_rows,
+            seconds = stats.prefill_s,
+            "gemma4 kv cache pass"
+        );
+    }
     Ok((out, stats))
 }
 

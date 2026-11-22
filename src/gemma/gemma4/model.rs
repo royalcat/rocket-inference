@@ -289,6 +289,36 @@ impl GenKv {
         }
     }
 
+    /// Seed a layer's K/V from a cached prefix. The tensors are `[B, KVH, S, D]`
+    /// in the same (f32) dtype the forward produces, so the next `append`
+    /// concatenates the suffix onto them unchanged.
+    pub(crate) fn seed_layer(&mut self, layer: usize, k: Tensor<4>, v: Tensor<4>) {
+        self.k[layer] = Some(k);
+        self.v[layer] = Some(v);
+    }
+
+    /// The full cached K/V of a layer (post-RoPE, `[B, KVH, S, D]`), for capture.
+    pub(crate) fn layer_kv(&self, layer: usize) -> Option<(&Tensor<4>, &Tensor<4>)> {
+        match (self.k[layer].as_ref(), self.v[layer].as_ref()) {
+            (Some(k), Some(v)) => Some((k, v)),
+            _ => None,
+        }
+    }
+
+    /// Install the full-length K/V of every KV-shared layer's source, taken from
+    /// the layer that actually computes and stores it. A warm pass seeds only
+    /// the non-shared layers from the store, so this reconstructs the states the
+    /// shared layers read without recomputing the prefix.
+    pub(crate) fn seed_shared(&mut self, spec: &GenSpec) {
+        for (i, ls) in spec.layers.iter().enumerate() {
+            if ls.stores_shared_kv
+                && let (Some(k), Some(v)) = (self.k[i].clone(), self.v[i].clone())
+            {
+                self.shared[ls.type_idx] = Some((k, v));
+            }
+        }
+    }
+
     /// Drops every cached position at or after `len` (speculative decoding rolls
     /// back the rejected draft tokens). The slices are views until the next append
     /// concatenates over them.
@@ -309,7 +339,12 @@ impl GenKv {
     }
 
     /// Appends the new K/V of `layer` and returns the full cached tensors.
-    fn append(&mut self, layer: usize, k: Tensor<4>, v: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+    pub(crate) fn append(
+        &mut self,
+        layer: usize,
+        k: Tensor<4>,
+        v: Tensor<4>,
+    ) -> (Tensor<4>, Tensor<4>) {
         let kk = match &self.k[layer] {
             Some(prev) => Tensor::cat(vec![prev.clone(), k], 2),
             None => k,
@@ -1115,6 +1150,7 @@ impl GenRoot {
         lm_head: &Tensor<2>,
         chunk: usize,
         pad_id: u32,
+        seq_start: usize,
     ) -> Tensor<2> {
         let stages_before = gen_stage_stats();
         let device = self.model.language_model.embed_table().val().device();
@@ -1146,7 +1182,7 @@ impl GenRoot {
             }
             x = Tensor::<3>::from_data(TensorData::new(data, [1, n, d]), &device).cast(dtype);
         }
-        let h = text.forward_embeds(ids_t, x, ropes, kv, 0, chunk);
+        let h = text.forward_embeds(ids_t, x, ropes, kv, seq_start, chunk);
         let (attn_s, mlp_s, ple_s, norms_s) = gen_stage_stats();
         let span = tracing::Span::current();
         span.record("attn_s", attn_s - stages_before.0);

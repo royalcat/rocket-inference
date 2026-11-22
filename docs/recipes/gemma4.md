@@ -54,5 +54,20 @@ has not been run end to end on the board.
 | Fewer NPU workers | `--npu-threads 3` (already the QAT default) | more workers only contend for the 3 cores |
 | Bit-exact f32 parity | `--device cpu --dtype f32` | 12.5 GiB; dev host only |
 
+## Prefix K/V cache (text only)
+
+`--kv-cache-dir <dir>` (with optional `--kv-cache-mb`, default 4096 MiB) caches a
+reusable prefix of the **text** prompt on disk, so a long system prompt or an
+append-only multi-turn conversation is computed once and later requests only run
+the suffix. Put the identical shared text **first** and append new turns at the
+end — only a common *prefix* hits, and the last prompt row is always recomputed
+to produce the first logit. Media requests (image/audio soft tokens) are never
+cached. The cache is installed by both `serve` and `gen`; `gen` prints one
+`cache: hit N rows, computed M, captured K, read X MiB, wrote Y MiB` line, and
+`serve` adds the cache fields to the `chat request` log line and span when
+non-zero. `ROCKET_KV_CACHE_LOG=1` prints one pass line per generation. A 300-token
+prompt with a 256-row cached prefix computes 44 rows instead of 300; the f16 CPU
+gate (QAT E2B) returned identical ids and was ~4x faster on the prefill.
+
 One-shot: `rocket-inference gen --model-dir $M --text "What is the capital of France?" --max-new-tokens 16`.
 Stop other NPU services before benchmarking (they share the NPU and cores 4–7).

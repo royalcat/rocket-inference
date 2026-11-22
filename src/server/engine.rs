@@ -103,6 +103,12 @@ pub struct Completion {
     pub eval_ms: f64,
     /// `"stop"` (EOS / stop string) or `"length"`.
     pub done_reason: &'static str,
+    /// Prompt rows served from the K/V cache (Gemma 4 only; 0 elsewhere).
+    pub cache_hit_rows: usize,
+    /// K/V bytes read from the cache, in MiB.
+    pub cache_read_mib: f64,
+    /// K/V bytes written to the cache, in MiB.
+    pub cache_write_mib: f64,
 }
 
 /// One content part of an OpenRouter-style multimodal input block.
@@ -223,6 +229,8 @@ pub struct Gemma4Engine {
     pub lm_head: Tensor<2>,
     pub tokenizer: Tokenizer,
     pub device: Device,
+    /// The disk-backed prefix K/V cache (`--kv-cache-dir`), when installed.
+    pub kv_cache: Option<crate::util::kv_cache::KvCache>,
     /// For deferred tower loads (`--defer-towers`).
     pub model_dir: PathBuf,
     pub pad_id: u32,
@@ -818,6 +826,9 @@ impl IntentEngine {
             prompt_eval_ms: stats.prefill_s * 1000.0,
             eval_ms: stats.decode_s * 1000.0,
             done_reason,
+            cache_hit_rows: 0,
+            cache_read_mib: 0.0,
+            cache_write_mib: 0.0,
         })
     }
 }
@@ -1046,6 +1057,7 @@ impl Gemma4Engine {
             &opts,
             self.attn_chunk,
             &self.device,
+            self.kv_cache.as_ref(),
         )
         .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         let text = self
@@ -1060,6 +1072,9 @@ impl Gemma4Engine {
             prompt_eval_ms: stats.prefill_s * 1000.0,
             eval_ms: stats.decode_s * 1000.0,
             done_reason: if stats.stopped { "stop" } else { "length" },
+            cache_hit_rows: stats.cache_hit_rows,
+            cache_read_mib: stats.cache_read_mib,
+            cache_write_mib: stats.cache_write_mib,
         })
     }
 

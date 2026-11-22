@@ -163,6 +163,27 @@ pub struct Summary {
     pub bytes: u64,
 }
 
+/// Per-pass cache accounting, accumulated across the inputs of one server request.
+/// Families own the byte counts; the store never interprets them.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub hit_rows: usize,
+    pub computed_rows: usize,
+    pub captured_rows: usize,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+impl Stats {
+    pub fn read_mib(&self) -> f64 {
+        self.read_bytes as f64 / (1u64 << 20) as f64
+    }
+
+    pub fn write_mib(&self) -> f64 {
+        self.write_bytes as f64 / (1u64 << 20) as f64
+    }
+}
+
 /// Result of `open`. A held lock disables the cache instead of failing the caller.
 pub enum Open {
     Enabled(KvCache),

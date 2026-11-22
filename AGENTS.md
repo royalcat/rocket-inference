@@ -3534,14 +3534,23 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
 ### Prefix K/V cache (P0-P4, 2026-11-22)
 
 The store is shared and family-agnostic (`src/util/kv_cache.rs`, format `f2`: a family
-supplies a `Layout` of named sections); the adapters are `src/clef/cache.rs` (Clef) and
-`src/qwen3_embedding/cache.rs` (Qwen3-Embedding, added in P1 on branch `kv-cache-models`).
-It caches, per **128-token block** of a text prefix, all 48 layers' K/V plus the block's
-final hidden rows, in **f32** (**25 MiB/block** at the Clef geometry: 48 layers × 2 × 4
-KV heads × 128 head_dim + 2048 hidden). Qwen3 stores **only** post-RoPE K/V (28 layers,
-16/8 heads, head_dim 128 => **28 MiB/block**, `2*L*kv*head_dim*4` per row), no hidden
-section; the same namespace works on the flex CPU fused path, the blocked CPU path and
-the NPU path (the variant namespaces them apart). Blocks are content-addressed by a **chained
+supplies a `Layout` of named sections); the adapters are `src/clef/cache.rs` (Clef),
+`src/qwen3_embedding/cache.rs` (Qwen3-Embedding, P1) and `src/gemma/gemma4/cache.rs`
+(Gemma 4, P2, both on branch `kv-cache-models`). It caches, per **128-token block** of a
+text prefix, all 48 layers' K/V plus the block's final hidden rows, in **f32**
+(**25 MiB/block** at the Clef geometry: 48 layers × 2 × 4 KV heads × 128 head_dim + 2048
+hidden). Qwen3 stores **only** post-RoPE K/V (28 layers, 16/8 heads, head_dim 128 =>
+**28 MiB/block**, `2*L*kv*head_dim*4` per row), no hidden section; the same namespace works
+on the flex CPU fused path, the blocked CPU path and the NPU path (the variant namespaces
+them apart). Gemma 4 stores **only the non-shared layers'** post-RoPE K/V, one K and one V
+section per such layer in layer order (sliding and full layers have different head dims,
+so sections are sized per layer): E2B has 15 non-shared layers => **4.5 MiB/block** (the
+20 KV-shared layers read the source layers' full-length K/V), E4B is **14 MiB/block**; no
+hidden section. `GenKv` is seeded per layer from the store on a warm pass and the
+`shared[...]` states are reconstructed from the layers with `stores_shared_kv`; the warm
+prefill runs only `ids[p..]` at `seq_start = p`, and a cold pass captures after the full
+prefill. A `soft`-token (media) request never hits or captures. Blocks are content-addressed
+by a **chained
 SHA-256 of the token ids** — no prompt text on disk — under
 `<dir>/kv/f2/<fingerprint>/<variant>/`, with a `flock` so **one process per dir**
 (old `clef/f1` namespaces are ignored); LRU eviction by chain-root mtime enforces the
@@ -3558,17 +3567,24 @@ Qwen3 install points are `serve` (before the request loop) and the one-shot `emb
 a host hit is clamped to `p <= n-1` (last-token pooling needs a computed row) and
 rounded down to whole blocks, so a 300-token prompt with 256 cached rows computes 44;
 a cold pass captures all whole blocks before that row. Qwen3 text only — no media.
-`bench` accepts the flags but deliberately measures the **cold** prefill and passes
-`None` (it prints a line saying so).
+Gemma 4 installs in `serve` (on `Gemma4Engine`) and in the one-shot `gen`, with the
+same `p <= n-1` clamp (the last prompt row produces the first logit): a 300-token prompt
+with 256 cached rows computes 44, a cold pass captures 2 blocks / 256 rows. `bench`
+accepts the flags but deliberately measures the **cold** prefill and passes `None`
+(it prints a line saying so); the **intent** family's `gen` accepts them but ignores
+them with one warning line.
 
-Flags (generic spelling, all families accept them; **Clef-Omni and qwen3** install a
-cache, the others warn):
+Flags (generic spelling, all families accept them; **Clef-Omni, qwen3 and Gemma 4**
+install a cache, the others warn):
 `--kv-cache-dir <dir>` (env `ROCKET_KV_CACHE_DIR`), `--kv-cache-mb <MiB>` (env
 `ROCKET_KV_CACHE_MB`, default 4096, `0` = unlimited; env budget ignored without a dir;
 a flag budget without a dir errors). Env `ROCKET_KV_CACHE_LOG=1` logs `cached_rows` /
-`computed_rows` / `captured_rows` / seconds per pass. The `clef batch` line and the
-`decision request` line report `cache_hit_rows`/`cache_read_mib`/`cache_write_mib` (the
-`clef` span carries the same); `decide` prints the per-batch row sums.
+`computed_rows` / `captured_rows` / seconds per pass (one `gemma4 kv cache pass` line per
+generation). The `clef batch` and `decision request` lines report
+`cache_hit_rows`/`cache_read_mib`/`cache_write_mib` (the `clef` span carries the same);
+the `chat request` line and its span carry the same three fields for Gemma 4 (they are
+omitted when zero, so intent and uncached runs keep the old line shape); `decide` prints
+the per-batch row sums.
 
 **Batching semantics**: `--batch-max` is records per worker batch (default 8), while
 `--batch-max-tokens` (default 4096) caps the rows a pass **computes** (suffix rows on a
@@ -3576,9 +3592,10 @@ cache hit, all rows on a cold pass), not the raw record rows; the batcher groups
 records + the window and the cache-aware planner chunks by computed rows, re-checking the
 cache after each pass. Five same-prefix requests: `--batch-window-ms 5000 --batch-max 8
 --kv-cache-dir /mnt/nvme/clef-kv --kv-cache-mb 4096` (one warm pass for the second wave).
-The one-shot `embed` command now uses the cache for qwen3 (it prints one
-`cache: hit N rows, computed M, captured K, read X MiB, wrote Y MiB` line); `gen` and
-`bench` accept the flags but ignore them. Host smoke (5 same-prefix 533-token records,
+The one-shot `embed` command uses the cache for qwen3 and `gen` for Gemma 4 (each prints
+one `cache: hit N rows, computed M, captured K, read X MiB, wrote Y MiB` line); `bench`
+and the intent family's `gen` accept the flags but ignore them. Host smoke (5 same-prefix
+533-token records,
 emulated int8): 210 s cold -> 66 s warm,
 `cache_hit_rows=384`, byte-identical answers. **Board P4 (2026-11-22, pack + NPU, cores
 4-7, services stopped, load 13)**: the same five records 280.7 s cold -> 113.8 s warm

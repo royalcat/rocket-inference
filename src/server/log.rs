@@ -121,7 +121,21 @@ pub(crate) fn chat(
     span.set_attribute("queue_s", timing.queue_s);
     span.set_attribute("compute_s", timing.compute_s);
     span.set_attribute("rss_mib", rss);
+    if completion.cache_hit_rows > 0 {
+        span.set_attribute("cache_hit_rows", as_i64(completion.cache_hit_rows));
+        span.set_attribute("cache_read_mib", completion.cache_read_mib);
+    }
+    if completion.cache_write_mib > 0.0 {
+        span.set_attribute("cache_write_mib", completion.cache_write_mib);
+    }
 
+    // Keep the line shape unchanged when there is no cache activity (the
+    // intent family and uncached Gemma 4 runs report all three as zero).
+    let cache_hit_rows = (completion.cache_hit_rows > 0).then_some(completion.cache_hit_rows);
+    let cache_read_mib =
+        (completion.cache_read_mib > 0.0).then(|| round(completion.cache_read_mib, 10.0));
+    let cache_write_mib =
+        (completion.cache_write_mib > 0.0).then(|| round(completion.cache_write_mib, 10.0));
     info!(
         endpoint = %endpoint,
         model = %state.settings.model_name,
@@ -133,6 +147,9 @@ pub(crate) fn chat(
         decode_tok_s,
         queue_s = round(timing.queue_s, 1000.0),
         compute_s = round(timing.compute_s, 1000.0),
+        cache_hit_rows,
+        cache_read_mib,
+        cache_write_mib,
         rss_mib = round(rss, 10.0),
         "chat request"
     );
