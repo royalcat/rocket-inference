@@ -3534,10 +3534,14 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
 ### Prefix K/V cache (P0-P4, 2026-11-22)
 
 The store is shared and family-agnostic (`src/util/kv_cache.rs`, format `f2`: a family
-supplies a `Layout` of named sections); Clef's thin adapter is `src/clef/cache.rs`. It
-caches, per **128-token block** of a text prefix, all 48 layers' K/V plus the block's
+supplies a `Layout` of named sections); the adapters are `src/clef/cache.rs` (Clef) and
+`src/qwen3_embedding/cache.rs` (Qwen3-Embedding, added in P1 on branch `kv-cache-models`).
+It caches, per **128-token block** of a text prefix, all 48 layers' K/V plus the block's
 final hidden rows, in **f32** (**25 MiB/block** at the Clef geometry: 48 layers × 2 × 4
-KV heads × 128 head_dim + 2048 hidden). Blocks are content-addressed by a **chained
+KV heads × 128 head_dim + 2048 hidden). Qwen3 stores **only** post-RoPE K/V (28 layers,
+16/8 heads, head_dim 128 => **28 MiB/block**, `2*L*kv*head_dim*4` per row), no hidden
+section; the same namespace works on the flex CPU fused path, the blocked CPU path and
+the NPU path (the variant namespaces them apart). Blocks are content-addressed by a **chained
 SHA-256 of the token ids** — no prompt text on disk — under
 `<dir>/kv/f2/<fingerprint>/<variant>/`, with a `flock` so **one process per dir**
 (old `clef/f1` namespaces are ignored); LRU eviction by chain-root mtime enforces the
@@ -3550,7 +3554,15 @@ a **warm** pass reads it and computes only the suffix. **Media is never cached**
 common *prefix* is: put shared text first and prefer a **string `state`** (object keys sort).
 The K/V values are f32; quantizing them is a TODO.
 
-Flags (generic spelling, all families accept them, **Clef-Omni only for now**):
+Qwen3 install points are `serve` (before the request loop) and the one-shot `embed`;
+a host hit is clamped to `p <= n-1` (last-token pooling needs a computed row) and
+rounded down to whole blocks, so a 300-token prompt with 256 cached rows computes 44;
+a cold pass captures all whole blocks before that row. Qwen3 text only — no media.
+`bench` accepts the flags but deliberately measures the **cold** prefill and passes
+`None` (it prints a line saying so).
+
+Flags (generic spelling, all families accept them; **Clef-Omni and qwen3** install a
+cache, the others warn):
 `--kv-cache-dir <dir>` (env `ROCKET_KV_CACHE_DIR`), `--kv-cache-mb <MiB>` (env
 `ROCKET_KV_CACHE_MB`, default 4096, `0` = unlimited; env budget ignored without a dir;
 a flag budget without a dir errors). Env `ROCKET_KV_CACHE_LOG=1` logs `cached_rows` /
@@ -3564,8 +3576,10 @@ cache hit, all rows on a cold pass), not the raw record rows; the batcher groups
 records + the window and the cache-aware planner chunks by computed rows, re-checking the
 cache after each pass. Five same-prefix requests: `--batch-window-ms 5000 --batch-max 8
 --kv-cache-dir /mnt/nvme/clef-kv --kv-cache-mb 4096` (one warm pass for the second wave).
-The one-shot `embed`/`gen`/`bench` commands accept the cache flags but ignore them.
-Host smoke (5 same-prefix 533-token records, emulated int8): 210 s cold -> 66 s warm,
+The one-shot `embed` command now uses the cache for qwen3 (it prints one
+`cache: hit N rows, computed M, captured K, read X MiB, wrote Y MiB` line); `gen` and
+`bench` accept the flags but ignore them. Host smoke (5 same-prefix 533-token records,
+emulated int8): 210 s cold -> 66 s warm,
 `cache_hit_rows=384`, byte-identical answers. **Board P4 (2026-11-22, pack + NPU, cores
 4-7, services stopped, load 13)**: the same five records 280.7 s cold -> 113.8 s warm
 (2.47x; batch compute 275.5 -> 108.8 s, `experts_read` 5498 -> 5063), 3 blocks / **76 MiB**

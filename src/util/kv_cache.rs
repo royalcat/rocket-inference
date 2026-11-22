@@ -184,6 +184,23 @@ pub struct KvCache {
     inner: Arc<Inner>,
 }
 
+impl std::fmt::Debug for KvCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let used = self.summary();
+        f.debug_struct("KvCache")
+            .field("dir", &self.inner.ns)
+            .field(
+                "layout_id",
+                &format_args!("{:08x}", self.inner.layout.layout_id()),
+            )
+            .field("sections", &self.inner.layout.sections().len())
+            .field("budget_bytes", &self.inner.budget_bytes)
+            .field("chains", &used.chains)
+            .field("bytes", &used.bytes)
+            .finish()
+    }
+}
+
 struct Inner {
     ns: PathBuf,
     blocks_dir: PathBuf,

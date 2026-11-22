@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use axum::http::StatusCode;
 use burn::prelude::*;
-use burn::tensor::{DType, Int, TensorData};
+use burn::tensor::DType;
 use tokenizers::Tokenizer;
 
 pub use crate::family::Family;
@@ -149,6 +149,12 @@ pub struct EmbedResult {
     pub vectors: Vec<Vec<f32>>,
     /// Prompt tokens across all inputs (OpenAI `usage`).
     pub tokens: usize,
+    /// Prefix rows served from the K/V cache (qwen3 only; 0 elsewhere).
+    pub cache_hit_rows: usize,
+    /// K/V bytes read from the cache, in MiB.
+    pub cache_read_mib: f64,
+    /// K/V bytes written to the cache, in MiB.
+    pub cache_write_mib: f64,
 }
 
 /// The loaded model and its runtime state.
@@ -173,6 +179,8 @@ pub struct Qwen3Engine {
     pub key_block: usize,
     pub attn_fused: bool,
     pub max_tokens: usize,
+    /// The disk-backed prefix K/V cache (`--kv-cache-dir`), when installed.
+    pub kv_cache: Option<crate::util::kv_cache::KvCache>,
 }
 
 #[derive(Debug)]
@@ -456,6 +464,9 @@ impl Qwen3Engine {
         }
         let mut vectors = Vec::with_capacity(req.inputs.len());
         let mut tokens = 0;
+        let mut cache_hit_rows = 0usize;
+        let mut cache_read_bytes = 0u64;
+        let mut cache_write_bytes = 0u64;
         enum OneInput {
             Text(String),
             Ids(Vec<u32>),
@@ -498,16 +509,26 @@ impl Qwen3Engine {
                 }
             };
             tokens += ids.len();
-            vectors.push(self.embed_tokens(ids));
+            let (vector, stats) = self.embed_tokens(ids);
+            cache_hit_rows += stats.hit_rows;
+            cache_read_bytes += stats.read_bytes;
+            cache_write_bytes += stats.write_bytes;
+            vectors.push(vector);
         }
-        Ok(EmbedResult { vectors, tokens })
+        Ok(EmbedResult {
+            vectors,
+            tokens,
+            cache_hit_rows,
+            cache_read_mib: cache_read_bytes as f64 / ((1u64 << 20) as f64),
+            cache_write_mib: cache_write_bytes as f64 / ((1u64 << 20) as f64),
+        })
     }
 
     /// Runs the embedding model on one token sequence (Qwen3-Embedding pools the
     /// last token itself and returns the embedding vector directly).
-    fn embed_tokens(&self, ids: Vec<i64>) -> Vec<f32> {
+    fn embed_tokens(&self, ids: Vec<i64>) -> (Vec<f32>, crate::qwen3_embedding::cache::CacheStats) {
+        let ids: Vec<u32> = ids.iter().map(|&t| t as u32).collect();
         let n = ids.len();
-        let input = Tensor::<2, Int>::from_data(TensorData::new(ids, [1, n]), &self.device);
         let rope = RopeCache::new(
             n,
             self.cfg.head_dim,
@@ -515,13 +536,21 @@ impl Qwen3Engine {
             self.dtype,
             &self.device,
         );
-        let out = self
-            .model
-            .forward(input, &rope, self.chunk, self.key_block, self.attn_fused);
-        out.cast(DType::F32)
-            .to_data()
-            .try_to_vec()
-            .unwrap_or_default()
+        let (out, stats) = self.model.forward(
+            &ids,
+            &rope,
+            self.chunk,
+            self.key_block,
+            self.attn_fused,
+            self.kv_cache.as_ref(),
+        );
+        (
+            out.cast(DType::F32)
+                .to_data()
+                .try_to_vec()
+                .unwrap_or_default(),
+            stats,
+        )
     }
 }
 
@@ -602,7 +631,13 @@ impl Emb2Engine {
             tokens += n;
             vectors.push(vector);
         }
-        Ok(EmbedResult { vectors, tokens })
+        Ok(EmbedResult {
+            vectors,
+            tokens,
+            cache_hit_rows: 0,
+            cache_read_mib: 0.0,
+            cache_write_mib: 0.0,
+        })
     }
 
     fn embed_media(&mut self, req: EmbedMediaRequest) -> Result<EmbedResult, ApiError> {
@@ -636,6 +671,9 @@ impl Emb2Engine {
         Ok(EmbedResult {
             vectors: vec![vector],
             tokens,
+            cache_hit_rows: 0,
+            cache_read_mib: 0.0,
+            cache_write_mib: 0.0,
         })
     }
 

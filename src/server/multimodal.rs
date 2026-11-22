@@ -54,7 +54,16 @@ pub(crate) async fn embed(
     let (result, timing) = state
         .compute(move |engine| engine.embed_media(request))
         .await?;
-    log::embedding(&state, "embed", 1, result.tokens, &timing);
+    log::embedding(
+        &state,
+        "embed",
+        1,
+        result.tokens,
+        &timing,
+        result.cache_hit_rows,
+        result.cache_read_mib,
+        result.cache_write_mib,
+    );
     let vector = result.vectors.into_iter().next().unwrap_or_default();
     Ok(Json(serde_json::json!({
         "model": model_name,

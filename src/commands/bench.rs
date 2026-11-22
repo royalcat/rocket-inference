@@ -3,8 +3,6 @@
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use burn::prelude::*;
-use burn::tensor::{Int, TensorData};
 
 use crate::cli::{AttnKernel, FlagArgs, LoadArgs, ResolvedLoad};
 use crate::commands::embed_input::{self, DebugPaths, Inputs, npu_opts, prepare_measured};
@@ -91,10 +89,11 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
     if n == 0 {
         bail!("empty input");
     }
-    let ids_i64: Vec<i64> = ids.iter().map(|&t| t as i64).collect();
-    let input = Tensor::<2, Int>::from_data(TensorData::new(ids_i64, [1, n]), &device);
     let rope = RopeCache::new(n, cfg.head_dim, cfg.rope_theta, load.dtype, &device);
     let attn_fused = load.attn_kernel == AttnKernel::Fused;
+    if load.kv_cache.is_some() {
+        println!("kv cache: bench measures the cold prefill and ignores the cache");
+    }
 
     qwen3_stage_reset();
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
@@ -104,7 +103,7 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
     let mut times = Vec::new();
     for i in 0..=args.reps.max(1) {
         let t0 = Instant::now();
-        let out = model.forward(input.clone(), &rope, load.chunk, load.key_block, attn_fused);
+        let (out, _) = model.forward(&ids, &rope, load.chunk, load.key_block, attn_fused, None);
         let _ = out.to_data();
         device.sync()?;
         let dt = t0.elapsed().as_secs_f64();

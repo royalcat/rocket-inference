@@ -1125,3 +1125,57 @@ taskset -c 0-3 ./rope_bench                       # 82 + 2777 tokens, f32 + bf16
 taskset -c 0-3 ./rope_bench --tokens 2777 --dtypes f32 --layers 2 --reps 1   # quick shape
 taskset -c 0-3 ./rope_bench --skip-npu            # the two host arms only
 ```
+
+## Prefix K/V cache (qwen3, 2026-11-22, branch `kv-cache-models`)
+
+The family-agnostic P0 store (format `f2`, `src/util/kv_cache.rs`) gained a Qwen3
+adapter (`src/qwen3_embedding/cache.rs`). Its block payload is **exactly** the 28
+layers' post-RoPE K/V — `2*28` sections of `128 * 8 kv-heads * 128 head_dim * 4 B`,
+so **28 MiB/block**, no final-hidden section (unlike Clef's 25 MiB/block with
+hidden). The chained SHA-256 namespace, `flock`, CRC checks and LRU budget are
+unchanged. The `variant` includes dtype, q8, text/text-attn placement, CPU kernel,
+chunk/key-block, NPU threads and geometry, so a placement change cannot read
+another placement's K/V.
+
+**Forward contract.** `Qwen3Embedding::forward(ids: &[u32], rope, attn_chunk,
+key_block, fused, cache: Option<&KvCache>) -> (Tensor<2>, CacheStats)` builds its own
+`[1, n]` id tensor on the model's device. With `cache = None` the path is unchanged.
+The planner takes `p = min(hit.rows, n-1)` rounded down to whole blocks (a full hit
+always leaves one row for last-token pooling); a cold pass captures
+`(n-1)/128` whole blocks. Only `ids[p..]` run through the backbone. Every layer
+receives the cached K/V as an extra `[1, p, kv*d]` f32 tensor (cast to the body
+dtype) and `pos0 = p`:
+- **NPU**: keys/values are concatenated to `[1, p+s, kv*d]` and passed to
+  `util::causal::causal_attention(..., q_offset = p, chunk)`, which reads absolute
+  keys `[0, p+s)`;
+- **fused CPU**: keys/values become `[B, KV, p+s, D]` and the flex attention kernel
+  applies its own `seq_kv - seq_q == p` causal offset;
+- **blocked CPU**: key blocks cover `[0, kn)`, `n_blocks = (p+q1).div_ceil(kb)`
+  and the diagonal mask is `col <= p+q0+row` (with `p=0` the original arithmetic).
+Capture writes the post-RoPE K/V prefix (layer-major K then V) after every layer
+of a cold pass; a failed section write makes `commit` refuse the chain, never the
+request. A validation failure on a hit invalidates the chain and re-captures in
+the same pass.
+
+**Host gates (dev host, `Device::default()` = flex, synthetic 2-layer model, 300
+deterministic ids, 128-token blocks, 2 blocks captured):**
+- causal-offset property test (`attention(q_all, k_all, v_all)` vs
+  `attention(q_all[128..], k_all, v_all)`): tail cosine **1.000000000000**,
+  **bit-identical**;
+- full vs cold (cache installed, no hit): **bit-identical** embedding;
+  `hit=0, computed=300, captured=256`, `write_bytes = 256 * payload/128`;
+- full vs warm (fused CPU): cosine **1.000000000000**, **bit-identical**;
+  `hit=256, computed=44, captured=0`, `read_bytes = 256 * payload/128`;
+- full vs warm (blocked CPU, chunk 64/key-block 64): cosine **1.000000000000**
+  (not bit-identical: the band moves inside the key-block grid);
+- a fresh opener of the same namespace hits the same 256 rows.
+Planner cases: `n<128` never hits/captures, `n==128` captures 0, `n==129`
+captures 1 block, `n==256` with a full hit clamps to `p=128`. The real-checkpoint
+gate (`$HOME/models/qwen3-embedding-0.6b`, 512 tokens, full/cold/warm) is a
+`#[test]` that returns early when the checkpoint is absent; it was skipped here
+(no local copy on the dev host). No board run in this phase.
+
+`serve` installs the cache in the `Family::Qwen3Embed` arm and adds
+`cache_hit_rows`/`cache_read_mib`/`cache_write_mib` to the `embedding` request log
+line and span (only when non-zero). `embed` installs it too and prints one summary
+line; `bench` deliberately passes `None` and prints that it measures cold prefill.

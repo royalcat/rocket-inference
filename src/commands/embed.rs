@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use burn::prelude::*;
-use burn::tensor::{DType, Int, TensorData};
+use burn::tensor::DType;
 
 use crate::cli::{AttnKernel, FlagArgs, LoadArgs, ResolvedLoad};
 use crate::commands::embed_input::{
@@ -15,6 +14,7 @@ use crate::commands::resolve;
 use crate::family::Family;
 use crate::gemma::embeddinggemma::load::load_model as emb2_load_model;
 use crate::gemma::embeddinggemma::model::{stage_stats, stage_stats_reset};
+use crate::qwen3_embedding::cache as qwen3_cache;
 use crate::qwen3_embedding::load::{NpuOpts as Qwen3NpuOpts, load_model as qwen3_load_model};
 use crate::util::checkpoint::Checkpoint;
 use crate::util::device;
@@ -90,18 +90,35 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
     if n == 0 {
         bail!("empty input");
     }
-    let ids_i64: Vec<i64> = ids.iter().map(|&t| t as i64).collect();
-    let input = Tensor::<2, Int>::from_data(TensorData::new(ids_i64, [1, n]), &device);
     let rope = RopeCache::new(n, cfg.head_dim, cfg.rope_theta, load.dtype, &device);
+    let cache = load.kv_cache.as_ref().and_then(|opts| {
+        qwen3_cache::install(
+            opts,
+            &load.model_dir,
+            &cfg,
+            &qwen3_cache::variant(load, &cfg),
+        )
+    });
 
     let t0 = Instant::now();
-    let out = model.forward(
-        input,
+    let (out, stats) = model.forward(
+        &ids,
         &rope,
         load.chunk,
         load.key_block,
         load.attn_kernel == AttnKernel::Fused,
+        cache.as_ref(),
     );
+    if cache.is_some() {
+        println!(
+            "cache: hit {} rows, computed {}, captured {}, read {:.1} MiB, wrote {:.1} MiB",
+            stats.hit_rows,
+            stats.computed_rows,
+            stats.captured_rows,
+            stats.read_mib(),
+            stats.write_mib(),
+        );
+    }
     let vec: Vec<f32> = out
         .cast(DType::F32)
         .to_data()

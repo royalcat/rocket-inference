@@ -63,7 +63,8 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
     }
     if load.family != Family::Clef && load.kv_cache.is_some() {
         eprintln!(
-            "kv cache: the {} model has no cache implementation yet (ignoring --kv-cache-dir)",
+            "kv cache: the {} model cannot use a prefix cache (bidirectional attention); \
+             ignoring --kv-cache-dir",
             load.family.name()
         );
     }

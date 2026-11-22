@@ -96,6 +96,14 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
             let (model, cfg) =
                 qwen3_load::load_model(&mut ckpt, load.dtype, load.quant_q8, npu, &device)?;
             let tokenizer = ckpt.tokenizer()?;
+            let kv_cache = load.kv_cache.as_ref().and_then(|opts| {
+                crate::qwen3_embedding::cache::install(
+                    opts,
+                    &model_dir,
+                    &cfg,
+                    &crate::qwen3_embedding::cache::variant(&load, &cfg),
+                )
+            });
             (
                 Engine::Qwen3(Box::new(Qwen3Engine {
                     model,
@@ -107,6 +115,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                     key_block: load.key_block,
                     attn_fused: crate::cli::AttnKernel::Fused == load.attn_kernel,
                     max_tokens,
+                    kv_cache,
                 })),
                 Capabilities {
                     embeddings: true,
@@ -299,9 +308,16 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
         }
     };
 
-    if family != Family::Clef && load.kv_cache.is_some() {
+    if !matches!(family, Family::Clef | Family::Qwen3Embed) && load.kv_cache.is_some() {
+        let why = match family {
+            // Both use bidirectional attention: a causal K/V prefix is not reusable.
+            Family::Emb2 | Family::Decision => "does not apply (bidirectional attention)",
+            Family::Intent => "is not implemented yet (P3)",
+            // Gemma 4 is causal but has no cache adapter yet.
+            _ => "has no cache implementation yet",
+        };
         eprintln!(
-            "kv cache: the {} model has no cache implementation yet (ignoring --kv-cache-dir)",
+            "kv cache: the {} model {why} (ignoring --kv-cache-dir)",
             family.name()
         );
     }

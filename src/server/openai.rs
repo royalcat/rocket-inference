@@ -193,7 +193,16 @@ pub(crate) async fn embeddings(
     let (result, timing) = state
         .compute(move |engine| engine.embed_texts(request))
         .await?;
-    log::embedding(&state, "embeddings", inputs, result.tokens, &timing);
+    log::embedding(
+        &state,
+        "embeddings",
+        inputs,
+        result.tokens,
+        &timing,
+        result.cache_hit_rows,
+        result.cache_read_mib,
+        result.cache_write_mib,
+    );
 
     let data: Vec<EmbeddingData> = result
         .vectors

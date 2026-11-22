@@ -31,12 +31,16 @@ fn round(v: f64, scale: f64) -> f64 {
 /// inputs; media preparation is included in `compute_s`, `encode_s` splits out
 /// the vision-tower forwards and `vision_attn` names the tower's attention mode
 /// (both absent for text-only requests).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn embedding(
     state: &AppState,
     endpoint: &'static str,
     inputs: usize,
     tokens: usize,
     timing: &RequestTiming,
+    cache_hit_rows: usize,
+    cache_read_mib: f64,
+    cache_write_mib: f64,
 ) {
     // The span attributes keep the raw timings; the log line keeps its
     // rounded presentation (and the exact field order).
@@ -60,7 +64,17 @@ pub(crate) fn embedding(
         span.set_attribute("vision_attn", vision_attn);
     }
     span.set_attribute("rss_mib", rss);
+    if cache_hit_rows > 0 {
+        span.set_attribute("cache_hit_rows", as_i64(cache_hit_rows));
+        span.set_attribute("cache_read_mib", cache_read_mib);
+    }
+    if cache_write_mib > 0.0 {
+        span.set_attribute("cache_write_mib", cache_write_mib);
+    }
 
+    let cache_hit_rows = (cache_hit_rows > 0).then_some(cache_hit_rows);
+    let cache_read_mib = (cache_read_mib > 0.0).then(|| round(cache_read_mib, 10.0));
+    let cache_write_mib = (cache_write_mib > 0.0).then(|| round(cache_write_mib, 10.0));
     info!(
         endpoint = %endpoint,
         model = %state.settings.model_name,
@@ -71,6 +85,9 @@ pub(crate) fn embedding(
         tok_s,
         encode_s,
         vision_attn,
+        cache_hit_rows,
+        cache_read_mib,
+        cache_write_mib,
         rss_mib = round(rss, 10.0),
         "embedding request"
     );

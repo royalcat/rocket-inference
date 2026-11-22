@@ -43,3 +43,16 @@ of the CPU time of the CPU-only path.
 `--quant q8` only applies to CPU-resident weights; with NPU projections the packed weights
 come from the model dtype. One-shot runs use the same flags:
 `rocket-inference bench --model-dir $M --text-file data/bench_text.txt --reps 2`.
+
+## Prefix K/V cache (long documents)
+
+`--kv-cache-dir /mnt/nvme/qwen3-kv [--kv-cache-mb 4096]` (env `ROCKET_KV_CACHE_DIR` /
+`ROCKET_KV_CACHE_MB`) caches 128-token blocks of post-RoPE K/V on disk (28 MiB per
+block at this model; f32, content-addressed by token ids, no prompt text on disk).
+It works on the CPU (fused and blocked) and NPU paths. Put the **shared text first**
+so it is a prefix of every request; one warm pass then recomputes only the suffix
+(a hit is clamped to `n-1` rows for last-token pooling). A full hit on a 300-token
+prompt computes 44 rows and reads 256 cached rows. `serve` and one-shot `embed`
+install it; `bench` deliberately ignores it (it measures cold prefill). The
+`embedding request` log line gains `cache_hit_rows`/`cache_read_mib`/
+`cache_write_mib` when non-zero. Media inputs are not cached.
