@@ -11,6 +11,7 @@ pub mod audio;
 pub mod autoround_store;
 #[cfg(test)]
 mod batch_tests;
+pub mod cache;
 pub mod encode;
 pub mod engine;
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]

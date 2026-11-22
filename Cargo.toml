@@ -89,6 +89,8 @@ libc = "0.2"
 half = "2"
 # Clef pack checksums (manifest sha256 of every pack file).
 sha2 = "0.10"
+# Clef prefix K/V cache: per-block payload checksum (already transitive via burn).
+crc32fast = "1"
 # Host-side row kernels: the int8 token table's quantize/dequantize passes (the
 # same rayon the flex backend uses; no extra crate in the graph).
 rayon = "1"

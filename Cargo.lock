@@ -6471,6 +6471,7 @@ dependencies = [
  "burn",
  "burn-rocket",
  "burn-store",
+ "crc32fast",
  "fancy-regex",
  "gemm",
  "gguf-rs",

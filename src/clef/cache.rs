@@ -1,0 +1,1385 @@
+//! Disk-backed prefix K/V cache for the Clef-Omni thinker (format `f1`).
+//!
+//! The cache stores, per 128-token block of a record prefix, the attention K/V of every
+//! thinker layer plus the block's final hidden rows. Blocks are content-addressed by a
+//! chained SHA-256 of their token ids, so the longest cached prefix of a record is found
+//! by walking the chain and testing file existence — no index, no prompt text on disk.
+//!
+//! Namespace: `<root>/clef/f1/<model-fingerprint>/<variant>/`, with `blocks/<aa>/<bb>/`
+//! holding `<hash>.bin`/`.part` files and `chains/<root>.json` registering a chain for
+//! eviction/GC only. A `flock(LOCK_EX|LOCK_NB)` on `lock` is held for the cache's lifetime;
+//! a second opener is disabled rather than an error.
+//!
+//! This module is deliberately standalone: it does not know about the model, and later
+//! phases wire it into the attention passes. Failures are `anyhow::Error`s; nothing is
+//! printed to stdout/stderr.
+
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    os::{fd::AsRawFd, unix::fs::FileExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const BLOCK_TOKENS: usize = 128;
+
+const MAGIC: [u8; 4] = *b"CLKV";
+/// 64-byte aligned so every per-layer slice starts on a cache line.
+const HEADER_BYTES: usize = 128;
+/// Offsets into the fixed header (all little-endian).
+const OFF_MAGIC: usize = 0;
+const OFF_FORMAT: usize = 4;
+const OFF_HEADER_BYTES: usize = 8;
+const OFF_ROWS: usize = 12;
+const OFF_LAYERS: usize = 16;
+const OFF_KV_HEADS: usize = 20;
+const OFF_HEAD_DIM: usize = 24;
+const OFF_HIDDEN: usize = 28;
+const OFF_BLOCK_INDEX: usize = 32;
+const OFF_PAYLOAD_BYTES: usize = 36;
+const OFF_PAYLOAD_CRC: usize = 44;
+const OFF_RESERVED: usize = 48;
+const OFF_HEADER_CRC: usize = 52;
+const OFF_PARENT: usize = 64;
+const OFF_SELF: usize = 96;
+/// Bytes of the header covered by the header CRC (`[0, OFF_HEADER_CRC)`).
+const HEADER_CRC_LEN: usize = OFF_HEADER_CRC;
+const F32: usize = 4;
+const READ_CHUNK: usize = 64 * 1024;
+
+// -------------------------------------------------------------------------------------
+// Public types
+// -------------------------------------------------------------------------------------
+
+/// Geometry of one block's payload. A block is `layers` K/V pairs plus final hidden rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub layers: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub hidden: usize,
+}
+
+impl Geometry {
+    fn validate(&self) -> Result<()> {
+        if self.layers == 0 || self.kv_heads == 0 || self.head_dim == 0 || self.hidden == 0 {
+            bail!(
+                "cache geometry must be non-zero (layers={}, kv_heads={}, head_dim={}, hidden={})",
+                self.layers,
+                self.kv_heads,
+                self.head_dim,
+                self.hidden
+            );
+        }
+        Ok(())
+    }
+
+    fn kv_width(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+
+    /// Bytes of one layer's K (or V) slice in a block.
+    fn layer_bytes(&self) -> usize {
+        BLOCK_TOKENS * self.kv_width() * F32
+    }
+
+    fn hidden_bytes(&self) -> usize {
+        BLOCK_TOKENS * self.hidden * F32
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.layers * 2 * self.layer_bytes() + self.hidden_bytes()
+    }
+
+    fn file_bytes(&self) -> usize {
+        HEADER_BYTES + self.payload_bytes()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub root: PathBuf,
+    pub model_fingerprint: String,
+    pub variant: String,
+    pub geometry: Geometry,
+    /// 0 = unlimited.
+    pub budget_bytes: u64,
+}
+
+/// Result of `open`. A held lock disables the cache instead of failing the caller.
+pub enum Open {
+    Enabled(KvCache),
+    Disabled(String),
+}
+
+/// The longest cached whole-block prefix found by `match_len`. The chain hashes are
+/// private: they let `reader` validate each block's parent/self header fields.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub blocks: usize,
+    pub rows: usize,
+    hashes: Vec<[u8; 32]>,
+}
+
+/// An open cache. Cheap to clone; all state behind one `Arc`.
+#[derive(Clone)]
+pub struct KvCache {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    ns: PathBuf,
+    blocks_dir: PathBuf,
+    chains_dir: PathBuf,
+    geometry: Geometry,
+    seed: [u8; 32],
+    budget_bytes: u64,
+    /// Holds the `flock` for the cache's lifetime.
+    _lock: File,
+    /// Serializes chain registration + eviction metadata (never the block payload I/O).
+    gc: Mutex<()>,
+}
+
+impl KvCache {
+    pub fn dir(&self) -> &Path {
+        &self.inner.ns
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.inner.geometry
+    }
+
+    /// Longest cached whole-block prefix of `ids`. File-existence/stat based: payloads
+    /// are not read. Stops at the first missing or wrong-sized block file.
+    pub fn match_len(&self, ids: &[u32]) -> Hit {
+        let mut hashes = vec![self.inner.seed];
+        let mut prev = self.inner.seed;
+        let mut blocks = 0usize;
+        while (blocks + 1) * BLOCK_TOKENS <= ids.len() {
+            let start = blocks * BLOCK_TOKENS;
+            let h = next_hash(&prev, &ids[start..start + BLOCK_TOKENS]);
+            let path = block_path(&self.inner.blocks_dir, &h);
+            match fs::metadata(&path) {
+                Ok(m) if m.len() == self.inner.geometry.file_bytes() as u64 => {}
+                _ => break,
+            }
+            hashes.push(h);
+            prev = hashes[hashes.len() - 1];
+            blocks += 1;
+        }
+        Hit {
+            blocks,
+            rows: blocks * BLOCK_TOKENS,
+            hashes,
+        }
+    }
+
+    /// Open every block of `hit` once and validate its header + payload CRC.
+    pub fn reader(&self, hit: &Hit) -> Result<Reader> {
+        if hit.hashes.len() != hit.blocks + 1 {
+            bail!(
+                "invalid hit: {} blocks but {} hashes",
+                hit.blocks,
+                hit.hashes.len()
+            );
+        }
+        let g = self.inner.geometry;
+        let payload_bytes = g.payload_bytes() as u64;
+        let mut files = Vec::with_capacity(hit.blocks);
+        for (j, hash) in hit.hashes[1..].iter().enumerate() {
+            let file = File::open(block_path(&self.inner.blocks_dir, hash))
+                .with_context(|| format!("open cached block {j}"))?;
+            let mut header = [0u8; HEADER_BYTES];
+            file.read_exact_at(&mut header, 0)
+                .with_context(|| format!("read header of cached block {j}"))?;
+            let h = parse_header(&header, &g)?;
+            if h.block_index as usize != j {
+                bail!("cached block {j} has block index {}", h.block_index);
+            }
+            if h.parent != hit.hashes[j] {
+                bail!("cached block {j} has the wrong parent hash");
+            }
+            if h.self_hash != *hash {
+                bail!("cached block {j} has the wrong self hash");
+            }
+            if h.payload_bytes != payload_bytes {
+                bail!(
+                    "cached block {j} payload bytes {} != {}",
+                    h.payload_bytes,
+                    payload_bytes
+                );
+            }
+            let crc = payload_crc(&file, payload_bytes)
+                .with_context(|| format!("read payload of cached block {j}"))?;
+            if crc != h.payload_crc {
+                bail!(
+                    "cached block {j} payload CRC mismatch ({:08x} != {:08x})",
+                    crc,
+                    h.payload_crc
+                );
+            }
+            files.push(file);
+        }
+        Ok(Reader {
+            inner: Arc::clone(&self.inner),
+            files,
+            rows: hit.rows,
+        })
+    }
+
+    /// Start capturing blocks `[0, blocks)` of `ids`. `blocks` must be at least one and
+    /// fit in `ids`. Writes go to `.part` files; `commit` renames them into place.
+    pub fn capture(&self, ids: &[u32], blocks: usize) -> Result<Capture> {
+        if blocks == 0 {
+            bail!("capture needs at least one whole block");
+        }
+        if blocks * BLOCK_TOKENS > ids.len() {
+            bail!(
+                "capture of {blocks} blocks needs at least {} ids, got {}",
+                blocks * BLOCK_TOKENS,
+                ids.len()
+            );
+        }
+        let g = self.inner.geometry;
+        let mut hashes = Vec::with_capacity(blocks + 1);
+        hashes.push(self.inner.seed);
+        let mut writers = Vec::with_capacity(blocks);
+        for j in 0..blocks {
+            let start = j * BLOCK_TOKENS;
+            let h = next_hash(&hashes[j], &ids[start..start + BLOCK_TOKENS]);
+            hashes.push(h);
+            let path = part_path(&self.inner.blocks_dir, &h);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .read(true)
+                .create_new(true)
+                .open(&path)
+                .with_context(|| format!("create capture part for block {j}"))?;
+            // Reserve the full file now so stat() on a stray `.part` sees the right size.
+            file.set_len(g.file_bytes() as u64)?;
+            writers.push(PartWriter {
+                file,
+                path,
+                hash: h,
+            });
+        }
+        Ok(Capture {
+            inner: Arc::clone(&self.inner),
+            writers,
+            hashes,
+            layers_written: vec![false; g.layers],
+            final_written: false,
+            committed: false,
+        })
+    }
+
+    /// Remove chains that reference any block of `hit`, then clean up blocks that are no
+    /// longer referenced by a live chain. Used when a pass fails validation.
+    pub fn invalidate(&self, hit: &Hit) {
+        let _guard = match self.inner.gc.lock() {
+            Ok(g) => g,
+            Err(_) => return, // poisoned: nothing safe to do
+        };
+        let doomed: HashSet<&[u8; 32]> = hit.hashes[1..].iter().collect();
+        let chains = match self.scan_chains(false) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        for c in &chains {
+            if c.blocks.iter().any(|h| doomed.contains(h)) {
+                let _ = fs::remove_file(&c.path);
+            }
+        }
+        let remaining = self.scan_chains(false).unwrap_or_default();
+        let _ = self.remove_orphans(&remaining);
+    }
+
+    // ---- namespace / lifecycle -------------------------------------------------------
+
+    /// Create the namespace, take the lock, GC, then enforce the budget.
+    fn open(cfg: Config) -> Result<Open> {
+        cfg.geometry.validate()?;
+        let fp = safe_component(&cfg.model_fingerprint);
+        let variant = safe_component(&cfg.variant);
+        let ns = cfg
+            .root
+            .join("clef")
+            .join(format!("f{}", FORMAT_VERSION))
+            .join(fp)
+            .join(variant);
+        let blocks_dir = ns.join("blocks");
+        let chains_dir = ns.join("chains");
+        fs::create_dir_all(&blocks_dir)?;
+        fs::create_dir_all(&chains_dir)?;
+
+        let lock_path = ns.join("lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            // On Linux EWOULDBLOCK == EAGAIN; EAGAIN covers both here.
+            if err.raw_os_error() == Some(libc::EAGAIN) {
+                return Ok(Open::Disabled(format!(
+                    "clef K/V cache at {} is locked by another opener",
+                    ns.display()
+                )));
+            }
+            return Err(err).with_context(|| format!("flock {}", lock_path.display()));
+        }
+
+        let inner = Arc::new(Inner {
+            ns,
+            blocks_dir,
+            chains_dir,
+            geometry: cfg.geometry,
+            seed: seed(&cfg.model_fingerprint, &cfg.variant),
+            budget_bytes: cfg.budget_bytes,
+            _lock: lock,
+            gc: Mutex::new(()),
+        });
+        let cache = KvCache { inner };
+        cache.gc_scan()?;
+        cache.enforce_budget(None)?;
+        Ok(Open::Enabled(cache))
+    }
+
+    /// Scan chains, dropping malformed ones and orphan/`.part` files.
+    fn gc_scan(&self) -> Result<()> {
+        let chains = self.scan_chains(true)?;
+        self.remove_orphans(&chains)
+    }
+
+    fn scan_chains(&self, cleanup_invalid: bool) -> Result<Vec<ChainMeta>> {
+        let mut out = Vec::new();
+        let rd = fs::read_dir(&self.inner.chains_dir)?;
+        for entry in rd {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                if cleanup_invalid {
+                    let _ = fs::remove_file(&path); // stray / .part
+                }
+                continue;
+            }
+            match read_chain(&path, &self.inner) {
+                Some(meta) => out.push(meta),
+                None => {
+                    if cleanup_invalid {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove every `.bin` not referenced by a live chain and every `.part` file.
+    fn remove_orphans(&self, chains: &[ChainMeta]) -> Result<()> {
+        let referenced: HashSet<&[u8; 32]> = chains.iter().flat_map(|c| c.blocks.iter()).collect();
+        for aa in fs::read_dir(&self.inner.blocks_dir)? {
+            let aa = aa?.path();
+            if !aa.is_dir() {
+                if aa.is_file() {
+                    let _ = fs::remove_file(&aa);
+                }
+                continue;
+            }
+            for bb in fs::read_dir(&aa)? {
+                let bb = bb?.path();
+                if !bb.is_dir() {
+                    if bb.is_file() {
+                        let _ = fs::remove_file(&bb);
+                    }
+                    continue;
+                }
+                for f in fs::read_dir(&bb)? {
+                    let path = f?.path();
+                    let is_bin = path.extension().and_then(|s| s.to_str()) == Some("bin");
+                    let keep = is_bin
+                        && path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .and_then(parse_hex32)
+                            .map(|h| referenced.contains(&h))
+                            .unwrap_or(false);
+                    if !keep {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_budget(&self, protect: Option<&str>) -> Result<()> {
+        let _guard = self
+            .inner
+            .gc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("clef cache gc mutex poisoned"))?;
+        self.enforce_locked(protect)
+    }
+
+    /// Evict oldest-first (by chain-root mtime) until unique block bytes fit the budget.
+    /// The chain named by `protect` is never evicted. Shared blocks survive as long as a
+    /// remaining chain references them.
+    fn enforce_locked(&self, protect: Option<&str>) -> Result<()> {
+        let mut chains = self.scan_chains(false)?;
+        chains.sort_by_key(|c| c.mtime);
+        if self.inner.budget_bytes != 0 {
+            loop {
+                let bytes: u64 = unique_hashes(&chains)
+                    .into_iter()
+                    .map(|_| self.inner.geometry.file_bytes() as u64)
+                    .sum();
+                if bytes <= self.inner.budget_bytes {
+                    break;
+                }
+                let idx = chains.iter().position(|c| Some(c.root.as_str()) != protect);
+                match idx {
+                    Some(i) => {
+                        let _ = fs::remove_file(&chains[i].path);
+                        chains.remove(i);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.remove_orphans(&chains)
+    }
+}
+
+/// Open a cache. A conflicting lock returns `Open::Disabled`.
+pub fn open(cfg: Config) -> Result<Open> {
+    KvCache::open(cfg)
+}
+
+/// Reader for one pass's cached prefix. All block files are opened in `KvCache::reader`.
+pub struct Reader {
+    inner: Arc<Inner>,
+    files: Vec<File>,
+    rows: usize,
+}
+
+impl Reader {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Fill `k`/`v` with layer `layer`'s prefix K/V, `[rows, kv_heads*head_dim]` each.
+    pub fn read_layer(&mut self, layer: usize, k: &mut [f32], v: &mut [f32]) -> Result<()> {
+        let g = self.inner.geometry;
+        if layer >= g.layers {
+            bail!("layer {layer} out of range ({} layers)", g.layers);
+        }
+        let need = self.rows * g.kv_width();
+        if k.len() < need || v.len() < need {
+            bail!(
+                "read_layer buffers too short: need {need} f32, got k={} v={}",
+                k.len(),
+                v.len()
+            );
+        }
+        let layer_bytes = g.layer_bytes();
+        let k_off = HEADER_BYTES + layer * 2 * layer_bytes;
+        let v_off = k_off + layer_bytes;
+        for (j, file) in self.files.iter().enumerate() {
+            let dst = j * BLOCK_TOKENS * g.kv_width();
+            read_f32_at(file, k_off, &mut k[dst..dst + BLOCK_TOKENS * g.kv_width()])?;
+            read_f32_at(file, v_off, &mut v[dst..dst + BLOCK_TOKENS * g.kv_width()])?;
+        }
+        Ok(())
+    }
+
+    /// Fill `out` with the final hidden rows, `[rows, hidden]`.
+    pub fn read_final_hidden(&mut self, out: &mut [f32]) -> Result<()> {
+        let g = self.inner.geometry;
+        let need = self.rows * g.hidden;
+        if out.len() < need {
+            bail!(
+                "read_final_hidden buffer too short: need {need}, got {}",
+                out.len()
+            );
+        }
+        let off = HEADER_BYTES + g.layers * 2 * g.layer_bytes();
+        for (j, file) in self.files.iter().enumerate() {
+            let dst = j * BLOCK_TOKENS * g.hidden;
+            read_f32_at(file, off, &mut out[dst..dst + BLOCK_TOKENS * g.hidden])?;
+        }
+        Ok(())
+    }
+}
+
+struct PartWriter {
+    file: File,
+    path: PathBuf,
+    hash: [u8; 32],
+}
+
+/// Incremental capture of a chain. Dropping without `commit` removes the `.part` files.
+pub struct Capture {
+    inner: Arc<Inner>,
+    writers: Vec<PartWriter>,
+    /// `[seed, block0 self, block1 self, ...]`.
+    hashes: Vec<[u8; 32]>,
+    layers_written: Vec<bool>,
+    final_written: bool,
+    committed: bool,
+}
+
+impl Capture {
+    pub fn rows(&self) -> usize {
+        self.writers.len() * BLOCK_TOKENS
+    }
+
+    /// Write layer `layer`'s K/V prefix rows. `k`/`v` are `[rows, kv_heads*head_dim]`.
+    pub fn layer(&mut self, layer: usize, k: &[f32], v: &[f32]) -> Result<()> {
+        let g = self.inner.geometry;
+        if layer >= g.layers {
+            bail!("layer {layer} out of range ({} layers)", g.layers);
+        }
+        let need = self.rows() * g.kv_width();
+        if k.len() < need || v.len() < need {
+            bail!(
+                "layer buffers too short: need {need} f32, got k={} v={}",
+                k.len(),
+                v.len()
+            );
+        }
+        let layer_bytes = g.layer_bytes();
+        let k_off = HEADER_BYTES + layer * 2 * layer_bytes;
+        let v_off = k_off + layer_bytes;
+        for (j, w) in self.writers.iter().enumerate() {
+            let src = j * BLOCK_TOKENS * g.kv_width();
+            write_f32_at(&w.file, k_off, &k[src..src + BLOCK_TOKENS * g.kv_width()])?;
+            write_f32_at(&w.file, v_off, &v[src..src + BLOCK_TOKENS * g.kv_width()])?;
+        }
+        self.layers_written[layer] = true;
+        Ok(())
+    }
+
+    /// Write the final hidden rows, `[rows, hidden]`.
+    pub fn final_hidden(&mut self, hidden: &[f32]) -> Result<()> {
+        let g = self.inner.geometry;
+        let need = self.rows() * g.hidden;
+        if hidden.len() < need {
+            bail!(
+                "final_hidden buffer too short: need {need}, got {}",
+                hidden.len()
+            );
+        }
+        let off = HEADER_BYTES + g.layers * 2 * g.layer_bytes();
+        for (j, w) in self.writers.iter().enumerate() {
+            let src = j * BLOCK_TOKENS * g.hidden;
+            write_f32_at(&w.file, off, &hidden[src..src + BLOCK_TOKENS * g.hidden])?;
+        }
+        self.final_written = true;
+        Ok(())
+    }
+
+    /// Finalize headers, rename `.part` -> `.bin`, register the chain, touch LRU and
+    /// enforce the budget. Returns `Ok(false)` when a single chain exceeds the budget.
+    pub fn commit(mut self) -> Result<bool> {
+        if self.layers_written.iter().any(|&b| !b) || !self.final_written {
+            bail!("incomplete capture: every layer and the final hidden rows must be written");
+        }
+        let g = self.inner.geometry;
+        let payload_bytes = g.payload_bytes() as u64;
+        let chain_bytes = self.writers.len() as u64 * g.file_bytes() as u64;
+        if self.inner.budget_bytes != 0 && chain_bytes > self.inner.budget_bytes {
+            // Drop removes the .part files.
+            return Ok(false);
+        }
+
+        // Finalize each header while the .part file is still open.
+        for (j, w) in self.writers.iter().enumerate() {
+            let crc = payload_crc(&w.file, payload_bytes)?;
+            let header = make_header(&g, j as u32, &self.hashes[j], &self.hashes[j + 1], crc);
+            w.file.write_all_at(&header, 0)?;
+            w.file.sync_all()?;
+        }
+
+        let mut renamed: Vec<PathBuf> = Vec::with_capacity(self.writers.len());
+        for w in &self.writers {
+            let bin = bin_path(&w.path);
+            if let Err(e) = fs::rename(&w.path, &bin) {
+                for p in &renamed {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e)
+                    .with_context(|| format!("rename block {} into place", w.path.display()));
+            }
+            renamed.push(bin);
+        }
+
+        let root = hex(&self.hashes[self.hashes.len() - 1]);
+        let cf = ChainFile {
+            root: root.clone(),
+            blocks: self.writers.iter().map(|w| hex(&w.hash)).collect(),
+            block_count: self.writers.len(),
+            bytes: chain_bytes,
+            created: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let chain_path = self.inner.chains_dir.join(format!("{root}.json"));
+        let part = self.inner.chains_dir.join(format!("{root}.part"));
+        fs::write(&part, serde_json::to_vec(&cf)?)?;
+        if let Err(e) = fs::rename(&part, &chain_path) {
+            for p in &renamed {
+                let _ = fs::remove_file(p);
+            }
+            return Err(e).context("register chain");
+        }
+        File::open(&chain_path)?.set_modified(SystemTime::now())?;
+
+        // Protect the chain we just committed from eviction.
+        {
+            let _guard = self
+                .inner
+                .gc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("clef cache gc mutex poisoned"))?;
+            // `enforce_locked` does not take the mutex itself; reuse the cache view
+            // over the same Arc so a Capture (which has no KvCache field) can call it.
+            KvCache {
+                inner: Arc::clone(&self.inner),
+            }
+            .enforce_locked(Some(&root))?;
+        }
+        self.committed = true;
+        Ok(true)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for w in &self.writers {
+            let _ = fs::remove_file(&w.path);
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------
+// Header / hashing / path helpers
+// -------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Header {
+    block_index: u32,
+    payload_bytes: u64,
+    payload_crc: u32,
+    parent: [u8; 32],
+    self_hash: [u8; 32],
+}
+
+fn make_header(
+    g: &Geometry,
+    block_index: u32,
+    parent: &[u8; 32],
+    self_hash: &[u8; 32],
+    payload_crc: u32,
+) -> [u8; HEADER_BYTES] {
+    let mut b = [0u8; HEADER_BYTES];
+    b[OFF_MAGIC..OFF_MAGIC + 4].copy_from_slice(&MAGIC);
+    put_u32(&mut b, OFF_FORMAT, FORMAT_VERSION);
+    put_u32(&mut b, OFF_HEADER_BYTES, HEADER_BYTES as u32);
+    put_u32(&mut b, OFF_ROWS, BLOCK_TOKENS as u32);
+    put_u32(&mut b, OFF_LAYERS, g.layers as u32);
+    put_u32(&mut b, OFF_KV_HEADS, g.kv_heads as u32);
+    put_u32(&mut b, OFF_HEAD_DIM, g.head_dim as u32);
+    put_u32(&mut b, OFF_HIDDEN, g.hidden as u32);
+    put_u32(&mut b, OFF_BLOCK_INDEX, block_index);
+    b[OFF_PAYLOAD_BYTES..OFF_PAYLOAD_BYTES + 8]
+        .copy_from_slice(&(g.payload_bytes() as u64).to_le_bytes());
+    put_u32(&mut b, OFF_PAYLOAD_CRC, payload_crc);
+    put_u32(&mut b, OFF_RESERVED, 0);
+    let crc = crc32fast::hash(&b[..HEADER_CRC_LEN]);
+    put_u32(&mut b, OFF_HEADER_CRC, crc);
+    b[OFF_PARENT..OFF_PARENT + 32].copy_from_slice(parent);
+    b[OFF_SELF..OFF_SELF + 32].copy_from_slice(self_hash);
+    b
+}
+
+fn parse_header(b: &[u8], g: &Geometry) -> Result<Header> {
+    if b.len() < HEADER_BYTES {
+        bail!("short block header: {} bytes", b.len());
+    }
+    if b[OFF_MAGIC..OFF_MAGIC + 4] != MAGIC {
+        bail!("bad block magic");
+    }
+    let crc = crc32fast::hash(&b[..HEADER_CRC_LEN]);
+    if get_u32(b, OFF_HEADER_CRC)? != crc {
+        bail!("block header CRC mismatch");
+    }
+    if get_u32(b, OFF_FORMAT)? != FORMAT_VERSION {
+        bail!("unsupported block format");
+    }
+    if get_u32(b, OFF_HEADER_BYTES)? as usize != HEADER_BYTES {
+        bail!("unsupported block header size");
+    }
+    if get_u32(b, OFF_ROWS)? as usize != BLOCK_TOKENS {
+        bail!("unsupported block rows");
+    }
+    if get_u32(b, OFF_LAYERS)? as usize != g.layers
+        || get_u32(b, OFF_KV_HEADS)? as usize != g.kv_heads
+        || get_u32(b, OFF_HEAD_DIM)? as usize != g.head_dim
+        || get_u32(b, OFF_HIDDEN)? as usize != g.hidden
+    {
+        bail!("block geometry does not match the cache geometry");
+    }
+    let mut parent = [0u8; 32];
+    parent.copy_from_slice(&b[OFF_PARENT..OFF_PARENT + 32]);
+    let mut self_hash = [0u8; 32];
+    self_hash.copy_from_slice(&b[OFF_SELF..OFF_SELF + 32]);
+    Ok(Header {
+        block_index: get_u32(b, OFF_BLOCK_INDEX)?,
+        payload_bytes: get_u64(b, OFF_PAYLOAD_BYTES)?,
+        payload_crc: get_u32(b, OFF_PAYLOAD_CRC)?,
+        parent,
+        self_hash,
+    })
+}
+
+fn put_u32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get_u32(b: &[u8], off: usize) -> Result<u32> {
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| anyhow::anyhow!("short header at offset {off}"))?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn get_u64(b: &[u8], off: usize) -> Result<u64> {
+    let s = b
+        .get(off..off + 8)
+        .ok_or_else(|| anyhow::anyhow!("short header at offset {off}"))?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(s);
+    Ok(u64::from_le_bytes(a))
+}
+
+fn read_f32_at(file: &File, offset: usize, out: &mut [f32]) -> Result<()> {
+    // f32 is a plain POD; on any supported target it is little-endian (x86/aarch64).
+    let raw =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * F32) };
+    file.read_exact_at(raw, offset as u64)?;
+    Ok(())
+}
+
+fn write_f32_at(file: &File, offset: usize, src: &[f32]) -> Result<()> {
+    let raw = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * F32) };
+    file.write_all_at(raw, offset as u64)?;
+    Ok(())
+}
+
+fn payload_crc(file: &File, bytes: u64) -> Result<u32> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = [0u8; READ_CHUNK];
+    let mut off = HEADER_BYTES as u64;
+    let mut left = bytes;
+    while left > 0 {
+        let n = (left as usize).min(READ_CHUNK);
+        file.read_exact_at(&mut buf[..n], off)?;
+        hasher.update(&buf[..n]);
+        off += n as u64;
+        left -= n as u64;
+    }
+    Ok(hasher.finalize())
+}
+
+/// seed = SHA-256(b"clef-kv\0" || format || '\0' || fingerprint || '\0' || variant).
+fn seed(model_fingerprint: &str, variant: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"clef-kv\0");
+    h.update(FORMAT_VERSION.to_le_bytes());
+    h.update(b"\0");
+    h.update(model_fingerprint.as_bytes());
+    h.update(b"\0");
+    h.update(variant.as_bytes());
+    to_array(h.finalize())
+}
+
+/// h_i = SHA-256(h_{i-1} || ids as little-endian u32).
+fn next_hash(prev: &[u8; 32], ids: &[u32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(prev);
+    for &id in ids {
+        h.update(id.to_le_bytes());
+    }
+    to_array(h.finalize())
+}
+
+fn to_array(v: impl AsRef<[u8]>) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(v.as_ref());
+    out
+}
+
+fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 || !b.iter().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (b[2 * i] as char).to_digit(16)? as u8;
+        let lo = (b[2 * i + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn block_path(blocks_dir: &Path, hash: &[u8; 32]) -> PathBuf {
+    let h = hex(hash);
+    blocks_dir
+        .join(&h[0..2])
+        .join(&h[2..4])
+        .join(format!("{h}.bin"))
+}
+
+fn part_path(blocks_dir: &Path, hash: &[u8; 32]) -> PathBuf {
+    let h = hex(hash);
+    let path = block_path(blocks_dir, hash);
+    path.with_file_name(format!("{h}.part"))
+}
+
+fn bin_path(part: &Path) -> PathBuf {
+    part.with_extension("bin")
+}
+
+/// Caller-supplied namespace components become plain directory names; the raw strings
+/// still feed the seed, so two different strings never share block hashes even if they
+/// sanitize to the same directory.
+fn safe_component(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() { "_".to_string() } else { out }
+}
+
+// -------------------------------------------------------------------------------------
+// Chain registration (eviction / GC only)
+// -------------------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ChainFile {
+    root: String,
+    blocks: Vec<String>,
+    block_count: usize,
+    bytes: u64,
+    created: u64,
+}
+
+struct ChainMeta {
+    root: String,
+    blocks: Vec<[u8; 32]>,
+    #[allow(dead_code)]
+    bytes: u64,
+    path: PathBuf,
+    mtime: SystemTime,
+}
+
+fn read_chain(path: &Path, inner: &Inner) -> Option<ChainMeta> {
+    let name = path.file_stem()?.to_str()?;
+    let raw = fs::read(path).ok()?;
+    let cf: ChainFile = serde_json::from_slice(&raw).ok()?;
+    if cf.root != name || cf.blocks.is_empty() || cf.block_count != cf.blocks.len() {
+        return None;
+    }
+    if cf.bytes != (cf.blocks.len() as u64) * (inner.geometry.file_bytes() as u64) {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity(cf.blocks.len());
+    for h in &cf.blocks {
+        if h.len() != 64
+            || !h
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return None;
+        }
+        let arr = parse_hex32(h)?;
+        if fs::metadata(block_path(&inner.blocks_dir, &arr))
+            .ok()?
+            .len()
+            != inner.geometry.file_bytes() as u64
+        {
+            return None;
+        }
+        blocks.push(arr);
+    }
+    let mtime = fs::metadata(path).ok()?.modified().ok()?;
+    Some(ChainMeta {
+        root: name.to_string(),
+        blocks,
+        bytes: cf.bytes,
+        path: path.to_path_buf(),
+        mtime,
+    })
+}
+
+fn unique_hashes(chains: &[ChainMeta]) -> HashSet<[u8; 32]> {
+    chains
+        .iter()
+        .flat_map(|c| c.blocks.iter().copied())
+        .collect()
+}
+
+// -------------------------------------------------------------------------------------
+// Unit tests
+// -------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static N: AtomicU64 = AtomicU64::new(0);
+
+    fn tmp(tag: &str) -> PathBuf {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("clef-kv-test-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn cleanup(d: &Path) {
+        let _ = fs::remove_dir_all(d);
+    }
+
+    fn geom() -> Geometry {
+        Geometry {
+            layers: 3,
+            kv_heads: 2,
+            head_dim: 4,
+            hidden: 8,
+        }
+    }
+
+    fn config(root: &Path, fp: &str, variant: &str, geometry: Geometry, budget: u64) -> Config {
+        Config {
+            root: root.to_path_buf(),
+            model_fingerprint: fp.to_string(),
+            variant: variant.to_string(),
+            geometry,
+            budget_bytes: budget,
+        }
+    }
+
+    fn enabled(root: &Path, fp: &str, variant: &str, geometry: Geometry, budget: u64) -> KvCache {
+        match open(config(root, fp, variant, geometry, budget)).unwrap() {
+            Open::Enabled(c) => c,
+            Open::Disabled(s) => panic!("unexpected lock conflict: {s}"),
+        }
+    }
+
+    fn ids(n: usize, base: u32) -> Vec<u32> {
+        (0..n).map(|i| base.wrapping_add(i as u32)).collect()
+    }
+
+    fn fill(buf: &mut [f32], salt: u32) {
+        for (i, x) in buf.iter_mut().enumerate() {
+            *x = ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(salt) as f32) / 1024.0;
+        }
+    }
+
+    fn cap_all(cache: &KvCache, id: &[u32], blocks: usize) -> Capture {
+        let g = cache.geometry();
+        let mut c = cache.capture(id, blocks).unwrap();
+        let kv = c.rows() * g.kv_width();
+        let h = c.rows() * g.hidden;
+        for layer in 0..g.layers {
+            let mut k = vec![0f32; kv];
+            let mut v = vec![0f32; kv];
+            fill(&mut k, 100 + layer as u32);
+            fill(&mut v, 200 + layer as u32);
+            c.layer(layer, &k, &v).unwrap();
+        }
+        let mut hidden = vec![0f32; h];
+        fill(&mut hidden, 300);
+        c.final_hidden(&hidden).unwrap();
+        c
+    }
+
+    fn assert_f32_eq(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "f32 mismatch at {i}");
+        }
+    }
+
+    // 1. Chain hashing is deterministic and parent-linked; block rounding.
+    #[test]
+    fn hashing_is_deterministic_and_parent_linked() {
+        let s = seed("model", "variant");
+        let b0 = ids(BLOCK_TOKENS, 0);
+        let b1 = ids(BLOCK_TOKENS, 1000);
+        let h1 = next_hash(&s, &b0);
+        assert_eq!(h1, next_hash(&s, &b0));
+        assert_ne!(h1, next_hash(&s, &ids(BLOCK_TOKENS, 1)));
+        let h2 = next_hash(&h1, &b1);
+        assert_ne!(h2, h1);
+        assert_ne!(h2, next_hash(&s, &b1));
+
+        let d = tmp("hash");
+        let cache = enabled(&d, "model", "variant", geom(), 0);
+        assert_eq!(cache.match_len(&ids(BLOCK_TOKENS - 1, 0)).blocks, 0);
+        assert_eq!(cache.match_len(&ids(BLOCK_TOKENS, 0)).blocks, 0); // nothing captured yet
+        drop(cache);
+        cleanup(&d);
+    }
+
+    // 2. Capture 3 blocks, commit, match_len==3, reader round-trips every layer exactly.
+    #[test]
+    fn capture_and_reader_roundtrip() {
+        let d = tmp("roundtrip");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let id = ids(3 * BLOCK_TOKENS, 7);
+        let g = cache.geometry();
+        let cap = cap_all(&cache, &id, 3);
+        assert_eq!(cap.rows(), 384);
+        assert!(cap.commit().unwrap());
+
+        let hit = cache.match_len(&id);
+        assert_eq!(hit.blocks, 3);
+        assert_eq!(hit.rows, 384);
+        let mut reader = cache.reader(&hit).unwrap();
+        assert_eq!(reader.rows(), 384);
+        for layer in 0..g.layers {
+            let mut k = vec![0f32; 384 * g.kv_width()];
+            let mut v = vec![0f32; 384 * g.kv_width()];
+            reader.read_layer(layer, &mut k, &mut v).unwrap();
+            let mut ek = vec![0f32; k.len()];
+            let mut ev = vec![0f32; v.len()];
+            fill(&mut ek, 100 + layer as u32);
+            fill(&mut ev, 200 + layer as u32);
+            assert_f32_eq(&k, &ek);
+            assert_f32_eq(&v, &ev);
+        }
+        let mut hidden = vec![0f32; 384 * g.hidden];
+        reader.read_final_hidden(&mut hidden).unwrap();
+        let mut eh = vec![0f32; hidden.len()];
+        fill(&mut eh, 300);
+        assert_f32_eq(&hidden, &eh);
+        drop(cache);
+        cleanup(&d);
+    }
+
+    // 3. A 2-block prefix hits 2 and shares the first 2 block files with the 3-block chain.
+    #[test]
+    fn prefix_hits_and_shares_blocks() {
+        let d = tmp("prefix");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let id = ids(3 * BLOCK_TOKENS, 7);
+        cap_all(&cache, &id, 3).commit().unwrap();
+        assert_eq!(cache.match_len(&id).blocks, 3);
+        assert_eq!(cache.match_len(&id[..2 * BLOCK_TOKENS]).blocks, 2);
+        let hit2 = cache.match_len(&id[..2 * BLOCK_TOKENS]);
+        assert_eq!(hit2.blocks, 2);
+        let mut r = cache.reader(&hit2).unwrap();
+        assert_eq!(r.rows(), 256);
+        let mut k = vec![0f32; 256 * geom().kv_width()];
+        let mut v = vec![0f32; k.len()];
+        r.read_layer(0, &mut k, &mut v).unwrap();
+        assert_f32_eq(&k[..BLOCK_TOKENS * geom().kv_width()], &{
+            let mut e = vec![0f32; BLOCK_TOKENS * geom().kv_width()];
+            fill(&mut e, 100);
+            e
+        });
+        drop(r); // the Reader holds an Arc<Inner>, and thus the flock
+        drop(cache);
+
+        // A fresh opener capturing the prefix writes the very same `.part` paths.
+        let cache2 = enabled(&d, "m", "v", geom(), 0);
+        let cap = cache2.capture(&id[..2 * BLOCK_TOKENS], 2).unwrap();
+        for (j, w) in cap.writers.iter().enumerate() {
+            let existing = block_path(&cache2.inner.blocks_dir, &w.hash);
+            assert!(existing.exists(), "shared block {j} is missing");
+            assert_eq!(w.path, part_path(&cache2.inner.blocks_dir, &w.hash));
+        }
+        drop(cap); // no commit: no chain added, shared .bin files remain
+        assert_eq!(cache2.match_len(&id).blocks, 3);
+        drop(cache2);
+        cleanup(&d);
+    }
+
+    // 4. Drop without commit leaves no .bin/chain; stray .part/orphans are GC'd on open.
+    #[test]
+    fn drop_capture_cleanup_and_open_gc() {
+        let d = tmp("gc");
+        {
+            let cache = enabled(&d, "m", "v", geom(), 0);
+            let cap = cap_all(&cache, &ids(2 * BLOCK_TOKENS, 0), 2);
+            drop(cap);
+            assert!(!has_any_bin(&cache.inner.blocks_dir));
+            assert_eq!(fs::read_dir(&cache.inner.chains_dir).unwrap().count(), 0);
+        }
+        // Leave a stray .part and an orphan .bin by hand.
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let stray_hash = next_hash(&cache.inner.seed, &ids(BLOCK_TOKENS, 999));
+        let stray = part_path(&cache.inner.blocks_dir, &stray_hash);
+        fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        fs::write(&stray, b"junk").unwrap();
+        let orphan = block_path(
+            &cache.inner.blocks_dir,
+            &next_hash(&cache.inner.seed, &ids(BLOCK_TOKENS, 1234)),
+        );
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"junk").unwrap();
+        drop(cache);
+
+        let cache = enabled(&d, "m", "v", geom(), 0); // GC on open
+        assert!(!stray.exists());
+        assert!(!orphan.exists());
+        drop(cache);
+        cleanup(&d);
+    }
+
+    fn has_any_bin(dir: &Path) -> bool {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        for aa in rd.flatten() {
+            let a = aa.path();
+            if !a.is_dir() {
+                continue;
+            }
+            for bb in fs::read_dir(a).into_iter().flatten().flatten() {
+                let b = bb.path();
+                if !b.is_dir() {
+                    continue;
+                }
+                for f in fs::read_dir(b).into_iter().flatten().flatten() {
+                    if f.path().extension().and_then(|s| s.to_str()) == Some("bin") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // 5. CRC / header corruption: flipping a payload byte makes reader fail.
+    #[test]
+    fn corrupted_payload_is_rejected() {
+        let d = tmp("crc");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let id = ids(2 * BLOCK_TOKENS, 0);
+        cap_all(&cache, &id, 2).commit().unwrap();
+        let hit = cache.match_len(&id);
+        assert_eq!(hit.blocks, 2);
+        let h1 = hit.hashes[1];
+        let path = block_path(&cache.inner.blocks_dir, &h1);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut byte = [0u8; 1];
+        f.read_exact_at(&mut byte, HEADER_BYTES as u64).unwrap();
+        byte[0] ^= 0xff;
+        f.write_all_at(&byte, HEADER_BYTES as u64).unwrap();
+        drop(f);
+        assert!(cache.reader(&hit).is_err());
+        drop(cache);
+        cleanup(&d);
+    }
+
+    // 6. Wrong geometry is refused (no hit; payload size differs).
+    #[test]
+    fn wrong_geometry_is_refused() {
+        let d = tmp("geom");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let id = ids(BLOCK_TOKENS, 0);
+        cap_all(&cache, &id, 1).commit().unwrap();
+        assert_eq!(cache.match_len(&id).blocks, 1);
+        drop(cache);
+
+        let mut g2 = geom();
+        g2.kv_heads = 4;
+        let cache2 = enabled(&d, "m", "v", g2, 0);
+        assert_eq!(cache2.match_len(&id).blocks, 0);
+        drop(cache2);
+
+        let mut g3 = geom();
+        g3.head_dim = 8;
+        let cache3 = enabled(&d, "m", "v", g3, 0);
+        assert_eq!(cache3.match_len(&id).blocks, 0);
+        drop(cache3);
+
+        let mut g4 = geom();
+        g4.hidden = 16;
+        let cache4 = enabled(&d, "m", "v", g4, 0);
+        assert_eq!(cache4.match_len(&id).blocks, 0);
+        drop(cache4);
+        cleanup(&d);
+    }
+
+    // 7. Different fingerprint or variant sees no hit.
+    #[test]
+    fn fingerprint_and_variant_isolate_namespaces() {
+        let d = tmp("fp");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let id = ids(BLOCK_TOKENS, 0);
+        cap_all(&cache, &id, 1).commit().unwrap();
+        assert_eq!(cache.match_len(&id).blocks, 1);
+        let dir = cache.dir().to_path_buf();
+        drop(cache);
+
+        let other = enabled(&d, "m2", "v", geom(), 0);
+        assert_eq!(other.match_len(&id).blocks, 0);
+        assert_ne!(other.dir(), dir);
+        drop(other);
+        let other = enabled(&d, "m", "v2", geom(), 0);
+        assert_eq!(other.match_len(&id).blocks, 0);
+        assert_ne!(other.dir(), dir);
+        drop(other);
+        cleanup(&d);
+    }
+
+    // 8. Eviction: LRU chain gone, shared blocks of live chains survive, just-committed
+    // chain is never evicted.
+    #[test]
+    fn budget_evicts_loldest_and_keeps_shared_blocks() {
+        let d = tmp("evict");
+        let g = geom();
+        let per_chain = 3 * g.file_bytes() as u64;
+        let budget = 2 * per_chain + 4096;
+
+        let cache = enabled(&d, "m", "v", g, budget);
+        // Chain A: 3 blocks, base 1000. Chain B: 2 shared blocks (base 2000) + 1 tail 5000.
+        cap_all(&cache, &ids(3 * BLOCK_TOKENS, 1000), 3)
+            .commit()
+            .unwrap();
+        let mut b = ids(2 * BLOCK_TOKENS, 2000);
+        b.extend(ids(BLOCK_TOKENS, 5000));
+        cap_all(&cache, &b, 3).commit().unwrap();
+
+        // Make A the oldest by touching its chain file into the past.
+        let chains: Vec<_> = fs::read_dir(&cache.inner.chains_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        assert_eq!(chains.len(), 2);
+        // Find A's chain via its block hash list.
+        let a_hash = hex(&next_hash(&cache.inner.seed, &ids(BLOCK_TOKENS, 1000)));
+        let a_path = chains
+            .iter()
+            .find(|p| {
+                let raw = fs::read(p).unwrap();
+                let cf: ChainFile = serde_json::from_slice(&raw).unwrap();
+                cf.blocks.first() == Some(&a_hash)
+            })
+            .unwrap();
+        File::open(a_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+
+        // Chain C: 2 shared blocks with B + a different tail 6000.
+        let mut c = ids(2 * BLOCK_TOKENS, 2000);
+        c.extend(ids(BLOCK_TOKENS, 6000));
+        assert!(cap_all(&cache, &c, 3).commit().unwrap());
+
+        // A was the oldest and is gone; B and C survive (including their shared blocks).
+        assert_eq!(cache.match_len(&ids(3 * BLOCK_TOKENS, 1000)).blocks, 0);
+        assert_eq!(cache.match_len(&b).blocks, 3);
+        assert_eq!(cache.match_len(&c).blocks, 3);
+        let shared = next_hash(
+            &next_hash(&cache.inner.seed, &ids(BLOCK_TOKENS, 2000)),
+            &ids(BLOCK_TOKENS, 2000 + BLOCK_TOKENS as u32),
+        );
+        assert!(block_path(&cache.inner.blocks_dir, &shared).exists());
+        drop(cache);
+        cleanup(&d);
+    }
+
+    // 9. Fewer than 128 ids -> no hit; capture(.., 0) errors.
+    #[test]
+    fn short_inputs_and_zero_blocks() {
+        let d = tmp("short");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        assert_eq!(cache.match_len(&ids(127, 0)).blocks, 0);
+        assert_eq!(cache.match_len(&[]).blocks, 0);
+        assert!(cache.capture(&ids(128, 0), 0).is_err());
+        assert!(cache.capture(&ids(10, 0), 1).is_err());
+        drop(cache);
+        cleanup(&d);
+    }
+
+    // 10. Second open is Disabled; works after the first is dropped.
+    #[test]
+    fn exclusive_lock_and_reopen() {
+        let d = tmp("lock");
+        let first = enabled(&d, "m", "v", geom(), 0);
+        match open(config(&d, "m", "v", geom(), 0)).unwrap() {
+            Open::Disabled(msg) => assert!(msg.contains("locked")),
+            Open::Enabled(_) => panic!("second opener should be disabled"),
+        }
+        drop(first);
+        match open(config(&d, "m", "v", geom(), 0)).unwrap() {
+            Open::Enabled(_) => {}
+            Open::Disabled(msg) => panic!("reopen after drop should work: {msg}"),
+        }
+        cleanup(&d);
+    }
+
+    #[test]
+    fn invalidate_removes_chains_sharing_a_block() {
+        let d = tmp("invalidate");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let mut a = ids(2 * BLOCK_TOKENS, 2000);
+        a.extend(ids(BLOCK_TOKENS, 7000));
+        let mut b = ids(2 * BLOCK_TOKENS, 2000);
+        b.extend(ids(BLOCK_TOKENS, 8000));
+        cap_all(&cache, &a, 3).commit().unwrap();
+        cap_all(&cache, &b, 3).commit().unwrap();
+        let hit = cache.match_len(&a);
+        assert_eq!(hit.blocks, 3);
+        cache.invalidate(&hit);
+        assert_eq!(cache.match_len(&a).blocks, 0);
+        assert_eq!(cache.match_len(&b).blocks, 0);
+        drop(cache);
+        cleanup(&d);
+    }
+}
