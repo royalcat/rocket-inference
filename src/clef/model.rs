@@ -930,7 +930,6 @@ impl Backbone {
         pool.install(|| {
             let mut plan = plan_next(std::slice::from_ref(&record), cache, 0);
             let cached_rows = plan.prefix;
-            let captured_rows = plan.capture.as_ref().map_or(0, |c| c.rows());
             let computed_rows = record.ids.len().saturating_sub(cached_rows);
             let t0 = std::time::Instant::now();
             let mut outs = self.run_chunk(std::slice::from_ref(&record), &mut plan, opts)?;
@@ -939,7 +938,7 @@ impl Backbone {
                 tracing::info!(
                     cached_rows,
                     computed_rows,
-                    captured_rows,
+                    captured_rows = plan.captured_rows,
                     seconds = (seconds * 1000.0).round() / 1000.0,
                     "clef kv cache pass"
                 );
@@ -1255,10 +1254,13 @@ impl Backbone {
         opts: &ForwardOpts,
     ) -> Result<Vec<BackboneOut>> {
         let res = self.run_chunk_inner(records, plan, opts);
-        if res.is_err()
-            && let Some(eng) = &self.engine
-        {
-            eng.abort_request();
+        if res.is_err() {
+            // A failed pass drops its capture (Drop removes the .part files), so no
+            // rows were committed even if the plan had a capture.
+            plan.captured_rows = 0;
+            if let Some(eng) = &self.engine {
+                eng.abort_request();
+            }
         }
         res
     }
@@ -1426,9 +1428,13 @@ impl Backbone {
             match cap.commit() {
                 Ok(true) => tracing::debug!(rows = captured, "clef K/V cache captured a prefix"),
                 Ok(false) => {
+                    plan.captured_rows = 0;
                     tracing::debug!("clef K/V cache declined a capture (budget too small)")
                 }
-                Err(e) => tracing::warn!("clef K/V cache capture failed: {e:#}"),
+                Err(e) => {
+                    plan.captured_rows = 0;
+                    tracing::warn!("clef K/V cache capture failed: {e:#}");
+                }
             }
         }
         Ok(outs)
@@ -1458,7 +1464,6 @@ impl Backbone {
             let n = plan.len.min(remaining.len()).max(1);
             let plan_len = n;
             let cached_rows = plan.prefix;
-            let captured_rows = plan.capture.as_ref().map_or(0, |c| c.rows());
             let computed_rows = remaining[..n]
                 .iter()
                 .map(|r| r.ids.len().saturating_sub(cached_rows))
@@ -1468,6 +1473,7 @@ impl Backbone {
             let t0 = std::time::Instant::now();
             let res = pool.install(|| self.run_chunk(members, &mut plan, opts));
             let seconds = t0.elapsed().as_secs_f64();
+            let captured_rows = plan.captured_rows;
             if super::cache::log_enabled() {
                 tracing::info!(
                     cached_rows,
@@ -1528,6 +1534,10 @@ pub(crate) struct ChunkPlan {
     pub prefix: usize,
     pub reader: Option<cache::Reader>,
     pub capture: Option<cache::Capture>,
+    /// Rows of the planned capture that were actually committed. `run_chunk` zeroes
+    /// this when the commit is declined (budget) or fails, so logs/telemetry count
+    /// committed bytes rather than the capture that was planned.
+    pub captured_rows: usize,
 }
 
 /// Plan the next chunk from the *remaining* live records.
@@ -1598,11 +1608,13 @@ pub(crate) fn plan_next(
                 }
             }
         };
+        let captured_rows = capture.as_ref().map_or(0, |c| c.rows());
         return ChunkPlan {
             len,
             prefix: 0,
             reader: None,
             capture,
+            captured_rows,
         };
     }
     // ---- warm chunk
@@ -1634,6 +1646,7 @@ pub(crate) fn plan_next(
             prefix: p,
             reader: Some(reader),
             capture: None,
+            captured_rows: 0,
         },
         Err(e) => {
             cache.invalidate(&hit);
@@ -1643,6 +1656,7 @@ pub(crate) fn plan_next(
                 prefix: 0,
                 reader: None,
                 capture: None,
+                captured_rows: 0,
             }
         }
     }
@@ -1667,7 +1681,8 @@ pub struct BatchChunk {
     pub cached_rows: usize,
     /// Rows actually computed by the thinker in this pass.
     pub computed_rows: usize,
-    /// Rows planned for capture on a cold pass (0 on a warm or uncached pass).
+    /// Rows actually committed to the cache on a cold pass (0 on a warm or uncached
+    /// pass, and 0 when the capture was declined by the budget or failed).
     pub captured_rows: usize,
     pub seconds: f64,
     /// The engine's phase totals of the pass (`None` on the plain CPU path); `experts`

@@ -759,8 +759,10 @@ taskset -c 4-7 ./rocket-inference-p8f decide \
 A disk-backed prefix cache removes the repeated cost of the shared prompt in a wave of
 similar `/v1/systemone` records. P0 built the store (`src/clef/cache.rs`, format `f1`),
 P1 wired the f32 CPU path, P2 the int8 engine path (host emulation and the board NPU),
-P3 wires the generic CLI flags, the install-on-load, the batching, telemetry and docs.
-P0-P3 are committed as four phase commits; no board run yet (P4).
+P3 wires the generic CLI flags, the install-on-load, the batching, telemetry and docs,
+and P4 measured the cache on the board (below). P0-P4 are committed as five phase
+commits; the board wave below was measured with the P3 binary at HEAD `0320129` and the
+P4 telemetry fix only changes a declined capture's reported rows/bytes.
 
 ### Design and storage
 
@@ -847,7 +849,80 @@ All five answers are **byte-identical** between waves (noul probabilities 0.1545
 0.4771 / 0.1871 / 0.0132). The disk namespace holds 76 MiB (three 25 MiB blocks, shared
 by the five chains). `/health` answered in 0.3 ms during the batches. The 3.2x wall win
 is the suffix-only pass (750 computed rows instead of 2670); the per-request wait includes
-the 5 s batch window. No board results are claimed here; the board table stays for P4.
+the 5 s batch window. The board wave below used the same five request bodies.
+
+### Board results (P4, 2026-11-22, rock-5b-plus)
+
+Aarch64 `npu` release build at HEAD `0320129e144c032fddbe4d99a88ce471cc46e08e`
+(sha256 `aeaa5797e47a0b93860a44f89e8c444a1d010556c592947f7a0f4c4002f30d5d`), copied to
+`/root/rocket-inference-kv/rocket-inference-kv`. Model = the pack at
+`/mnt/nvme/models/clef-pack-g128` (O_DIRECT), cache at `/mnt/nvme/clef-kv` on the same NVMe
+(250 GiB free of 954 GiB). `taskset -c 4-7`, patched `rocket` module loaded (600 MHz per
+the board notes; the clock is not exposed via sysfs on this boot), `home-llm-gateway-embed-1` and
+`-decision-1` stopped for the runs and restored healthy afterwards (embed `/health` 200).
+Board load 13.3 at the start (only 2.5 GiB available before the containers were stopped,
+5.9 GiB after; other services — deposit, stash, deepseek — kept running), so +-10-20 %
+wall noise applies. Server:
+`serve --pack-dir … --device npu --kv-cache-dir /mnt/nvme/clef-kv --kv-cache-mb 4096
+--batch-window-ms 5000 --batch-max 8 --max-tokens 4096 --port 8399` with
+`ROCKET_KV_CACHE_LOG=1 ROCKET_PHASE_LOG=1`. Install line: `budget=4096 MiB chains=0
+used=0.0 MiB`; model load 5.5 s / 496 MiB anon, 927 MiB of BOs for the resident attention
+projections. Fixture = the five 533-535-token records of the host smoke (same string
+`state`, five different `noul` questions).
+
+| wave | `clef kv cache pass` | `clef batch` | wall per request | `rss_mib` |
+|---|---|---|---|---|
+| 1 (cold) | `cached_rows=0 computed_rows=2670 captured_rows=384 seconds=269.576` | `batch=5 passes=1 experts_read=5498 peak_anon_mib=888.6 cache_hit_rows=0 cache_write_mib=75.0 compute_s=275.524` | 280.69 s | 582.0 |
+| 2 (warm) | `cached_rows=384 computed_rows=750 captured_rows=0 seconds=102.54` | `batch=5 passes=1 experts_read=5063 peak_anon_mib=910.3 cache_hit_rows=384 cache_read_mib=75.0 cache_write_mib=0.0 compute_s=108.755` | 113.82 s | 756.3 |
+
+- **2.47x** wall speedup (280.69 -> 113.82 s), 2.53x on batch compute; the cache pass
+  itself went 269.6 -> 102.5 s. `RssAnon` 529 MiB after load, 774 MiB after the warm
+  wave; `peak_anon` 889 / 910 MiB. All five answers are **byte-identical** between waves
+  and equal to the host smoke (noul 0.1545 / 0.4578 / 0.4771 / 0.1871 / 0.0132). The
+  disk namespace holds **76 MiB** (three 26,214,528-byte blocks, one 341-byte chain).
+- Phase lines (`ROCKET_PHASE_LOG=1`): cold `tokens=2670 experts=5498 | moe=173.15s
+  qkv=37.57s oproj=27.94s attn=24.92s | read_io=42.23 thread-s npu=424.97 thread-s`;
+  warm `tokens=750 experts=5063 | moe=68.96s qkv=10.06s oproj=8.37s attn=12.71s |
+  read_io=37.40 thread-s npu=150.93 thread-s`. Expert reads drop 5498 -> 5063 (the
+  cached prefix rows need no expert stream); `read_wait` stays < 0.5 thread-s.
+- **Restart**: after killing the PID and restarting with the same flags, the install line
+  reads `chains=1 used=75.0 MiB`; a third identical wave hits 384 rows
+  (`computed_rows=750 seconds=103.122`, `compute_s=109.29`), 114.35 s per request, and
+  all five answers are byte-identical to wave 2.
+- **Corrupted block**: with the server stopped, one payload byte (offset 200, header
+  128 bytes left intact) was flipped in a `.bin`; the install line still reports
+  `chains=1 used=75.0 MiB` (CRCs are checked on read, not at open). On the next wave the
+  first request logs `WARN clef K/V cache block failed validation; chain invalidated:
+  cached block 0 payload CRC mismatch (c4f1812b != c72b4cfb)`, re-runs its 535 rows,
+  and the remaining four recompute 2135 rows and capture a fresh 384-row prefix (2
+  passes, `experts_read=10934`, `compute_s=311.273`, 316.35 s per request — slower than a
+  clean cold wave because one record ran alone before the invalidation). Answers are
+  byte-identical to the cold wave and the server stays up; the cache is re-captured to
+  3 blocks / 1 chain / 76 MiB.
+- **Budget refusal**: fresh dir with `--kv-cache-mb 60` (< 75 MiB for a chain), one
+  request: 84.1 s, correct answer (byte-identical to the cold run), and with
+  `RUST_LOG=rocket_inference::clef=debug` the line `DEBUG clef K/V cache declined a
+  capture (budget too small)` appears. The dir holds only the 0-byte `lock` file — no
+  blocks or chains. Note the generic-log-prefix directive `RUST_LOG=info,clef=debug`
+  does not match the `rocket_inference::clef::model` target.
+  **Measurement note:** the row above was taken with the pre-fix binary, whose pass line
+  reported the planned `captured_rows=384` and whose `clef batch`/`decision request`
+  lines reported `cache_write_mib=75.0` even though nothing was committed. After the fix
+  `ChunkPlan.captured_rows` counts **committed** rows only (zeroed when the commit is
+  declined by the budget or fails), so a declined capture reports `captured_rows=0` and
+  `cache_write_mib=0.0`; the mini test
+  `a_declined_capture_reports_zero_committed_rows` pins it. The cold/warm and corruption
+  rows above are unchanged — those captures committed.
+- **Eviction**: fresh dir with `--kv-cache-mb 100`, `--batch-window-ms 0`, one request
+  each for state A (533 tokens), a different state B (540 tokens), then A again: walls
+  80.59 / 82.53 / 80.98 s, every pass `cached_rows=0 … captured_rows=384` (A's second
+  pass is cold), and the cache ends with 1 chain / 3 blocks / 76 MiB — the older chain
+  was evicted. A's answers are byte-identical across the two passes (0.1545); B reads
+  0.0013. Eviction is silent in the log; it is verified by the hit rows and chain count.
+- Board artifacts left in place: `/root/rocket-inference-kv/` (binary, HEAD file, the
+  five request bodies, `kv_waves.py`, six server logs and all wave outputs) and the
+  working cache dir `/mnt/nvme/clef-kv`. The 60 MiB / 100 MiB scratch cache dirs were
+  removed; the test server is stopped and port 8399 is free.
 
 ### Limits
 

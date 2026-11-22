@@ -570,6 +570,27 @@ fn cache_config(dir: &TestDir, c: &TextConfig) -> Config {
     }
 }
 
+fn cache_config_with_budget(dir: &TestDir, c: &TextConfig, budget_bytes: u64) -> Config {
+    Config {
+        budget_bytes,
+        ..cache_config(dir, c)
+    }
+}
+
+fn mini_chain_count(dir: &TestDir) -> usize {
+    let chains = dir
+        .path()
+        .join("store")
+        .join("clef")
+        .join("f1")
+        .join("mini")
+        .join("cpu-f32")
+        .join("chains");
+    fs::read_dir(chains)
+        .map(|it| it.flatten().count())
+        .unwrap_or(0)
+}
+
 fn open_mini_cache_at(dir: &TestDir, c: &TextConfig) -> KvCache {
     match cache::open(cache_config(dir, c)).expect("open the mini cache") {
         Open::Enabled(k) => k,
@@ -747,6 +768,38 @@ fn a_cold_capture_makes_the_prefix_free_on_the_next_pass_and_survives_a_reopen()
     let reopened = open_mini_cache_at(&dir, &m.cfg);
     assert_eq!(reopened.match_len(&ids).blocks, 2, "hit persists on disk");
     drop(reopened);
+}
+
+#[test]
+fn a_declined_capture_reports_zero_committed_rows() {
+    let m = Arc::new(Mini::new());
+    let dir = TestDir::new("cache-budget");
+    // The mini geometry's file_bytes is 131,200 B/block, so two blocks (262,400 B)
+    // do not fit a 200,000 B budget. The pass must report 0 committed rows/MiB.
+    let cache = match cache::open(cache_config_with_budget(&dir, &m.cfg, 200_000))
+        .expect("open the mini cache")
+    {
+        Open::Enabled(k) => k,
+        Open::Disabled(s) => panic!("the mini cache was disabled: {s}"),
+    };
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(cache.clone());
+    let ids = record(21, 400);
+    let refs = [RecordRef {
+        ids: &ids,
+        media: None,
+        state_end: 256,
+    }];
+    let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
+    assert_eq!(fwd.chunks.len(), 1);
+    assert_eq!(fwd.chunks[0].captured_rows, 0, "budget refused the capture");
+    assert_eq!(cache.match_len(&ids).blocks, 0, "no chain was written");
+    assert_eq!(mini_chain_count(&dir), 0, "no chain file was written");
+    assert!(first_block(dir.path().join("store").as_path()).is_none());
+
+    let plain = cpu_backbone(&m);
+    let want = plain.forward(&ids, &opts()).unwrap();
+    assert_output_band(&want, fwd.outs[0].as_ref().unwrap(), 400, 0, 400, true);
 }
 
 #[test]

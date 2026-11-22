@@ -698,7 +698,8 @@ impl BatchAnswers {
         self.chunks.iter().map(|c| c.cached_rows).sum()
     }
 
-    /// Rows planned for capture over all cold passes.
+    /// Rows actually committed to the cache over all cold passes (0 when a capture
+    /// was declined by the budget or failed).
     pub fn captured_rows(&self) -> usize {
         self.chunks.iter().map(|c| c.captured_rows).sum()
     }

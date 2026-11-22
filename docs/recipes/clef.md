@@ -63,7 +63,7 @@ With a BF16 checkpoint the program runs on the CPU and prints a `hint:` line tha
 | You want | Flags | Cost |
 |---|---|---|
 | Better throughput | `--batch-window-ms 5000 --batch-max 8` | each request waits up to 5 s; 4 records took 107 s instead of 179 s |
-| Reuse a common prompt prefix | `--kv-cache-dir /path/to/kv --kv-cache-mb 4096` | first pass writes 25 MiB per 128-token block; on the dev host five same-prefix requests took 210 s cold, 66 s warm with byte-identical answers; board not measured |
+| Reuse a common prompt prefix | `--kv-cache-dir /path/to/kv --kv-cache-mb 4096` | first pass writes 25 MiB per 128-token block; five same-prefix requests took 210 s cold / 66 s warm on the dev host and 281 s cold / 114 s warm on the board, with byte-identical answers |
 | Shorter prompts | `--max-tokens 4096` | longer states are cut to fit |
 | Free the tower memory between requests | `ROCKET_CLEF_TOWER_RELEASE=1` | the next media request reopens the tower (5–6 s) |
 | Attention projections on the CPU | `ROCKET_CLEF_ATTN_DEVICE=cpu` | −0.9 GiB of NPU buffers; one record measured 63.5 s with the same top choice |

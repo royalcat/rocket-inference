@@ -3531,7 +3531,7 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   `clef::testutil::{model_dir, autoround_dir}`; oracle venv `/mnt/BtrTrashCan/venvs/clef`. 8c gates re-run on
   BF16 (see `docs/experiments/clef-omni.md` end); `/home/royalcat/.cache/clef-8c-dl` deleted.
 
-### Prefix K/V cache (P0-P3, 2026-11-22)
+### Prefix K/V cache (P0-P4, 2026-11-22)
 
 `src/clef/cache.rs` caches, per **128-token block** of a text prefix, all 48 layers' K/V
 plus the block's final hidden rows, in **f32** (**25 MiB/block** at the Clef geometry:
@@ -3563,8 +3563,17 @@ cache after each pass. Five same-prefix requests: `--batch-window-ms 5000 --batc
 --kv-cache-dir /mnt/nvme/clef-kv --kv-cache-mb 4096` (one warm pass for the second wave).
 The one-shot `embed`/`gen`/`bench` commands accept the cache flags but ignore them.
 Host smoke (5 same-prefix 533-token records, emulated int8): 210 s cold -> 66 s warm,
-`cache_hit_rows=384`, byte-identical answers; no board measurement yet. Details and gates:
-`docs/experiments/clef-omni.md` "Prefix K/V cache (phase 9)".
+`cache_hit_rows=384`, byte-identical answers. **Board P4 (2026-11-22, pack + NPU, cores
+4-7, services stopped, load 13)**: the same five records 280.7 s cold -> 113.8 s warm
+(2.47x; batch compute 275.5 -> 108.8 s, `experts_read` 5498 -> 5063), 3 blocks / **76 MiB**
+on `/mnt/nvme/clef-kv`, byte-identical answers; a restart reopens `chains=1 used=75.0 MiB`
+and hits 384 rows, a flipped payload byte logs a CRC warning, invalidates the chain and
+re-captures, a 60 MiB budget declines the capture (`DEBUG clef K/V cache declined a
+capture (budget too small)`) with 0 blocks, and a 100 MiB budget evicts the older of two
+chains. `captured_rows`/`cache_write_mib` count **committed** rows/bytes (the P4 budget
+row predates the fix and shows the planned 384 / 75.0 MiB). Details and gates:
+`docs/experiments/clef-omni.md` "Prefix K/V cache (phase 9)"; board binary/logs/fixtures
+in `/root/rocket-inference-kv/`.
 
 ## App reference (moved from README.md on 2026-11-17)
 
