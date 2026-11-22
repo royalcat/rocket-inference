@@ -1053,8 +1053,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Cheap real-checkpoint gate when the model is present; returns early otherwise.
+    /// Real-checkpoint gate (loads the 1.2 GB qwen3-embedding checkpoint):
+    /// `cargo test --release -p rocket-inference --no-default-features
+    /// a_real_checkpoint -- --ignored --nocapture`. Returns early when absent.
     #[test]
+    #[ignore = "loads the qwen3-embedding-0.6b checkpoint"]
     fn a_real_checkpoint_captures_and_reuses_a_prefix() {
         use crate::util::checkpoint::Checkpoint;
         let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())

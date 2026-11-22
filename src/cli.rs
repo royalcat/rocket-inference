@@ -52,7 +52,8 @@ and a `hint:` line for every stage the preset left on the CPU on purpose.
 `--no-defer-towers` loads the vision/audio towers at startup instead of on
 first use.
 
-Prefix K/V cache (Clef-Omni only for now): `--kv-cache-dir <dir>` enables a
+Prefix K/V cache (Clef-Omni, qwen3 embeddings and Gemma 4 text; the other
+families warn and serve uncached): `--kv-cache-dir <dir>` enables a
 disk-backed prefix cache; `--kv-cache-mb <MiB>` caps it (default 4096, 0 =
 unlimited). The same two settings are read from `ROCKET_KV_CACHE_DIR` /
 `ROCKET_KV_CACHE_MB` when the flags are absent.
@@ -114,9 +115,9 @@ model and memory:
   --model-dir / -hf / --family auto|qwen3|embeddinggemma|intent|gemma4|decision|clef /
   --cpu-backend / --dtype / --quant / --defer-towers/--no-defer-towers /
   --embed-f16 / --embed-int8 / --attn-chunk / --chunk / --key-block
-  --kv-cache-dir <dir> / --kv-cache-mb <MiB>  Clef-Omni only for now (also
-                               ROCKET_KV_CACHE_DIR / ROCKET_KV_CACHE_MB);
-                               0 MiB = unlimited, default 4096
+  --kv-cache-dir <dir> / --kv-cache-mb <MiB>  Clef-Omni, qwen3, Gemma 4 (other
+                               families warn; also ROCKET_KV_CACHE_DIR /
+                               ROCKET_KV_CACHE_MB); 0 MiB = unlimited, default 4096
 
 See `rocket-inference help` for the shared placement flags and AGENTS.md for
 the endpoints.";
@@ -157,8 +158,8 @@ placement / model / memory:
   --model-dir / -hf / --family / --cpu-backend / --dtype / --quant /
   --npu-threads / --npu-dtype / --int8-group / --defer-towers/--no-defer-towers /
   --attn-kernel / --attn-chunk / --chunk / --key-block /
-  --vision-attn-kernel / --kv-cache-dir / --kv-cache-mb (Clef-Omni only for now;
-  one-shot commands accept but ignore the cache flags)
+  --vision-attn-kernel / --kv-cache-dir / --kv-cache-mb (qwen3 uses the cache;
+  embeddinggemma has no prefix cache because its attention is bidirectional)
 
 See `rocket-inference help` for the shared placement flags and docs/recipes/
 for balanced, full-offload and speed command lines.";
@@ -180,7 +181,8 @@ with `--device npu`, the NPU call/convert/device breakdown).
 
 See `rocket-inference help embed` for the input flags. The `--kv-cache-dir` /
 `--kv-cache-mb` flags are accepted for a generic CLI but ignored by `bench`
-(the K/V cache is only wired into Clef-Omni's `decide`/`serve`).";
+(it measures the cold prefill; the K/V cache is wired into Clef-Omni's
+`decide`/`serve`, qwen3's `embed`/`serve` and Gemma 4's `gen`/`serve`).";
 
 const GEN_USAGE: &str = "\
 rocket-inference gen - one chat completion
@@ -217,8 +219,9 @@ placement / model / memory:
   --device / --text-device / --decode-device auto|cpu|npu
   --model-dir / -hf / --family / --cpu-backend / --dtype / --quant /
   --npu-threads / --keep-cpu-weights / --defer-towers/--no-defer-towers / --attn-chunk /
-  --embed-f16 / --kv-cache-dir / --kv-cache-mb (Clef-Omni only for now; one-shot
-  commands accept but ignore the cache flags)
+  --embed-f16 / --kv-cache-dir / --kv-cache-mb (Gemma 4 uses the cache; the
+  intent family warns and ignores it; env fallbacks ROCKET_KV_CACHE_DIR /
+  ROCKET_KV_CACHE_MB, 0 MiB = unlimited)
 
 See `rocket-inference help` for the shared placement flags and docs/recipes/
 for balanced, full-offload and speed command lines.";
@@ -263,7 +266,8 @@ placement / model:
   --device / --text-device auto|cpu|npu
   --model-dir / --family / --cpu-backend / --npu-threads / --npu-dtype /
   --int8-group / --embed-int8 (default) / --embed-f16 / --defer-towers/--no-defer-towers /
-    --kv-cache-dir / --kv-cache-mb (Clef-Omni only for now; env fallbacks
+    --kv-cache-dir / --kv-cache-mb (Clef-Omni only; d3's full-attention layers
+    are bidirectional, so a prefix cache cannot apply; env fallbacks
     ROCKET_KV_CACHE_DIR / ROCKET_KV_CACHE_MB, 0 MiB = unlimited)
     --npu-dtype int8 packs the text projections as resident int8 (opt-in,
     `--int8-group` default 32); --embed-int8 keeps the tied token table as
@@ -495,7 +499,7 @@ pub struct LoadArgs {
     pub attn_chunk: Option<usize>,
     pub embed_f16: Option<bool>,
     pub embed_int8: Option<bool>,
-    /// `--kv-cache-dir` (Clef-Omni prefix K/V cache for now).
+    /// `--kv-cache-dir` (prefix K/V cache: Clef-Omni, qwen3 and Gemma 4).
     pub kv_cache_dir: Option<PathBuf>,
     /// `--kv-cache-mb`; `0` = unlimited.
     pub kv_cache_mb: Option<u64>,

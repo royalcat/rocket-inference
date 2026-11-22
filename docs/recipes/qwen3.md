@@ -56,3 +56,9 @@ prompt computes 44 rows and reads 256 cached rows. `serve` and one-shot `embed`
 install it; `bench` deliberately ignores it (it measures cold prefill). The
 `embedding request` log line gains `cache_hit_rows`/`cache_read_mib`/
 `cache_write_mib` when non-zero. Media inputs are not cached.
+
+Measured on the board (8k-token f32 NPU one-shot, cores 4-7): cold 199.5 s -> warm
+17.0 s wall (model forward 190.6 -> 8.85 s), 7936 cached rows / 62 blocks =
+1736 MiB on disk; the cold vector is bit-identical to an uncached run. The 28 MiB
+per block is f32 K/V for all 28 layers (no hidden section). Details:
+`docs/experiments/experiment-log.md` "Board gate (P3)".

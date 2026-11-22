@@ -3609,6 +3609,20 @@ row predates the fix and shows the planned 384 / 75.0 MiB). Details and gates:
 `docs/experiments/clef-omni.md` "Prefix K/V cache (phase 9)"; board binary/logs/fixtures
 in `/root/rocket-inference-kv/`.
 
+**Board (qwen3 + Gemma 4, P3, 2026-11-22/23, binary HEAD `c8e3187`, sha256
+`a0be6d26...d32`)**: both checkpoints were copied to `/mnt/nvme/models/`
+(`qwen3-embedding-0.6b` 1.2 GB, `gemma-4-E2B-it-qat-mobile` 2.4 GB); binary, scripts
+and logs are in `/root/rocket-inference-kv2/`. qwen3 8k f32 NPU one-shot: cold 199.5 s
+-> warm 17.0 s wall (forward 190.6 -> 8.85 s, 7936 hit / 64 computed rows, 1736 MiB =
+62 blocks in `/mnt/nvme/qwen3-kv`), cold vector bit-identical to no-cache, warm cosine
+0.9999966; suffix repeats bit-identical. Gemma 4 QAT 312-token one-shot: prefill
+17.15 -> 4.12 s (256 hit / 56 computed, 9 MiB = 2 blocks in `/mnt/nvme/gemma4-kv`),
+ids identical in all three arms; its one-shot wall is load+pack dominated (~198 s).
+The gate used the **fp16 pack**: an explicit `--device npu` is a placement override and
+therefore skips the QAT per-channel int8 preset — use `--device auto` for the int8 path.
+Full tables, the BF16-vs-f32 drift note and the `--device npu` QAT-preset caveat: the
+"Board gate (P3)" sections of the two experiment logs.
+
 ## App reference (moved from README.md on 2026-11-17)
 
 The app README was rewritten for humans; the detailed reference it used to carry is kept

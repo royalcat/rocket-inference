@@ -1171,11 +1171,44 @@ deterministic ids, 128-token blocks, 2 blocks captured):**
 - a fresh opener of the same namespace hits the same 256 rows.
 Planner cases: `n<128` never hits/captures, `n==128` captures 0, `n==129`
 captures 1 block, `n==256` with a full hit clamps to `p=128`. The real-checkpoint
-gate (`$HOME/models/qwen3-embedding-0.6b`, 512 tokens, full/cold/warm) is a
-`#[test]` that returns early when the checkpoint is absent; it was skipped here
-(no local copy on the dev host). No board run in this phase.
+gate (`$HOME/models/qwen3-embedding-0.6b`, 512 tokens, full/cold/warm) is
+`#[ignore]`d because it loads the 1.2 GB checkpoint; for P3 it was run with
+`cargo test --release ... a_real_checkpoint -- --ignored` after the download:
+`real checkpoint warm cosine: 1.000000000`, cold bit-identical to full.
 
 `serve` installs the cache in the `Family::Qwen3Embed` arm and adds
 `cache_hit_rows`/`cache_read_mib`/`cache_write_mib` to the `embedding` request log
 line and span (only when non-zero). `embed` installs it too and prints one summary
 line; `bench` deliberately passes `None` and prints that it measures cold prefill.
+
+### Board gate (P3, 2026-11-22/23)
+
+The dev-host checkpoint was copied to `/mnt/nvme/models/qwen3-embedding-0.6b`
+(1.2 GB) on `rock-5b-plus`; the aarch64 `npu` binary was HEAD `c8e3187`,
+sha256 `a0be6d26a9714fb04af601a838cd4b2fce9a3f57caae9f9dbd13cc46eeb07d32`.
+One-shot `embed`, `taskset -c 4-7`, `--device npu --dtype f32`,
+`data/long8k.txt --tokens 8000`, cache `/mnt/nvme/qwen3-kv` (4096 MiB budget).
+`home-llm-gateway-embed-1` and `home-llm-gateway-decision-1` were stopped for the
+window and restored afterwards (embed `/health` 200, decision container healthy);
+the in-tree 200 MHz `rocket` module was loaded (no 600 MHz parameter present),
+board load 11-17. Peak anon is sampled from `/proc/<pid>/status`.
+
+| pass | wall | forward | hit | computed | captured | read/write | peak anon |
+|---|---|---|---|---|---|---|---|
+| no cache | 189.41 s | 182.344 s (43.9 tok/s) | 0 | 8000 | 0 | 0 | 1669 MiB |
+| cold (capture) | 199.50 s | 190.601 s (42.0 tok/s) | 0 | 8000 | 7936 | 0 / 1736 MiB | 1677 MiB |
+| warm (hit) | 16.98 s | 8.846 s (904.3 tok/s) | 7936 | 64 | 0 | 1736 MiB / 0 | 783 MiB |
+
+Whole-process wall speedup is **11.7x** (199.50/16.98) and the model's own forward
+is **21.6x** (190.601/8.846). Capture costs ~5 % on the cold pass (190.6 s vs
+182.3 s uncached). The cache holds 62 blocks = 1736 MiB of f32 K/V (1737 MiB on
+disk, 64 files); reading it back from NVMe is ~205 MB/s. Vectors: cold is
+**bit-identical** to no-cache (capturing does not change compute); warm is cosine
+**0.999996579**, max|d| **0.04** (NPU fp16 accumulation reassociates when only
+the 64-row suffix is recomputed — the host f32 gate was bit-identical). A
+prefix+suffix shape (the same 8000 tokens plus a 100-token question, `--tokens
+8100`) hit 7936 rows and computed 164 in both runs (13.599 s / 11.507 s forward);
+its two vectors are **bit-identical**. A first (mis-flagged) BF16 pass under the
+same cache dir gave cold bit-identical to no-cache and warm cosine
+0.999752866 / max|d| 0.438 — the f32 arm above is the production-parity number.
+No 30k run: it needs ~4 GiB of anon and ~40 min, and the board has other services.

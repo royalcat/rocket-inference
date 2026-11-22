@@ -2500,5 +2500,38 @@ synthetic 4-layer spec (2 sliding + 2 full, one KV-shared), the `plan` clamp cas
 (n<128, 128, 129, a full 256-row hit at n=300), the `GenKv`
 seed/append/shared/truncate round trip and variant sensitivity.
 
-No board measurement was taken (P2 is a dev-host gate); the same flags work on the
-aarch64 `npu` build, whose namespace key includes the placement and dtype.
+### Board gate (P3, 2026-11-22/23)
+
+The QAT checkpoint was copied from the dev host to
+`/mnt/nvme/models/gemma-4-E2B-it-qat-mobile` (2.4 GB). Same binary as the qwen3
+gate (HEAD `c8e3187`, sha256
+`a0be6d26a9714fb04af601a838cd4b2fce9a3f57caae9f9dbd13cc46eeb07d32`). One-shot
+`gen`, `taskset -c 4-7`, `--device npu --defer-towers`, a 312-token prompt cut
+from `data/bench_text.txt`, `--max-new-tokens 4`, cache `/mnt/nvme/gemma4-kv`.
+`home-llm-gateway-embed-1` and `home-llm-gateway-decision-1` were stopped for the
+window and restored afterwards; in-tree 200 MHz module, load 11-17. Peak anon is
+sampled from `/proc/<pid>/status`.
+
+| pass | wall | prefill | decode | hit | computed | captured | read/write | peak anon |
+|---|---|---|---|---|---|---|---|---|
+| no cache | 239.04 s | 17.23 s | 4.39 s | 0 | 312 | 0 | 0 | 7136 MiB |
+| cold (capture) | 272.06 s | 17.15 s | 4.25 s | 0 | 312 | 256 | 0 / 9.0 MiB | 6283 MiB |
+| warm (hit) | 259.08 s | 4.12 s | 4.24 s | 256 | 56 | 0 | 9.0 MiB / 0 | 5608 MiB |
+
+Generated ids `[2094, 563, 496, 12323]` and text `This is a summary` are identical
+in all three arms. Prefill is **4.16x** faster (17.15 -> 4.12 s); one-shot wall is
+dominated by the ~198 s QAT load + pack in every process (107 s load, 90 s pack),
+so the wall column is not the cache benefit — a resident `serve` keeps that cost
+out of each request. Cache: 2 blocks x 4,718,720 B = 4.5 MiB each (10 MiB on disk,
+4 files including the chain record and lock). Two caveats from this gate:
+
+- `ROCKET_KV_CACHE_LOG=1` printed **no** `gemma4 kv cache pass` line in the
+  one-shot CLI — the line is `tracing::info!` and CLI installs no subscriber;
+  `serve` does, so the pass line is a server-only diagnostic. The `cache: ...`
+  summary line is a `println!` and appears in both.
+- `--device npu` is itself a placement override, so it disables the QAT int8
+  preset (which requires *no* `--device` override): the placement line was
+  `text=NPU(fp16) (prefill) decode=NPU`, packing 276 text projections to 3.50 GiB
+  of fp16 BOs. The int8 per-channel path was not re-measured here; the cache
+  variant string includes dtype and placement, so the two paths cannot share
+  blocks.

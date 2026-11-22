@@ -65,9 +65,18 @@ to produce the first logit. Media requests (image/audio soft tokens) are never
 cached. The cache is installed by both `serve` and `gen`; `gen` prints one
 `cache: hit N rows, computed M, captured K, read X MiB, wrote Y MiB` line, and
 `serve` adds the cache fields to the `chat request` log line and span when
-non-zero. `ROCKET_KV_CACHE_LOG=1` prints one pass line per generation. A 300-token
-prompt with a 256-row cached prefix computes 44 rows instead of 300; the f16 CPU
-gate (QAT E2B) returned identical ids and was ~4x faster on the prefill.
+non-zero. `ROCKET_KV_CACHE_LOG=1` prints one pass line per generation **in `serve`** (the
+one-shot CLI has no tracing subscriber, so that line is absent there; the `cache:`
+summary line prints in both). A 300-token prompt with a 256-row cached prefix
+computes 44 rows instead of 300; the f16 CPU gate (QAT E2B) returned identical ids
+and was ~4x faster on the prefill.
+
+Measured on the board (QAT E2B, 312-token prompt, `--device npu --defer-towers`,
+cores 4-7): prefill 17.15 s cold -> 4.12 s warm with a 256-row hit (9 MiB / 2
+blocks on disk), identical generated ids. One-shot wall is dominated by ~198 s of
+model load and NPU pack per process, so the saving shows up in a resident `serve`.
+The E2B payload is 4.5 MiB/block (15 non-shared layers); E4B is 14 MiB/block.
+Details: `docs/experiments/experiment-log-gemma.md` "Board gate (P3)".
 
 One-shot: `rocket-inference gen --model-dir $M --text "What is the capital of France?" --max-new-tokens 16`.
 Stop other NPU services before benchmarking (they share the NPU and cores 4–7).
