@@ -411,9 +411,14 @@ impl ClefModel {
         let encoded = encode_request(&self.tokenizer, req, max_length)?;
         let ids = &encoded.input_ids;
         let features = self.media_features(&encoded)?;
-        let out = self
-            .backbone
-            .forward_media(ids, features.as_ref(), &self.opts)?;
+        let out = self.backbone.forward_record(
+            RecordRef {
+                ids,
+                media: features.as_ref(),
+                state_end: encoded.state_end,
+            },
+            &self.opts,
+        )?;
         let spans: Vec<_> = encoded.questions.iter().map(|q| q.spans()).collect();
         let logits = self.pool.install(|| {
             self.head
@@ -502,6 +507,7 @@ impl ClefModel {
             .map(|(r, f)| RecordRef {
                 ids: &r.input_ids,
                 media: f.as_ref(),
+                state_end: r.state_end,
             })
             .collect();
         let mut chunks = Vec::new();

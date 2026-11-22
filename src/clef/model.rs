@@ -22,6 +22,7 @@
 //! the expert-parallel loop, so the peak is the attention weights plus
 //! `threads x 18 MiB`, not a layer's 2.4 GB.
 
+use super::cache;
 use super::math::{dot, matmul_nt};
 use super::media::{MediaFeatures, Positions};
 use super::st::{SafeFile, TensorInfo};
@@ -367,14 +368,32 @@ impl Rope {
         Self { half, cos, sin }
     }
 
-    /// Rotate `x` (`[s, heads, head_dim]`) in place.
+    /// Rotate `x` (`[s, heads, head_dim]`) in place, starting at position 0.
     pub(super) fn apply(&self, x: &mut [f32], s: usize, heads: usize) {
+        self.apply_at(x, s, heads, 0);
+    }
+
+    /// [`Rope::apply`] with an absolute position offset: row `t` uses the tables of
+    /// position `pos0 + t`. Used for the suffix of a cached pass, whose first token is
+    /// at `pos0` in the original (uncached) record.
+    pub(super) fn apply_at(&self, x: &mut [f32], s: usize, heads: usize, pos0: usize) {
         let (h, d) = (self.half, self.half * 2);
+        let need = pos0
+            .checked_add(s)
+            .and_then(|n| n.checked_mul(h))
+            .expect("rope position overflow");
+        assert!(
+            self.cos.len() >= need && self.sin.len() >= need,
+            "rope tables cover {} positions, need {} (pos0={pos0} + {s} rows)",
+            self.cos.len() / h,
+            pos0 + s
+        );
         x.par_chunks_mut(heads * d)
             .take(s)
             .enumerate()
             .for_each(|(t, row)| {
-                let (c, sn) = (&self.cos[t * h..(t + 1) * h], &self.sin[t * h..(t + 1) * h]);
+                let p = (pos0 + t) * h;
+                let (c, sn) = (&self.cos[p..p + h], &self.sin[p..p + h]);
                 for head in row.chunks_mut(d) {
                     for j in 0..h {
                         let (a, b) = (head[j], head[j + h]);
@@ -422,7 +441,7 @@ pub(super) fn rms_norm(x: &[f32], n: usize, w: &[f32], eps: f32) -> Vec<f32> {
 }
 
 /// Causal GQA attention. `q [s, heads*d]`, `k`/`v [s, kv*d]` -> context `[s, heads*d]`.
-fn attention(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -> Vec<f32> {
+pub(super) fn attention(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -> Vec<f32> {
     let (nh, nkv, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
     let rep = nh / nkv;
     let scale = 1.0 / (d as f32).sqrt();
@@ -446,6 +465,69 @@ fn attention(cfg: &TextConfig, q: &[f32], k: &[f32], v: &[f32], s: usize) -> Vec
             for (j, &p) in sc.iter().enumerate() {
                 let p = p / sum;
                 let vj = &v[(j * nkv + g) * d..(j * nkv + g + 1) * d];
+                for (o, x) in out.iter_mut().zip(vj) {
+                    *o += p * x;
+                }
+            }
+        }
+    });
+    ctx
+}
+
+/// The same causal GQA attention as [`attention`], but the first `p` keys/values are
+/// supplied by the prefix K/V cache instead of being recomputed in this pass. `q`,
+/// `k_suffix` and `v_suffix` hold the `s` *new* rows; `prefix_k`/`prefix_v` hold `p`
+/// already-computed rows. Key `j < p` is `prefix_*[j]`, key `j >= p` is
+/// `*_suffix[j - p]`, so the keys are visited in exactly the same order as in a full
+/// pass and a suffix row sees the same `[0, p + i]` causal window. The score/max/sum,
+/// probability and accumulation order are unchanged — for identical inputs this is
+/// bit-for-bit equal to the tail of [`attention`] over the full sequence.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attention_prefixed(
+    cfg: &TextConfig,
+    q: &[f32],
+    k_suffix: &[f32],
+    v_suffix: &[f32],
+    prefix_k: &[f32],
+    prefix_v: &[f32],
+    p: usize,
+    s: usize,
+) -> Vec<f32> {
+    let (nh, nkv, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
+    let rep = nh / nkv;
+    let scale = 1.0 / (d as f32).sqrt();
+    let kv = nkv * d;
+    let (pk, pv) = (&prefix_k[..p * kv], &prefix_v[..p * kv]);
+    let mut ctx = vec![0f32; s * nh * d];
+    ctx.par_chunks_mut(nh * d).enumerate().for_each(|(i, row)| {
+        let mut sc = vec![0f32; p + i + 1];
+        for h in 0..nh {
+            let g = h / rep;
+            let qi = &q[(i * nh + h) * d..(i * nh + h + 1) * d];
+            let mut max = f32::NEG_INFINITY;
+            for j in 0..p {
+                let sj = dot(qi, &pk[(j * nkv + g) * d..(j * nkv + g + 1) * d]) * scale;
+                sc[j] = sj;
+                max = max.max(sj);
+            }
+            for (j, sj) in sc[p..].iter_mut().enumerate() {
+                *sj = dot(qi, &k_suffix[(j * nkv + g) * d..(j * nkv + g + 1) * d]) * scale;
+                max = max.max(*sj);
+            }
+            let mut sum = 0f32;
+            for sj in sc.iter_mut() {
+                *sj = (*sj - max).exp();
+                sum += *sj;
+            }
+            let out = &mut row[h * d..(h + 1) * d];
+            for (j, &prob) in sc.iter().enumerate() {
+                let vj = if j < p {
+                    &pv[(j * nkv + g) * d..(j * nkv + g + 1) * d]
+                } else {
+                    let j = j - p;
+                    &v_suffix[(j * nkv + g) * d..(j * nkv + g + 1) * d]
+                };
+                let p = prob / sum;
                 for (o, x) in out.iter_mut().zip(vj) {
                     *o += p * x;
                 }
@@ -492,6 +574,14 @@ pub(super) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// Post-RoPE K/V of a cached prefix, shared by every record of a warm pass. Both slices
+/// are `[rows, kv_heads * head_dim]`; only the first `rows` tokens of a record are cached.
+pub(crate) struct PrefixKv<'a> {
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub rows: usize,
+}
+
 /// One layer's output and routing.
 pub struct LayerOut {
     pub hidden: Vec<f32>,
@@ -513,7 +603,7 @@ pub fn layer_forward(
     rope: &Rope,
     threads: usize,
 ) -> Result<LayerOut> {
-    layer_forward_multi(cfg, w, src, layer, x, &[s], rope, threads)
+    layer_forward_multi(cfg, w, src, layer, x, &[s], rope, threads, None, 0, None)
 }
 
 /// One decoder layer over several records at once: `x` holds the records' rows
@@ -522,6 +612,13 @@ pub fn layer_forward(
 /// record sees another; the MoE buckets the rows of ALL records per expert, so each
 /// expert's weights are widened once per layer. `rope` must cover the longest record.
 /// With `lens == [s]` this is exactly [`layer_forward`].
+///
+/// `prefix` supplies already-computed post-RoPE K/V for the first `prefix.rows` tokens
+/// (a cache hit): the rows of `x` are then only the suffix of each record, and `pos0`
+/// is the suffix's absolute start position. `capture`, when present, takes record 0's
+/// post-RoPE prefix K/V after this layer; it is only used on a cold pass (`pos0 = 0`).
+/// With `prefix == None`, `pos0 == 0` and `capture == None` this is bit-identical to
+/// the uncached path.
 #[allow(clippy::too_many_arguments)]
 pub fn layer_forward_multi(
     cfg: &TextConfig,
@@ -532,6 +629,9 @@ pub fn layer_forward_multi(
     lens: &[usize],
     rope: &dyn RopeSource,
     threads: usize,
+    prefix: Option<PrefixKv<'_>>,
+    pos0: usize,
+    mut capture: Option<&mut cache::Capture>,
 ) -> Result<LayerOut> {
     let (h, nh, nkv, d) = (cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim);
     let s: usize = lens.iter().sum();
@@ -550,9 +650,27 @@ pub fn layer_forward_multi(
         let v = matmul_nt(&n, sr, h, &w.v, nkv * d, threads);
         rms_norm_rows(&mut q, d, &w.q_norm, cfg.eps);
         rms_norm_rows(&mut k, d, &w.k_norm, cfg.eps);
-        rope.apply(&mut q, sr, nh);
-        rope.apply(&mut k, sr, nkv);
-        let ctx = attention(cfg, &q, &k, &v, sr);
+        rope.apply_at(&mut q, sr, nh, pos0);
+        rope.apply_at(&mut k, sr, nkv, pos0);
+        // The prefix rows are record 0's own keys/values: because the records share the
+        // captured ids (and, for text, positions 0..p), they are the same K/V in every
+        // record of a cold chunk. Capture them once, right after RoPE.
+        if ri == 0
+            && let Some(cap) = capture.as_deref_mut()
+        {
+            let rows = cap.rows();
+            let kvw = nkv * d;
+            anyhow::ensure!(
+                rows <= sr && k.len() >= rows * kvw && v.len() >= rows * kvw,
+                "cache capture of {rows} prefix rows needs a first record with at least \
+                 {rows} rows (got {sr})"
+            );
+            cap.layer(layer, &k[..rows * kvw], &v[..rows * kvw])?;
+        }
+        let ctx = match &prefix {
+            Some(p) => attention_prefixed(cfg, &q, &k, &v, p.k, p.v, p.rows, sr),
+            None => attention(cfg, &q, &k, &v, sr),
+        };
         let proj = matmul_nt(&ctx, sr, nh * d, &w.o, h, threads);
         for ((o, a), b) in hid[off * h..(off + sr) * h].iter_mut().zip(xr).zip(&proj) {
             *o = a + b;
@@ -665,6 +783,9 @@ pub struct Backbone {
     /// When set, attention projections and the MoE run through it (the NPU / emulated
     /// placements); `None` is the f32 CPU path.
     engine: Option<Box<dyn super::engine::LayerEngine>>,
+    /// Optional disk-backed prefix K/V cache. Only the f32 CPU path uses it: whenever
+    /// `engine` is set the cache is bypassed entirely (no hit, no capture).
+    cache: Option<cache::KvCache>,
 }
 
 impl Backbone {
@@ -676,6 +797,7 @@ impl Backbone {
             cfg,
             weights,
             engine: None,
+            cache: None,
         })
     }
 
@@ -687,6 +809,7 @@ impl Backbone {
             cfg,
             weights,
             engine: None,
+            cache: None,
         })
     }
 
@@ -702,6 +825,7 @@ impl Backbone {
             cfg,
             weights,
             engine: None,
+            cache: None,
         })
     }
 
@@ -711,6 +835,7 @@ impl Backbone {
             cfg,
             weights,
             engine: None,
+            cache: None,
         }
     }
 
@@ -718,6 +843,17 @@ impl Backbone {
     /// [`super::engine`]).
     pub fn set_engine(&mut self, engine: Box<dyn super::engine::LayerEngine>) {
         self.engine = Some(engine);
+    }
+
+    /// Install a disk-backed prefix K/V cache. Only the plain f32 CPU path uses it;
+    /// setting an engine afterwards leaves the cache installed but bypassed.
+    pub fn set_kv_cache(&mut self, cache: cache::KvCache) {
+        self.cache = Some(cache);
+    }
+
+    /// The installed cache, if any (for tests and diagnostics).
+    pub fn kv_cache(&self) -> Option<&cache::KvCache> {
+        self.cache.as_ref()
     }
 
     pub fn last_phases(&self) -> Option<super::engine::Phases> {
@@ -749,7 +885,14 @@ impl Backbone {
         media: Option<&MediaFeatures>,
         opts: &ForwardOpts,
     ) -> Result<BackboneOut> {
-        self.forward_media_tapped(ids, media, opts, &mut |_| {})
+        self.forward_record(
+            RecordRef {
+                ids,
+                media,
+                state_end: ids.len(),
+            },
+            opts,
+        )
     }
 
     pub fn forward_media_tapped(
@@ -769,6 +912,29 @@ impl Backbone {
             .num_threads(opts.threads.max(1))
             .build()?;
         pool.install(|| self.run(ids, media, opts, on_layer))
+    }
+
+    /// One record through the thinker, using the prefix K/V cache when one is installed
+    /// and the plain CPU path is active. Cached records are text-only (media is never
+    /// cached); a cache failure is logged and the uncached path runs instead. The tapped
+    /// entry points stay uncached so per-layer diagnostics see every layer.
+    pub fn forward_record(&self, record: RecordRef<'_>, opts: &ForwardOpts) -> Result<BackboneOut> {
+        let usable = self.engine.is_none()
+            && self.cache.is_some()
+            && record.media.is_none()
+            && !record.ids.is_empty();
+        if !usable {
+            return self.forward_media_tapped(record.ids, record.media, opts, &mut |_| {});
+        }
+        let cache = self.cache.as_ref().expect("checked above");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.threads.max(1))
+            .build()?;
+        pool.install(|| {
+            let mut plan = plan_next(std::slice::from_ref(&record), cache, 0);
+            let mut outs = self.run_chunk(std::slice::from_ref(&record), &mut plan, opts)?;
+            Ok(outs.pop().expect("one record, one output"))
+        })
     }
 
     /// The input of layer 0 for one record: the token rows with `media`'s features
@@ -874,7 +1040,11 @@ impl Backbone {
     ) -> Result<BatchForward> {
         let recs: Vec<RecordRef<'_>> = records
             .iter()
-            .map(|&ids| RecordRef { ids, media: None })
+            .map(|&ids| RecordRef {
+                ids,
+                media: None,
+                state_end: ids.len(),
+            })
             .collect();
         self.forward_batch_media(&recs, opts, max_batch_tokens)
     }
@@ -907,6 +1077,16 @@ impl Backbone {
                 outs[i].is_none()
             })
             .collect();
+        if self.cache.is_some() && self.engine.is_none() {
+            return self.forward_batch_cached(
+                records,
+                &live,
+                opts,
+                max_batch_tokens,
+                &pool,
+                &mut outs,
+            );
+        }
         let lens: Vec<usize> = live.iter().map(|&i| records[i].ids.len()).collect();
         let mut chunks = Vec::new();
         for range in plan_batches(&lens, max_batch_tokens, usize::MAX) {
@@ -926,6 +1106,8 @@ impl Backbone {
                 tokens,
                 seconds,
                 phases,
+                cached_rows: 0,
+                computed_rows: tokens,
             });
             match res {
                 Ok(v) => {
@@ -1008,6 +1190,9 @@ impl Backbone {
                     &lens,
                     ropes.as_ref(),
                     opts.threads,
+                    None,
+                    0,
+                    None,
                 )?
             };
             x = out.hidden;
@@ -1041,21 +1226,371 @@ impl Backbone {
         }
         Ok(outs)
     }
+
+    /// One cache-aware pass over `records`. `plan` owns the chunk's reader and capture;
+    /// a warm pass (`prefix > 0`) computes only the suffix rows and reads the prefix's
+    /// K/V and final hidden state from disk, a cold pass runs everything and writes the
+    /// shared prefix. Only called on the plain f32 CPU path with a cache installed.
+    fn run_chunk(
+        &self,
+        records: &[RecordRef<'_>],
+        plan: &mut ChunkPlan,
+        opts: &ForwardOpts,
+    ) -> Result<Vec<BackboneOut>> {
+        let (cfg, h) = (&self.cfg, self.cfg.hidden);
+        let p = plan.prefix;
+        let any_media = records.iter().any(|r| r.media.is_some());
+        debug_assert!(!(p > 0 && any_media), "media is never cached");
+        let lens: Vec<usize> = records.iter().map(|r| r.ids.len() - p).collect();
+        let mut x = Vec::with_capacity(lens.iter().sum::<usize>() * h);
+        for (r, &ln) in records.iter().zip(&lens) {
+            if p > 0 {
+                // The suffix of a cached record is text-only (media records never hit).
+                debug_assert_eq!(ln + p, r.ids.len());
+                x.extend(self.embed_input(&r.ids[p..], None)?);
+            } else {
+                x.extend(self.embed_input(r.ids, r.media)?);
+            }
+        }
+        let any_positions = records
+            .iter()
+            .any(|r| r.media.is_some_and(|m| m.positions.is_some()));
+        let ropes: Box<dyn RopeSource> = if p > 0 || !any_positions {
+            // Shared plain positions; for a warm pass the tables must cover the suffix's
+            // absolute positions `p .. p + max_len`.
+            Box::new(Rope::new(cfg, p + lens.iter().copied().max().unwrap_or(0)))
+        } else {
+            Box::new(
+                records
+                    .iter()
+                    .map(|r| match r.media.and_then(|m| m.positions.as_ref()) {
+                        Some(pos) => Rope::from_positions(cfg, pos),
+                        None => Rope::new(cfg, r.ids.len()),
+                    })
+                    .collect::<Vec<Rope>>(),
+            )
+        };
+        let kvw = cfg.kv_heads * cfg.head_dim;
+        let rows = plan.reader.as_ref().map_or(0, |r| r.rows());
+        if p > 0 {
+            anyhow::ensure!(
+                rows >= p,
+                "cache reader has {rows} prefix rows, the chunk needs {p}"
+            );
+        }
+        let (mut pk, mut pv) = (vec![0f32; rows * kvw], vec![0f32; rows * kvw]);
+        for l in 0..cfg.layers {
+            if let Some(rdr) = plan.reader.as_mut() {
+                rdr.read_layer(l, &mut pk, &mut pv)?;
+            }
+            let prefix = (p > 0).then(|| PrefixKv {
+                k: &pk,
+                v: &pv,
+                rows: p,
+            });
+            let w = self.weights.layer_weights(l)?;
+            let out = layer_forward_multi(
+                cfg,
+                &w,
+                self.weights.experts(),
+                l,
+                &x,
+                &lens,
+                ropes.as_ref(),
+                opts.threads,
+                prefix,
+                p,
+                plan.capture.as_mut().map(|c| &mut *c),
+            )?;
+            x = out.hidden;
+            if any_media && l < super::media::DEEPSTACK_LAYERS {
+                let mut off = 0;
+                for r in records {
+                    let s = r.ids.len() - p;
+                    if let Some(m) = r.media {
+                        m.inject_deepstack(l, &mut x[off * h..(off + s) * h], h);
+                    }
+                    off += s;
+                }
+            }
+            if opts.release_pages {
+                self.weights.release();
+            }
+        }
+        // Write the captured prefix's final hidden rows (record 0's first `rows` rows).
+        // The cache stores the last layer's output; the final RMSNorm is per row.
+        if let Some(cap) = plan.capture.as_mut() {
+            let captured = cap.rows();
+            anyhow::ensure!(
+                x.len() >= captured * h,
+                "capture of {captured} rows needs {} hidden values, got {}",
+                captured * h,
+                x.len()
+            );
+            cap.final_hidden(&x[..captured * h])?;
+        }
+        let nw = self.weights.final_norm()?;
+        let mut outs = Vec::with_capacity(records.len());
+        let mut off = 0;
+        if p > 0 {
+            // The prefix rows' final hidden state is cached too: the final RMSNorm is
+            // per-row, so normalizing the assembled full sequence reproduces the cold
+            // run's rows exactly.
+            let rdr = plan.reader.as_mut().expect("a warm pass has a reader");
+            let mut ph = vec![0f32; rows * h];
+            rdr.read_final_hidden(&mut ph)?;
+            for &ln in &lens {
+                let mut full = Vec::with_capacity((p + ln) * h);
+                full.extend_from_slice(&ph[..p * h]);
+                full.extend_from_slice(&x[off * h..(off + ln) * h]);
+                let normed = rms_norm(&full, h, &nw, cfg.eps);
+                outs.push(BackboneOut {
+                    final_normed: normed,
+                    final_hidden: full,
+                });
+                off += ln;
+            }
+        } else {
+            let normed = rms_norm(&x, h, &nw, cfg.eps);
+            for &ln in &lens {
+                outs.push(BackboneOut {
+                    final_normed: normed[off * h..(off + ln) * h].to_vec(),
+                    final_hidden: x[off * h..(off + ln) * h].to_vec(),
+                });
+                off += ln;
+            }
+        }
+        // A capture is only committed after every layer and the final hidden rows were
+        // written. Any earlier error drops it and removes the `.part` files.
+        if let Some(cap) = plan.capture.take() {
+            let captured = cap.rows();
+            match cap.commit() {
+                Ok(true) => tracing::debug!(rows = captured, "clef K/V cache captured a prefix"),
+                Ok(false) => {
+                    tracing::debug!("clef K/V cache declined a capture (budget too small)")
+                }
+                Err(e) => tracing::warn!("clef K/V cache capture failed: {e:#}"),
+            }
+        }
+        Ok(outs)
+    }
+
+    /// The cache-aware counterpart of the `plan_batches` loop in
+    /// [`Backbone::forward_batch_media`]. Re-plans after every pass so a cold wave's
+    /// second chunk can hit what the first chunk just wrote.
+    fn forward_batch_cached(
+        &self,
+        records: &[RecordRef<'_>],
+        live: &[usize],
+        opts: &ForwardOpts,
+        max_rows: usize,
+        pool: &rayon::ThreadPool,
+        outs: &mut Vec<Option<Result<BackboneOut>>>,
+    ) -> Result<BatchForward> {
+        let cache = self
+            .cache
+            .as_ref()
+            .expect("cache-aware batch needs a cache");
+        let mut chunks = Vec::new();
+        let mut at = 0;
+        while at < live.len() {
+            let remaining: Vec<RecordRef<'_>> = live[at..].iter().map(|&i| records[i]).collect();
+            let mut plan = plan_next(&remaining, cache, max_rows);
+            let n = plan.len.min(remaining.len()).max(1);
+            let plan_len = n;
+            let cached_rows = plan.prefix;
+            let computed_rows = remaining[..n]
+                .iter()
+                .map(|r| r.ids.len().saturating_sub(cached_rows))
+                .sum();
+            let tokens: usize = remaining[..n].iter().map(|r| r.ids.len()).sum();
+            let members = &remaining[..n];
+            let t0 = std::time::Instant::now();
+            let res = pool.install(|| self.run_chunk(members, &mut plan, opts));
+            let seconds = t0.elapsed().as_secs_f64();
+            let phases = if res.is_ok() {
+                self.last_phases()
+            } else {
+                None
+            };
+            chunks.push(BatchChunk {
+                records: plan_len,
+                tokens,
+                seconds,
+                phases,
+                cached_rows,
+                computed_rows,
+            });
+            match res {
+                Ok(v) => {
+                    for (&i, o) in live[at..at + n].iter().zip(v) {
+                        outs[i] = Some(Ok(o));
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    for &i in &live[at..at + n] {
+                        outs[i] = Some(Err(anyhow::anyhow!("{msg}")));
+                    }
+                }
+            }
+            at += n;
+        }
+        Ok(BatchForward {
+            outs: std::mem::take(outs)
+                .into_iter()
+                .map(|o| o.expect("every live record ran"))
+                .collect(),
+            chunks,
+        })
+    }
 }
 
-/// One record of a batched pass: its token ids and optional media features.
+/// Number of leading tokens two records share.
+fn token_lcp(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// What one cache-aware pass will compute: a contiguous run of `len` records, the
+/// number of cached prefix rows `prefix` (0 on a cold pass), and the disk handles.
+pub(crate) struct ChunkPlan {
+    pub len: usize,
+    pub prefix: usize,
+    pub reader: Option<cache::Reader>,
+    pub capture: Option<cache::Capture>,
+}
+
+/// Plan the next chunk from the *remaining* live records.
+///
+/// * A media record never hits and is never captured; it starts a cold (`p = 0`) chunk,
+///   which may include following records up to the row cap.
+/// * A text record with a whole-block hit starts a warm (`p > 0`) chunk. Following text
+///   records join while they share at least `p` ids, have a hit of at least `p` rows,
+///   and the suffix rows fit the cap. The share can shorten — never lengthen — `p`,
+///   floored to one block. A reader that fails validation invalidates the chain and
+///   degrades the chunk to the seed alone, uncached.
+/// * A text record without a hit starts a cold chunk. If every member is text-only,
+///   their shared token/state prefix is captured; a media member disables the capture.
+pub(crate) fn plan_next(
+    records: &[RecordRef<'_>],
+    cache: &cache::KvCache,
+    max_rows: usize,
+) -> ChunkPlan {
+    let seed = &records[0];
+    let fits = |rows: usize| max_rows == 0 || rows <= max_rows;
+    // ---- cold chunk: media seed, or a text seed with no hit
+    let seed_hit = if seed.media.is_none() {
+        Some(cache.match_len(seed.ids))
+    } else {
+        None
+    };
+    if seed_hit.as_ref().is_none_or(|h| h.blocks == 0) {
+        let mut len = 1;
+        let mut rows = seed.ids.len();
+        for r in &records[1..] {
+            if !fits(rows + r.ids.len()) {
+                break;
+            }
+            rows += r.ids.len();
+            len += 1;
+        }
+        let members = &records[..len];
+        let any_media = members.iter().any(|r| r.media.is_some());
+        let blocks = if any_media {
+            0
+        } else {
+            let mut shared = seed.state_end.min(seed.ids.len()).min(
+                members[1..]
+                    .iter()
+                    .map(|r| r.state_end.min(r.ids.len()))
+                    .min()
+                    .unwrap_or(usize::MAX),
+            );
+            for r in &members[1..] {
+                shared = shared.min(token_lcp(seed.ids, r.ids));
+            }
+            shared / cache::BLOCK_TOKENS
+        };
+        let capture = if blocks == 0 {
+            None
+        } else {
+            match cache.capture(seed.ids, blocks) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!("clef K/V cache could not capture {blocks} blocks: {e:#}");
+                    None
+                }
+            }
+        };
+        return ChunkPlan {
+            len,
+            prefix: 0,
+            reader: None,
+            capture,
+        };
+    }
+    // ---- warm chunk
+    let hit = seed_hit.expect("a warm seed has a hit");
+    let mut p = hit.rows;
+    let mut len = 1usize;
+    for r in &records[1..] {
+        if r.media.is_some() || r.ids.len() < p {
+            break;
+        }
+        let shared = token_lcp(seed.ids, r.ids)
+            .min(cache.match_len(r.ids).rows)
+            .min(p);
+        let new_p = shared / cache::BLOCK_TOKENS * cache::BLOCK_TOKENS;
+        if new_p < cache::BLOCK_TOKENS {
+            break;
+        }
+        let rows: usize = records[..len + 1].iter().map(|m| m.ids.len() - new_p).sum();
+        if !fits(rows) {
+            break;
+        }
+        p = new_p;
+        len += 1;
+    }
+    let h = cache.match_len(&seed.ids[..p]);
+    match cache.reader(&h) {
+        Ok(reader) => ChunkPlan {
+            len,
+            prefix: p,
+            reader: Some(reader),
+            capture: None,
+        },
+        Err(e) => {
+            cache.invalidate(&hit);
+            tracing::warn!("clef K/V cache block failed validation; chain invalidated: {e:#}");
+            ChunkPlan {
+                len: 1,
+                prefix: 0,
+                reader: None,
+                capture: None,
+            }
+        }
+    }
+}
+
+/// One record of a batched pass: its token ids, optional media features, and the
+/// absolute token index just after the state (the cache's capture boundary).
 #[derive(Clone, Copy)]
 pub struct RecordRef<'a> {
     pub ids: &'a [u32],
     pub media: Option<&'a MediaFeatures>,
+    pub state_end: usize,
 }
 
 /// One shared pass of [`Backbone::forward_batch`].
 #[derive(Debug, Clone)]
 pub struct BatchChunk {
     pub records: usize,
-    /// Rows (tokens) of the pass.
+    /// Rows (tokens) of the pass, cached prefix included (kept for compatibility).
     pub tokens: usize,
+    /// Rows read from the prefix K/V cache (0 without a cache or on a cold pass).
+    pub cached_rows: usize,
+    /// Rows actually computed by the thinker in this pass.
+    pub computed_rows: usize,
     pub seconds: f64,
     /// The engine's phase totals of the pass (`None` on the plain CPU path); `experts`
     /// counts the expert records read and run over all layers.

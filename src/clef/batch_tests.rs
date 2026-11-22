@@ -3,19 +3,23 @@
 //! W8A8 streaming engine), including the row cap, the error isolation and the expert
 //! read counts.
 
+use super::cache::{self, Config, Geometry, KvCache, Open};
 use super::engine::{Dense, EmuWorker, ExpertReader, ExpertWorker, PackEngine};
 use super::int8::{emu_matmul_gw, quantize_rows};
 use super::media::{MediaFeatures, Positions};
 use super::model::RecordRef;
 use super::model::{
-    Backbone, ExpertSource, ExpertWeights, ForwardOpts, LayerWeights, TextConfig, WeightSource,
-    plan_batches,
+    Backbone, ExpertSource, ExpertWeights, ForwardOpts, LayerWeights, Rope, TextConfig,
+    WeightSource, attention, attention_prefixed, plan_batches, plan_next,
 };
 use super::pack::f32_to_f16_bits;
 use super::pack::format::{Dims, ExpertRecordMut};
 use super::pack::reader::AlignedBuf;
 use anyhow::Result;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DIMS: Dims = Dims {
     hidden: 64,
@@ -462,6 +466,7 @@ fn media_records_batch_like_singles_and_media_changes_the_result() {
         .map(|(r, f)| RecordRef {
             ids: r,
             media: f.as_ref(),
+            state_end: r.len(),
         })
         .collect();
     for (name, bb, exact) in [
@@ -511,14 +516,413 @@ fn media_records_batch_like_singles_and_media_changes_the_result() {
         RecordRef {
             ids: &recs[0],
             media: None,
+            state_end: recs[0].len(),
         },
         RecordRef {
             ids: &recs[2],
             media: Some(&bad),
+            state_end: recs[2].len(),
         },
     ];
     let bb = emu_backbone(&m, 2);
     let fwd = bb.forward_batch_media(&refs2, &opts(), 0).unwrap();
     assert!(fwd.outs[0].is_ok());
     assert!(fwd.outs[1].is_err());
+}
+
+// ---- prefix K/V cache (phase P1)
+
+/// A private throwaway directory (no new dependency) that also drops its files.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("clef-kvcache-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).expect("create the cache test directory");
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cache_config(dir: &TestDir, c: &TextConfig) -> Config {
+    Config {
+        root: dir.path().join("store"),
+        model_fingerprint: "mini".into(),
+        variant: "cpu-f32".into(),
+        geometry: Geometry {
+            layers: c.layers,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            hidden: c.hidden,
+        },
+        budget_bytes: 0,
+    }
+}
+
+fn open_mini_cache_at(dir: &TestDir, c: &TextConfig) -> KvCache {
+    match cache::open(cache_config(dir, c)).expect("open the mini cache") {
+        Open::Enabled(k) => k,
+        Open::Disabled(s) => panic!("the mini cache was disabled: {s}"),
+    }
+}
+
+fn open_mini_cache(c: &TextConfig) -> (KvCache, TestDir) {
+    let dir = TestDir::new("cache");
+    let k = open_mini_cache_at(&dir, c);
+    (k, dir)
+}
+
+fn first_block(dir: &Path) -> Option<PathBuf> {
+    for e in fs::read_dir(dir).ok()? {
+        let p = e.ok()?.path();
+        if p.is_dir() {
+            if let Some(f) = first_block(&p) {
+                return Some(f);
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("bin") {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Compare the two outputs on a row range: prefix rows must match bit for bit, the
+/// computed suffix only within the f32 `gemm` row-count band.
+fn assert_output_band(
+    want: &super::model::BackboneOut,
+    got: &super::model::BackboneOut,
+    rows: usize,
+    from: usize,
+    to: usize,
+    exact: bool,
+) {
+    let h = want.final_hidden.len() / rows;
+    for row in from..to {
+        for (name, a, b) in [
+            ("final_hidden", &want.final_hidden, &got.final_hidden),
+            ("final_normed", &want.final_normed, &got.final_normed),
+        ] {
+            let (a, b) = (&a[row * h..(row + 1) * h], &b[row * h..(row + 1) * h]);
+            if exact {
+                assert_eq!(bits(a), bits(b), "row {row}: {name}");
+            } else {
+                let peak = a.iter().fold(0f32, |p, v| p.max(v.abs()));
+                let max = a.iter().zip(b).fold(0f32, |p, (x, y)| p.max((x - y).abs()));
+                assert!(
+                    max / peak < 1e-4,
+                    "row {row}: {name} max|d|/peak {}",
+                    max / peak
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn attention_prefixed_is_bit_identical_to_a_full_causal_pass() {
+    let c = cfg();
+    let (p, s) = (64, 37);
+    let total = p + s;
+    let kvw = c.kv_heads * c.head_dim;
+    let qw = c.heads * c.head_dim;
+    let mut r = Lcg(123);
+    let q = r.vec(total * qw, 1.0);
+    let k = r.vec(total * kvw, 1.0);
+    let v = r.vec(total * kvw, 1.0);
+    let want = attention(&c, &q, &k, &v, total);
+    let got = attention_prefixed(
+        &c,
+        &q[p * qw..],
+        &k[p * kvw..],
+        &v[p * kvw..],
+        &k[..p * kvw],
+        &v[..p * kvw],
+        p,
+        s,
+    );
+    assert_eq!(got.len(), s * qw);
+    assert_eq!(bits(&got), bits(&want[p * qw..]), "cached prefix tail");
+
+    // p = 0 takes the same math as the plain op.
+    let plain = attention(&c, &q, &k, &v, s);
+    let got0 = attention_prefixed(&c, &q, &k, &v, &[], &[], 0, s);
+    assert_eq!(got0.len(), s * qw);
+    assert_eq!(bits(&got0), bits(&plain), "p = 0");
+}
+
+#[test]
+fn rope_apply_at_uses_absolute_positions() {
+    let c = cfg();
+    let (pos0, s, heads) = (11usize, 9usize, c.heads);
+    let d = c.head_dim;
+    let half = d / 2;
+    let mut r = Lcg(77);
+    let x = r.vec(s * heads * d, 1.0);
+    let mut got = x.clone();
+    Rope::new(&c, pos0 + s).apply_at(&mut got, s, heads, pos0);
+
+    // The expected rotation, computed from the same frequency definition.
+    let inv: Vec<f32> = (0..half)
+        .map(|j| (1.0 / c.theta.powf((2 * j) as f64 / d as f64)) as f32)
+        .collect();
+    let mut want = x;
+    for t in 0..s {
+        for head in 0..heads {
+            let base = (t * heads + head) * d;
+            for j in 0..half {
+                let a = (pos0 + t) as f32 * inv[j];
+                let (cs, sn) = ((a as f64).cos() as f32, (a as f64).sin() as f32);
+                let (u, w) = (want[base + j], want[base + j + half]);
+                want[base + j] = u * cs - w * sn;
+                want[base + j + half] = w * cs + u * sn;
+            }
+        }
+    }
+    assert_eq!(bits(&got), bits(&want));
+
+    // Position 0 is the original `apply`, and a shifted table is genuinely different.
+    let mut at0 = got.clone();
+    Rope::new(&c, s).apply(&mut at0, s, heads);
+    let mut at0_ref = want.clone();
+    for t in 0..s {
+        for head in 0..heads {
+            let base = (t * heads + head) * d;
+            for j in 0..half {
+                let a = t as f32 * inv[j];
+                let (cs, sn) = ((a as f64).cos() as f32, (a as f64).sin() as f32);
+                let (u, w) = (at0_ref[base + j], at0_ref[base + j + half]);
+                at0_ref[base + j] = u * cs - w * sn;
+                at0_ref[base + j + half] = w * cs + u * sn;
+            }
+        }
+    }
+    assert_eq!(bits(&at0), bits(&at0_ref));
+    assert_ne!(bits(&got), bits(&at0));
+}
+
+#[test]
+#[should_panic(expected = "rope tables cover")]
+fn rope_apply_at_refuses_positions_outside_the_table() {
+    let c = cfg();
+    let mut x = vec![0f32; 4 * c.heads * c.head_dim];
+    Rope::new(&c, 3).apply_at(&mut x, 4, c.heads, 0);
+}
+
+#[test]
+fn a_cold_capture_makes_the_prefix_free_on_the_next_pass_and_survives_a_reopen() {
+    let m = Arc::new(Mini::new());
+    let (cache, dir) = open_mini_cache(&m.cfg);
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(cache.clone());
+    let ids = record(21, 400);
+    let rec = RecordRef {
+        ids: &ids,
+        media: None,
+        state_end: 256,
+    };
+    let cold = bb.forward_record(rec, &opts()).unwrap();
+    assert_eq!(
+        cache.match_len(&ids).blocks,
+        2,
+        "cold pass captured two blocks"
+    );
+    let warm = bb.forward_record(rec, &opts()).unwrap();
+    assert_output_band(&cold, &warm, 400, 0, 256, true);
+    assert_output_band(&cold, &warm, 400, 256, 400, false);
+
+    // A fresh process (cache + backbone dropped) still finds the same hit.
+    drop(bb);
+    drop(cache);
+    let reopened = open_mini_cache_at(&dir, &m.cfg);
+    assert_eq!(reopened.match_len(&ids).blocks, 2, "hit persists on disk");
+    drop(reopened);
+}
+
+#[test]
+fn a_cold_chunk_warms_the_next_chunk_of_the_same_batch() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(cache);
+    let a = record(31, 400);
+    let mut b = record(32, 400);
+    b[..256].copy_from_slice(&a[..256]); // share exactly two blocks
+    let refs = [
+        RecordRef {
+            ids: &a,
+            media: None,
+            state_end: 256,
+        },
+        RecordRef {
+            ids: &b,
+            media: None,
+            state_end: 256,
+        },
+    ];
+    // 400 > 300: each record runs alone, so the second pass sees the first's capture.
+    let fwd = bb.forward_batch_media(&refs, &opts(), 300).unwrap();
+    assert_eq!(fwd.chunks.len(), 2);
+    assert_eq!(fwd.chunks[0].cached_rows, 0);
+    assert_eq!(fwd.chunks[1].cached_rows, 256);
+    assert_eq!(fwd.chunks[1].computed_rows, 144);
+    assert_eq!(fwd.chunks[1].tokens, 400);
+
+    let plain = cpu_backbone(&m);
+    for (i, want) in [
+        plain.forward(&a, &opts()).unwrap(),
+        plain.forward(&b, &opts()).unwrap(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_output_band(want, fwd.outs[i].as_ref().unwrap(), 400, 0, 400, i == 0);
+    }
+    // The shared prefix's output rows are the cached ones in both records.
+    let (o0, o1) = (fwd.outs[0].as_ref().unwrap(), fwd.outs[1].as_ref().unwrap());
+    assert_output_band(o0, o1, 400, 0, 256, true);
+}
+
+#[test]
+fn a_record_with_a_different_first_block_does_not_hit_and_captures_its_own_prefix() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(cache);
+    let ids1 = record(41, 400);
+    bb.forward_record(
+        RecordRef {
+            ids: &ids1,
+            media: None,
+            state_end: 256,
+        },
+        &opts(),
+    )
+    .unwrap();
+    let mut ids2 = ids1.clone();
+    ids2[0] = (ids2[0] + 1) % VOCAB as u32;
+    let rec2 = RecordRef {
+        ids: &ids2,
+        media: None,
+        state_end: 256,
+    };
+    let plan = plan_next(std::slice::from_ref(&rec2), bb.kv_cache().unwrap(), 0);
+    assert_eq!(plan.prefix, 0, "no shared first block");
+    assert!(plan.reader.is_none());
+    assert!(
+        plan.capture.is_some(),
+        "the cold record captures its own prefix"
+    );
+    drop(plan); // drop the unfinished capture (removes its .part files)
+    bb.forward_record(rec2, &opts()).unwrap();
+    assert!(bb.kv_cache().unwrap().match_len(&ids2).blocks >= 1);
+    let refs = [rec2];
+    let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
+    assert_eq!(
+        fwd.chunks[0].cached_rows, 256,
+        "the second run hits its own capture"
+    );
+}
+
+#[test]
+fn a_corrupt_block_is_invalidated_and_the_request_still_succeeds() {
+    let m = Arc::new(Mini::new());
+    let (cache, dir) = open_mini_cache(&m.cfg);
+    let ids = record(51, 400);
+    let rec = RecordRef {
+        ids: &ids,
+        media: None,
+        state_end: 256,
+    };
+    {
+        let mut bb = cpu_backbone(&m);
+        bb.set_kv_cache(cache.clone());
+        bb.forward_record(rec, &opts()).unwrap();
+        assert_eq!(cache.match_len(&ids).blocks, 2);
+        let block = first_block(dir.path()).expect("a captured block exists");
+        let mut bytes = fs::read(&block).unwrap();
+        bytes[200] ^= 0xff; // inside the payload, outside the header
+        fs::write(&block, bytes).unwrap();
+    }
+    drop(cache);
+    let reopened = open_mini_cache_at(&dir, &m.cfg);
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(reopened);
+    let got = bb
+        .forward_record(rec, &opts())
+        .expect("a corrupt block never fails a request");
+    let want = cpu_backbone(&m).forward(&ids, &opts()).unwrap();
+    assert_output_band(&want, &got, 400, 0, 400, false);
+    assert_eq!(
+        bb.kv_cache().unwrap().match_len(&ids).blocks,
+        0,
+        "the bad chain is invalidated"
+    );
+}
+
+#[test]
+fn records_without_a_capturable_state_prefix_capture_nothing() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    let short = record(61, 100); // shorter than one block
+    let zero = record(62, 400);
+    for (ids, state_end) in [(&short, short.len()), (&zero, 0)] {
+        let rec = RecordRef {
+            ids,
+            media: None,
+            state_end,
+        };
+        let plan = plan_next(std::slice::from_ref(&rec), &cache, 0);
+        assert_eq!(plan.prefix, 0);
+        assert!(plan.reader.is_none());
+        assert!(plan.capture.is_none(), "no whole block to capture");
+    }
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(cache);
+    bb.forward_record(
+        RecordRef {
+            ids: &zero,
+            media: None,
+            state_end: 0,
+        },
+        &opts(),
+    )
+    .unwrap();
+    assert_eq!(bb.kv_cache().unwrap().match_len(&zero).blocks, 0);
+}
+
+#[test]
+fn an_engine_bypasses_the_cache_entirely() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    let mut bb = emu_backbone(&m, 3);
+    bb.set_kv_cache(cache);
+    let ids = record(71, 400);
+    let rec = RecordRef {
+        ids: &ids,
+        media: None,
+        state_end: 256,
+    };
+    let want = emu_backbone(&m, 3).forward_record(rec, &opts()).unwrap();
+    let got = bb.forward_record(rec, &opts()).unwrap();
+    assert_eq!(bits(&got.final_normed), bits(&want.final_normed));
+    let refs = [rec];
+    let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
+    assert_eq!(fwd.chunks[0].cached_rows, 0);
+    assert_eq!(fwd.chunks[0].computed_rows, 400);
+    assert_eq!(
+        bb.kv_cache().unwrap().match_len(&ids).blocks,
+        0,
+        "nothing captured"
+    );
 }

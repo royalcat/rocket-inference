@@ -226,6 +226,11 @@ pub struct EncodedRecord {
     /// Decoded + preprocessed media (`None` for a text-only record). Shared so a record
     /// clones cheaply.
     pub media: Option<Arc<RecordMedia>>,
+    /// Absolute token index just after the rendered state (and the media placeholder
+    /// block, when present), i.e. before the schema. The prefix K/V cache captures at
+    /// most this many whole blocks: the schema/suffix vary per request and are never
+    /// shared. Kept on the encoding so the pipeline can pass it to the thinker.
+    pub state_end: usize,
 }
 
 fn tokens(tok: &Tokenizer, text: &str) -> Result<Vec<u32>> {
@@ -355,6 +360,7 @@ pub fn encode_record_with_media(
         input_ids,
         questions,
         media: None,
+        state_end: offset,
     })
 }
 

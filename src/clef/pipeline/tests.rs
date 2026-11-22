@@ -52,6 +52,7 @@ fn encoded_for(req: &ClefRequest) -> EncodedRecord {
         input_ids: vec![0; 42],
         questions,
         media: None,
+        state_end: 42,
     }
 }
 
