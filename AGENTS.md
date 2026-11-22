@@ -3533,12 +3533,15 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
 
 ### Prefix K/V cache (P0-P4, 2026-11-22)
 
-`src/clef/cache.rs` caches, per **128-token block** of a text prefix, all 48 layers' K/V
-plus the block's final hidden rows, in **f32** (**25 MiB/block** at the Clef geometry:
-48 layers × 2 × 4 KV heads × 128 head_dim + 2048 hidden). Blocks are content-addressed by a
-**chained SHA-256 of the token ids** — no prompt text on disk — under
-`<dir>/clef/f1/<fingerprint>/<variant>/`, with a `flock` so **one process per dir**;
-LRU eviction by chain-root mtime enforces the budget and GC removes orphans. The fingerprint
+The store is shared and family-agnostic (`src/util/kv_cache.rs`, format `f2`: a family
+supplies a `Layout` of named sections); Clef's thin adapter is `src/clef/cache.rs`. It
+caches, per **128-token block** of a text prefix, all 48 layers' K/V plus the block's
+final hidden rows, in **f32** (**25 MiB/block** at the Clef geometry: 48 layers × 2 × 4
+KV heads × 128 head_dim + 2048 hidden). Blocks are content-addressed by a **chained
+SHA-256 of the token ids** — no prompt text on disk — under
+`<dir>/kv/f2/<fingerprint>/<variant>/`, with a `flock` so **one process per dir**
+(old `clef/f1` namespaces are ignored); LRU eviction by chain-root mtime enforces the
+budget and GC removes orphans. The fingerprint
 is SHA-256 of `config.json` (+ `manifest.json` for a pack, else the shard index and sorted
 `*.safetensors` names/sizes); the variant is engine + attention placement + threads +
 geometry + engine label. A `flock` conflict, corruption or a budget refusal is a **warning**:

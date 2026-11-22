@@ -963,7 +963,7 @@ impl LoadArgs {
             kv_cache: self
                 .kv_cache_dir
                 .clone()
-                .map(|dir| crate::clef::cache::Options {
+                .map(|dir| crate::util::kv_cache::Options {
                     dir,
                     budget_mb: self.kv_cache_mb.unwrap_or(4096),
                 }),
@@ -1132,7 +1132,7 @@ pub struct ResolvedLoad {
     pub embed_int8: bool,
     /// The disk-backed prefix K/V cache, when `--kv-cache-dir` (or its env fallback)
     /// was given. Only the Clef family installs it today.
-    pub kv_cache: Option<crate::clef::cache::Options>,
+    pub kv_cache: Option<crate::util::kv_cache::Options>,
     /// The placement/memory flags the user gave; everything else came from the preset.
     pub set_by_flags: Vec<&'static str>,
     /// One-line explanations of choices the preset made on purpose (CPU stages).

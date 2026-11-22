@@ -757,7 +757,11 @@ taskset -c 4-7 ./rocket-inference-p8f decide \
 ## Prefix K/V cache (phase 9, 2026-11-22)
 
 A disk-backed prefix cache removes the repeated cost of the shared prompt in a wave of
-similar `/v1/systemone` records. P0 built the store (`src/clef/cache.rs`, format `f1`),
+similar `/v1/systemone` records. The store is now shared and family-agnostic
+(`src/util/kv_cache.rs`, format `f2`, section-based payloads); `src/clef/cache.rs` is a thin
+Clef adapter. The P0-P4 history below used the Clef-only `f1` store; the namespace/format
+changed with the shared store and old `clef/f1` directories are ignored. P0 built the store
+(`src/clef/cache.rs`, format `f1`),
 P1 wired the f32 CPU path, P2 the int8 engine path (host emulation and the board NPU),
 P3 wires the generic CLI flags, the install-on-load, the batching, telemetry and docs,
 and P4 measured the cache on the board (below). P0-P4 are committed as five phase
@@ -775,10 +779,11 @@ P4 telemetry fix only changes a declined capture's reported rows/bytes.
   token ids are stored**, only the hashes; the chain file registers the block hashes for
   eviction/GC. Every payload and header is CRC32-checked on read; `.part` files are atomic
   via rename, and a failed pass drops its incomplete capture.
-- Namespace: `<dir>/clef/f1/<fingerprint>/<variant>/{blocks/<aa>/<bb>/<hash>.bin, chains,
-  lock}`. `flock(LOCK_EX|LOCK_NB)` means **one process per dir**; a second opener is
-  *disabled*, not an error. LRU eviction (chain-root mtime) keeps unique blocks under the
-  byte budget; orphan and `.part` files are GC'd on open.
+- Namespace (current, format `f2`): `<dir>/kv/f2/<fingerprint>/<variant>/{blocks/<aa>/<bb>/<hash>.bin,
+  chains, lock}` (the P0-P4 measurements below used `<dir>/clef/f1/...`). `flock(LOCK_EX|LOCK_NB)`
+  means **one process per dir**; a second opener is *disabled*, not an error. LRU eviction
+  (chain-root mtime) keeps unique blocks under the byte budget; orphan and `.part` files are
+  GC'd on open.
 - **Fingerprint** = SHA-256 of `config.json`, plus `manifest.json` for a pack, or the
   `model.safetensors.index.json` bytes and the sorted `*.safetensors` file names and sizes
   (no 66 GiB hashing). **Variant** = engine kind (`Cpu`/`Emu`/`Npu`), attention device,

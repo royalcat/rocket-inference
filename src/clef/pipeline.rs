@@ -14,7 +14,6 @@ use super::request::ClefRequest;
 use super::vision::{TowerDevice, VisionTower};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -120,47 +119,15 @@ fn warn_kv(why: &str) {
     tracing::warn!("{line}");
 }
 
-/// SHA-256 of the checkpoint identity, WITHOUT hashing the 66 GiB of weights:
-/// `config.json`, plus `manifest.json` for a pack, or the shard index plus the sorted
-/// `*.safetensors` file names and sizes for the sharded checkpoints.
+/// SHA-256 of the checkpoint identity, WITHOUT hashing the 66 GiB of weights. The
+/// fingerprint helper is shared by every family; a Clef pack adds its manifest.
 pub(super) fn thinker_fingerprint(dir: &Path) -> Result<String> {
-    let mut h = Sha256::new();
-    h.update(
-        std::fs::read(dir.join("config.json"))
-            .context("read config.json for the K/V cache fingerprint")?,
-    );
-    if PackDir::is_pack(dir) {
-        h.update(
-            std::fs::read(dir.join("manifest.json"))
-                .context("read the pack manifest for the K/V cache fingerprint")?,
-        );
+    let extra: &[&str] = if PackDir::is_pack(dir) {
+        &["manifest.json"]
     } else {
-        if let Ok(index) = std::fs::read(dir.join("model.safetensors.index.json")) {
-            h.update(&index);
-        }
-        let mut shards: Vec<(String, u64)> = std::fs::read_dir(dir)
-            .context("list the checkpoint directory for the K/V cache fingerprint")?
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-                    Some((
-                        path.file_name()?.to_string_lossy().to_string(),
-                        e.metadata().ok()?.len(),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        shards.sort();
-        for (name, bytes) in shards {
-            h.update(name.as_bytes());
-            h.update(b"\0");
-            h.update(bytes.to_le_bytes());
-        }
-    }
-    Ok(super::pack::hex(&h.finalize()))
+        &[]
+    };
+    crate::util::kv_cache::model_fingerprint(dir, extra)
 }
 
 impl ClefModel {

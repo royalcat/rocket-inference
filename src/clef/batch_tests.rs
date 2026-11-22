@@ -581,8 +581,8 @@ fn mini_chain_count(dir: &TestDir) -> usize {
     let chains = dir
         .path()
         .join("store")
-        .join("clef")
-        .join("f1")
+        .join("kv")
+        .join("f2")
         .join("mini")
         .join("cpu-f32")
         .join("chains");

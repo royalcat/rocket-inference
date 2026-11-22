@@ -9,6 +9,7 @@ pub mod gguf_tokenizer;
 pub mod glue;
 pub mod http;
 pub mod hub;
+pub mod kv_cache;
 pub mod mem;
 pub mod proj;
 pub mod quant;
