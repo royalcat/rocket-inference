@@ -929,7 +929,21 @@ impl Backbone {
             .build()?;
         pool.install(|| {
             let mut plan = plan_next(std::slice::from_ref(&record), cache, 0);
+            let cached_rows = plan.prefix;
+            let captured_rows = plan.capture.as_ref().map_or(0, |c| c.rows());
+            let computed_rows = record.ids.len().saturating_sub(cached_rows);
+            let t0 = std::time::Instant::now();
             let mut outs = self.run_chunk(std::slice::from_ref(&record), &mut plan, opts)?;
+            if cache::log_enabled() {
+                let seconds = t0.elapsed().as_secs_f64();
+                tracing::info!(
+                    cached_rows,
+                    computed_rows,
+                    captured_rows,
+                    seconds = (seconds * 1000.0).round() / 1000.0,
+                    "clef kv cache pass"
+                );
+            }
             Ok(outs.pop().expect("one record, one output"))
         })
     }
@@ -1105,6 +1119,7 @@ impl Backbone {
                 phases,
                 cached_rows: 0,
                 computed_rows: tokens,
+                captured_rows: 0,
             });
             match res {
                 Ok(v) => {
@@ -1443,6 +1458,7 @@ impl Backbone {
             let n = plan.len.min(remaining.len()).max(1);
             let plan_len = n;
             let cached_rows = plan.prefix;
+            let captured_rows = plan.capture.as_ref().map_or(0, |c| c.rows());
             let computed_rows = remaining[..n]
                 .iter()
                 .map(|r| r.ids.len().saturating_sub(cached_rows))
@@ -1452,6 +1468,15 @@ impl Backbone {
             let t0 = std::time::Instant::now();
             let res = pool.install(|| self.run_chunk(members, &mut plan, opts));
             let seconds = t0.elapsed().as_secs_f64();
+            if super::cache::log_enabled() {
+                tracing::info!(
+                    cached_rows,
+                    computed_rows,
+                    captured_rows,
+                    seconds = (seconds * 1000.0).round() / 1000.0,
+                    "clef kv cache pass"
+                );
+            }
             let phases = if res.is_ok() {
                 self.last_phases()
             } else {
@@ -1464,6 +1489,7 @@ impl Backbone {
                 phases,
                 cached_rows,
                 computed_rows,
+                captured_rows,
             });
             match res {
                 Ok(v) => {
@@ -1532,6 +1558,12 @@ pub(crate) fn plan_next(
         let mut len = 1;
         let mut rows = seed.ids.len();
         for r in &records[1..] {
+            // A following text record that already hits the cache starts a warm chunk
+            // instead of being swallowed by this cold pass (which would recompute its
+            // prefix and miss the free rows).
+            if r.media.is_none() && cache.match_len(r.ids).blocks > 0 {
+                break;
+            }
             if !fits(rows + r.ids.len()) {
                 break;
             }
@@ -1635,6 +1667,8 @@ pub struct BatchChunk {
     pub cached_rows: usize,
     /// Rows actually computed by the thinker in this pass.
     pub computed_rows: usize,
+    /// Rows planned for capture on a cold pass (0 on a warm or uncached pass).
+    pub captured_rows: usize,
     pub seconds: f64,
     /// The engine's phase totals of the pass (`None` on the plain CPU path); `experts`
     /// counts the expert records read and run over all layers.

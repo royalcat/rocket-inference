@@ -168,6 +168,9 @@ pub(crate) fn clef_decision(
     batch: usize,
     batch_tokens: usize,
     peak_anon_mib: f64,
+    cache_hit_rows: usize,
+    cache_read_mib: f64,
+    cache_write_mib: f64,
 ) {
     const ENDPOINT: &str = "/v1/systemone";
     let rss = rss_mib();
@@ -181,6 +184,9 @@ pub(crate) fn clef_decision(
     span.set_attribute("batch", as_i64(batch));
     span.set_attribute("batch_tokens", as_i64(batch_tokens));
     span.set_attribute("peak_anon_mib", peak_anon_mib);
+    span.set_attribute("cache_hit_rows", as_i64(cache_hit_rows));
+    span.set_attribute("cache_read_mib", cache_read_mib);
+    span.set_attribute("cache_write_mib", cache_write_mib);
     span.set_attribute("rss_mib", rss);
 
     info!(
@@ -193,6 +199,9 @@ pub(crate) fn clef_decision(
         batch,
         batch_tokens,
         peak_anon_mib = round(peak_anon_mib, 10.0),
+        cache_hit_rows,
+        cache_read_mib = round(cache_read_mib, 10.0),
+        cache_write_mib = round(cache_write_mib, 10.0),
         rss_mib = round(rss, 10.0),
         "decision request"
     );

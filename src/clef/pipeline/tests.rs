@@ -659,3 +659,34 @@ fn clef_mixed_media_batch_equals_singles_on_the_emulated_engine() {
 fn clef_mixed_media_batch_within_the_cpu_rounding_envelope() {
     mixed_media_batch_gate(&PathBuf::from(model_dir()), EngineKind::Cpu, 5e-3);
 }
+
+#[test]
+fn the_kv_cache_fingerprint_tracks_config_index_and_shard_sizes() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("clef-kv-fp-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.json");
+    let index = dir.join("model.safetensors.index.json");
+    let shard = dir.join("model-00001-of-00002.safetensors");
+    std::fs::write(&config, b"{}").unwrap();
+    std::fs::write(&index, b"{\"metadata\":{}}").unwrap();
+    std::fs::write(&shard, vec![0u8; 10]).unwrap();
+
+    let base = super::thinker_fingerprint(&dir).unwrap();
+    assert_eq!(base, super::thinker_fingerprint(&dir).unwrap());
+    assert_eq!(base.len(), 64);
+
+    std::fs::write(&config, b"{\"model_type\":\"qwen3_omni_moe\"}").unwrap();
+    assert_ne!(super::thinker_fingerprint(&dir).unwrap(), base);
+    std::fs::write(&config, b"{}").unwrap();
+    std::fs::write(&index, b"{\"metadata\":{\"changed\":1}}").unwrap();
+    assert_ne!(super::thinker_fingerprint(&dir).unwrap(), base);
+    std::fs::write(&index, b"{\"metadata\":{}}").unwrap();
+    std::fs::write(&shard, vec![0u8; 11]).unwrap();
+    assert_ne!(super::thinker_fingerprint(&dir).unwrap(), base);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

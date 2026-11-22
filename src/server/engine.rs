@@ -437,6 +437,11 @@ pub struct ClefBatchOutcome {
     pub experts_read: usize,
     /// Peak anonymous resident set over the batch (MiB); from the phase counters.
     pub peak_anon_mib: f64,
+    /// Prefix rows read from the K/V cache over all passes (0 without a cache).
+    pub cache_hit_rows: usize,
+    /// K/V bytes read from / written to the disk cache (MiB).
+    pub cache_read_mib: f64,
+    pub cache_write_mib: f64,
 }
 
 impl Qwen3Engine {
@@ -887,6 +892,9 @@ impl ClefEngine {
             read_wait_s = tracing::field::Empty,
             npu_s = tracing::field::Empty,
             peak_anon_mib = tracing::field::Empty,
+            cache_hit_rows = tracing::field::Empty,
+            cache_read_mib = tracing::field::Empty,
+            cache_write_mib = tracing::field::Empty,
         )
     )]
     fn decide_batch(
@@ -905,6 +913,16 @@ impl ClefEngine {
         span.record("tokens", tokens as u64);
         span.record("passes", done.chunks.len() as u64);
         span.record("experts_read", done.experts_read() as u64);
+        // One cached row carries two K/V tensors per layer plus the final hidden rows.
+        let cfg = &self.model.backbone.cfg;
+        let row_bytes = ((cfg.layers * 2 * cfg.kv_heads * cfg.head_dim + cfg.hidden) * 4) as u64;
+        let mib = |rows: usize| rows as f64 * row_bytes as f64 / ((1u64 << 20) as f64);
+        let cache_hit_rows = done.cached_rows();
+        let cache_read_mib = mib(cache_hit_rows);
+        let cache_write_mib = mib(done.captured_rows());
+        span.record("cache_hit_rows", cache_hit_rows as u64);
+        span.record("cache_read_mib", cache_read_mib);
+        span.record("cache_write_mib", cache_write_mib);
         // the phase totals of the last pass (a batch is one pass unless the cap split it)
         let mut peak_anon_mib = 0.0;
         if let Some(p) = self.model.backbone.last_phases() {
@@ -921,6 +939,9 @@ impl ClefEngine {
             experts_read: done.experts_read(),
             tokens,
             peak_anon_mib,
+            cache_hit_rows,
+            cache_read_mib,
+            cache_write_mib,
             results: done
                 .results
                 .into_iter()

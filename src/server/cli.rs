@@ -280,11 +280,14 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
             } else {
                 crate::clef::ClefDevice::Cpu
             };
-            let model = crate::clef::ClefModel::load_placed(
+            let mut model = crate::clef::ClefModel::load_placed(
                 &model_dir,
                 crate::clef::pipeline::default_threads(),
                 device,
             )?;
+            if let Some(opts) = &load.kv_cache {
+                model.install_kv_cache(opts);
+            }
             report_clef_load(started.elapsed().as_secs_f64());
             (
                 Engine::Clef(Box::new(ClefEngine { model })),
@@ -296,6 +299,12 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
         }
     };
 
+    if family != Family::Clef && load.kv_cache.is_some() {
+        eprintln!(
+            "kv cache: the {} model has no cache implementation yet (ignoring --kv-cache-dir)",
+            family.name()
+        );
+    }
     let model_name = match model_name {
         Some(name) => name,
         // A d3 package declares its served name in MODEL_MANIFEST.json.

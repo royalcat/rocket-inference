@@ -774,7 +774,9 @@ fn a_cold_chunk_warms_the_next_chunk_of_the_same_batch() {
     let fwd = bb.forward_batch_media(&refs, &opts(), 300).unwrap();
     assert_eq!(fwd.chunks.len(), 2);
     assert_eq!(fwd.chunks[0].cached_rows, 0);
+    assert_eq!(fwd.chunks[0].captured_rows, 256);
     assert_eq!(fwd.chunks[1].cached_rows, 256);
+    assert_eq!(fwd.chunks[1].captured_rows, 0);
     assert_eq!(fwd.chunks[1].computed_rows, 144);
     assert_eq!(fwd.chunks[1].tokens, 400);
 
@@ -791,6 +793,57 @@ fn a_cold_chunk_warms_the_next_chunk_of_the_same_batch() {
     // The shared prefix's output rows are the cached ones in both records.
     let (o0, o1) = (fwd.outs[0].as_ref().unwrap(), fwd.outs[1].as_ref().unwrap());
     assert_output_band(o0, o1, 400, 0, 256, true);
+}
+
+#[test]
+fn a_cold_chunk_stops_before_a_record_that_already_hits_the_cache() {
+    let m = Arc::new(Mini::new());
+    let (cache, _dir) = open_mini_cache(&m.cfg);
+    let mut bb = cpu_backbone(&m);
+    bb.set_kv_cache(cache.clone());
+
+    let cached = record(81, 400);
+    bb.forward_record(
+        RecordRef {
+            ids: &cached,
+            media: None,
+            state_end: 256,
+        },
+        &opts(),
+    )
+    .unwrap();
+    assert!(
+        cache.match_len(&cached).blocks > 0,
+        "the first record was captured"
+    );
+    let fresh = record(82, 400);
+    assert_eq!(
+        cache.match_len(&fresh).blocks,
+        0,
+        "the second record is cold"
+    );
+
+    // Even with no row cap (both records could share one pass), the planner must
+    // split so the cached record starts a warm chunk on the second pass.
+    let refs = [
+        RecordRef {
+            ids: &fresh,
+            media: None,
+            state_end: 256,
+        },
+        RecordRef {
+            ids: &cached,
+            media: None,
+            state_end: 256,
+        },
+    ];
+    let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
+    assert_eq!(fwd.chunks.len(), 2);
+    assert_eq!(fwd.chunks[0].cached_rows, 0);
+    assert!(
+        fwd.chunks[1].cached_rows > 0,
+        "the second chunk hits the cache"
+    );
 }
 
 #[test]
@@ -1093,8 +1146,10 @@ fn an_engine_cold_chunk_warms_the_next_chunk_of_the_same_batch() {
     assert_eq!(fwd.chunks.len(), 2);
     assert_eq!(fwd.chunks[0].cached_rows, 0);
     assert_eq!(fwd.chunks[0].computed_rows, 400);
+    assert_eq!(fwd.chunks[0].captured_rows, 256);
     assert_eq!(fwd.chunks[1].cached_rows, 256);
     assert_eq!(fwd.chunks[1].computed_rows, 144);
+    assert_eq!(fwd.chunks[1].captured_rows, 0);
     assert!(fwd.chunks.iter().all(|c| c.phases.is_some()));
 
     let plain = emu_backbone(&m, 3);

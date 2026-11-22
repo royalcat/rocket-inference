@@ -22,7 +22,8 @@ pub struct BatchLimits {
     pub window: Duration,
     /// Most jobs per batch.
     pub max_jobs: usize,
-    /// Most cost units (tokens) per batch.
+    /// Most cost units (tokens) per batch (`0` = no cap, the model's own planner
+    /// enforces whatever row limit it has).
     pub max_cost: usize,
 }
 
@@ -97,6 +98,11 @@ fn worker_loop<J>(
     run: &mut impl FnMut(Vec<Queued<J>>),
 ) {
     let max_jobs = limits.max_jobs.max(1);
+    let max_cost = if limits.max_cost == 0 {
+        usize::MAX
+    } else {
+        limits.max_cost
+    };
     // A job pulled for the batch that was already full: it opens the next one.
     let mut carry: Option<Queued<J>> = None;
     loop {
@@ -110,7 +116,7 @@ fn worker_loop<J>(
         let deadline = first.arrived + limits.window;
         let mut cost = first.cost;
         let mut batch = vec![first];
-        while batch.len() < max_jobs && cost < limits.max_cost {
+        while batch.len() < max_jobs && cost < max_cost {
             let next = match rx.try_recv() {
                 Ok(q) => q,
                 Err(TryRecvError::Disconnected) => break,
@@ -125,7 +131,7 @@ fn worker_loop<J>(
                     }
                 }
             };
-            if cost + next.cost > limits.max_cost {
+            if cost + next.cost > max_cost {
                 carry = Some(next);
                 break;
             }
@@ -231,6 +237,19 @@ mod tests {
             *log.lock().unwrap(),
             [vec![0, 1], vec![2], vec![3], vec![4]]
         );
+    }
+
+    #[test]
+    fn a_zero_cost_cap_means_unlimited() {
+        // Every job is far over what a positive cap would allow, yet max_cost = 0
+        // must collect them all (up to max_jobs) in one batch. A generous window keeps
+        // the assertion independent of the submit scheduling (shutdown drains at once).
+        let (b, log) = start(1000, 8, 0, 0);
+        for (i, c) in [(0, 5000), (1, 5000), (2, 5000)] {
+            b.submit(i, c).unwrap();
+        }
+        b.shutdown();
+        assert_eq!(*log.lock().unwrap(), [vec![0, 1, 2]]);
     }
 
     #[test]

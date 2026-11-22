@@ -52,6 +52,11 @@ and a `hint:` line for every stage the preset left on the CPU on purpose.
 `--no-defer-towers` loads the vision/audio towers at startup instead of on
 first use.
 
+Prefix K/V cache (Clef-Omni only for now): `--kv-cache-dir <dir>` enables a
+disk-backed prefix cache; `--kv-cache-mb <MiB>` caps it (default 4096, 0 =
+unlimited). The same two settings are read from `ROCKET_KV_CACHE_DIR` /
+`ROCKET_KV_CACHE_MB` when the flags are absent.
+
 Flags are documented per command (`rocket-inference help <command>`), in
 AGENTS.md (App reference section) and in docs/recipes/.";
 
@@ -93,10 +98,12 @@ server:
   --batch-window-ms <n>        clef: how long the first queued /v1/systemone record
                                waits for company before its batch runs (default 0:
                                batch only what is already queued)
-  --batch-max <n>              clef: most records per shared thinker pass (default 8)
-  --batch-max-tokens <n>       clef: most rows (tokens) per shared pass (default
-                               4096; bounds the per-expert output memory, a record
-                               over the cap runs alone)
+  --batch-max <n>              clef: most records per worker batch (default 8)
+  --batch-max-tokens <n>       clef: most rows a shared pass COMPUTES (default
+                               4096; suffix rows on a cache hit, full rows on a
+                               cold pass; bounds expert output memory). The
+                               batcher groups by --batch-max records; the model's
+                               cache-aware chunker enforces this row cap
 
 placement:
   --device / --text-device / --text-attn-device / --vision-device /
@@ -107,6 +114,9 @@ model and memory:
   --model-dir / -hf / --family auto|qwen3|embeddinggemma|intent|gemma4|decision|clef /
   --cpu-backend / --dtype / --quant / --defer-towers/--no-defer-towers /
   --embed-f16 / --embed-int8 / --attn-chunk / --chunk / --key-block
+  --kv-cache-dir <dir> / --kv-cache-mb <MiB>  Clef-Omni only for now (also
+                               ROCKET_KV_CACHE_DIR / ROCKET_KV_CACHE_MB);
+                               0 MiB = unlimited, default 4096
 
 See `rocket-inference help` for the shared placement flags and AGENTS.md for
 the endpoints.";
@@ -147,7 +157,8 @@ placement / model / memory:
   --model-dir / -hf / --family / --cpu-backend / --dtype / --quant /
   --npu-threads / --npu-dtype / --int8-group / --defer-towers/--no-defer-towers /
   --attn-kernel / --attn-chunk / --chunk / --key-block /
-  --vision-attn-kernel
+  --vision-attn-kernel / --kv-cache-dir / --kv-cache-mb (Clef-Omni only for now;
+  one-shot commands accept but ignore the cache flags)
 
 See `rocket-inference help` for the shared placement flags and docs/recipes/
 for balanced, full-offload and speed command lines.";
@@ -167,7 +178,9 @@ no `--out`; it adds:
 Each rep prints the wall time, tokens/s and the model's stage timings (and,
 with `--device npu`, the NPU call/convert/device breakdown).
 
-See `rocket-inference help embed` for the input flags.";
+See `rocket-inference help embed` for the input flags. The `--kv-cache-dir` /
+`--kv-cache-mb` flags are accepted for a generic CLI but ignored by `bench`
+(the K/V cache is only wired into Clef-Omni's `decide`/`serve`).";
 
 const GEN_USAGE: &str = "\
 rocket-inference gen - one chat completion
@@ -204,7 +217,8 @@ placement / model / memory:
   --device / --text-device / --decode-device auto|cpu|npu
   --model-dir / -hf / --family / --cpu-backend / --dtype / --quant /
   --npu-threads / --keep-cpu-weights / --defer-towers/--no-defer-towers / --attn-chunk /
-  --embed-f16
+  --embed-f16 / --kv-cache-dir / --kv-cache-mb (Clef-Omni only for now; one-shot
+  commands accept but ignore the cache flags)
 
 See `rocket-inference help` for the shared placement flags and docs/recipes/
 for balanced, full-offload and speed command lines.";
@@ -230,8 +244,10 @@ input:
                                one per merged token of each temporal pair)
 
 output:
-  --batch-max <n>              clef: records per shared thinker pass (default 8)
-  --batch-max-tokens <n>       clef: rows (tokens) per shared pass (default 4096)
+  --batch-max <n>              clef: records per worker batch (default 8)
+  --batch-max-tokens <n>       clef: most rows a shared pass COMPUTES (default
+                               4096; suffix rows on a cache hit, full rows on a
+                               cold pass)
   --out <path>                 write the JSON result (default: stdout)
   --model-name <name>          reported model name (default: MODEL_MANIFEST.json
                                `model_name`, else the model dir name)
@@ -246,7 +262,9 @@ output:
 placement / model:
   --device / --text-device auto|cpu|npu
   --model-dir / --family / --cpu-backend / --npu-threads / --npu-dtype /
-  --int8-group / --embed-int8 (default) / --embed-f16 / --defer-towers/--no-defer-towers
+  --int8-group / --embed-int8 (default) / --embed-f16 / --defer-towers/--no-defer-towers /
+    --kv-cache-dir / --kv-cache-mb (Clef-Omni only for now; env fallbacks
+    ROCKET_KV_CACHE_DIR / ROCKET_KV_CACHE_MB, 0 MiB = unlimited)
     --npu-dtype int8 packs the text projections as resident int8 (opt-in,
     `--int8-group` default 32); --embed-int8 keeps the tied token table as
     block-wise int8 (one scale per 32 values; the default); --embed-f16 keeps
@@ -477,6 +495,10 @@ pub struct LoadArgs {
     pub attn_chunk: Option<usize>,
     pub embed_f16: Option<bool>,
     pub embed_int8: Option<bool>,
+    /// `--kv-cache-dir` (Clef-Omni prefix K/V cache for now).
+    pub kv_cache_dir: Option<PathBuf>,
+    /// `--kv-cache-mb`; `0` = unlimited.
+    pub kv_cache_mb: Option<u64>,
 }
 
 impl LoadArgs {
@@ -579,6 +601,31 @@ impl LoadArgs {
         }
         a.embed_f16 = f.take_flag("--embed-f16");
         a.embed_int8 = f.take_flag("--embed-int8");
+        // Prefix K/V cache. Generic spelling so other models can adopt it; only Clef
+        // wires it up today. Env fallbacks apply when the matching flag is absent,
+        // and the env budget is ignored unless a cache dir exists.
+        let flag_dir = f.take("--kv-cache-dir")?.map(PathBuf::from);
+        let flag_mb = f.take_parsed::<u64>("--kv-cache-mb")?;
+        let dir = flag_dir.or_else(|| {
+            std::env::var("ROCKET_KV_CACHE_DIR")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let mb = flag_mb.or_else(|| {
+            if dir.is_some() {
+                std::env::var("ROCKET_KV_CACHE_MB")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            } else {
+                None
+            }
+        });
+        if flag_mb.is_some() && dir.is_none() {
+            bail!("--kv-cache-mb needs --kv-cache-dir");
+        }
+        a.kv_cache_dir = dir;
+        a.kv_cache_mb = mb;
         Ok(a)
     }
 
@@ -913,6 +960,13 @@ impl LoadArgs {
             attn_chunk: self.attn_chunk.unwrap_or(preset.attn_chunk),
             embed_f16,
             embed_int8,
+            kv_cache: self
+                .kv_cache_dir
+                .clone()
+                .map(|dir| crate::clef::cache::Options {
+                    dir,
+                    budget_mb: self.kv_cache_mb.unwrap_or(4096),
+                }),
             set_by_flags,
             hints,
         })
@@ -1076,6 +1130,9 @@ pub struct ResolvedLoad {
     pub embed_f16: bool,
     /// Store the tied table as block-wise int8 (`--embed-int8`, the decision default).
     pub embed_int8: bool,
+    /// The disk-backed prefix K/V cache, when `--kv-cache-dir` (or its env fallback)
+    /// was given. Only the Clef family installs it today.
+    pub kv_cache: Option<crate::clef::cache::Options>,
     /// The placement/memory flags the user gave; everything else came from the preset.
     pub set_by_flags: Vec<&'static str>,
     /// One-line explanations of choices the preset made on purpose (CPU stages).
@@ -1711,5 +1768,51 @@ mod tests {
             assert_eq!(r.npu_dtype, NpuDtype::Fp16);
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- prefix K/V cache flags (no env mutation) ----
+
+    /// The parser also reads `ROCKET_KV_CACHE_DIR`/`ROCKET_KV_CACHE_MB`; a developer
+    /// or deployment environment may set them, so the flag tests are skipped rather
+    /// than asserting against an environment they do not control.
+    fn cache_env_is_clear() -> bool {
+        let clear = std::env::var_os("ROCKET_KV_CACHE_DIR").is_none()
+            && std::env::var_os("ROCKET_KV_CACHE_MB").is_none();
+        if !clear {
+            eprintln!("skipping: ROCKET_KV_CACHE_DIR/ROCKET_KV_CACHE_MB is set");
+        }
+        clear
+    }
+
+    #[test]
+    fn kv_cache_flags_parse_with_a_4096_mib_default_and_0_unlimited() {
+        if !cache_env_is_clear() {
+            return;
+        }
+        let r = resolve(&[], Family::Clef).unwrap();
+        assert!(r.kv_cache.is_none());
+        let r = resolve(&["--kv-cache-dir", "/tmp/kv"], Family::Clef).unwrap();
+        let o = r.kv_cache.unwrap();
+        assert_eq!(o.dir, PathBuf::from("/tmp/kv"));
+        assert_eq!(o.budget_mb, 4096);
+        assert_eq!(o.budget_mb.saturating_mul(1 << 20), 4096 << 20);
+        let r = resolve(
+            &["--kv-cache-dir", "/tmp/kv", "--kv-cache-mb", "0"],
+            Family::Clef,
+        )
+        .unwrap();
+        assert_eq!(r.kv_cache.unwrap().budget_mb, 0);
+    }
+
+    #[test]
+    fn kv_cache_mb_without_a_dir_is_rejected() {
+        if !cache_env_is_clear() {
+            return;
+        }
+        let err = resolve(&["--kv-cache-mb", "512"], Family::Clef).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--kv-cache-mb needs --kv-cache-dir"),
+            "{err:#}"
+        );
     }
 }

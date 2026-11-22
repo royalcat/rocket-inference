@@ -14,6 +14,7 @@ use super::request::ClefRequest;
 use super::vision::{TowerDevice, VisionTower};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -60,6 +61,12 @@ pub struct ClefModel {
     /// reopened lazily on the next request of that modality; off by default because
     /// packing vision (~1.07 GiB) + audio (~1.2 GiB) costs seconds.
     tower_release: bool,
+    /// The thinker engine built in `load_kind` (mirrors the backbone's engine); part of
+    /// the prefix K/V cache's variant key.
+    engine_kind: EngineKind,
+    /// The engine's attention placement (`None` on the plain CPU path); also part of the
+    /// cache's variant key.
+    attn: Option<engine::AttnDevice>,
 }
 
 impl std::fmt::Debug for ClefModel {
@@ -106,6 +113,56 @@ fn tower_release_from_env() -> bool {
     std::env::var("ROCKET_CLEF_TOWER_RELEASE").is_ok_and(|v| v == "1")
 }
 
+/// A cache failure is a warning: the model still serves uncached.
+fn warn_kv(why: &str) {
+    let line = format!("kv cache: disabled ({why}); serving without a cache");
+    eprintln!("{line}");
+    tracing::warn!("{line}");
+}
+
+/// SHA-256 of the checkpoint identity, WITHOUT hashing the 66 GiB of weights:
+/// `config.json`, plus `manifest.json` for a pack, or the shard index plus the sorted
+/// `*.safetensors` file names and sizes for the sharded checkpoints.
+pub(super) fn thinker_fingerprint(dir: &Path) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(
+        std::fs::read(dir.join("config.json"))
+            .context("read config.json for the K/V cache fingerprint")?,
+    );
+    if PackDir::is_pack(dir) {
+        h.update(
+            std::fs::read(dir.join("manifest.json"))
+                .context("read the pack manifest for the K/V cache fingerprint")?,
+        );
+    } else {
+        if let Ok(index) = std::fs::read(dir.join("model.safetensors.index.json")) {
+            h.update(&index);
+        }
+        let mut shards: Vec<(String, u64)> = std::fs::read_dir(dir)
+            .context("list the checkpoint directory for the K/V cache fingerprint")?
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                    Some((
+                        path.file_name()?.to_string_lossy().to_string(),
+                        e.metadata().ok()?.len(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        shards.sort();
+        for (name, bytes) in shards {
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update(bytes.to_le_bytes());
+        }
+    }
+    Ok(super::pack::hex(&h.finalize()))
+}
+
 impl ClefModel {
     /// Open a Clef-Omni checkpoint directory (`config.json`, the 15 BF16 shards,
     /// `joint_head.safetensors`, `tokenizer.json`). The thinker's weights stay on disk
@@ -136,6 +193,12 @@ impl ClefModel {
     pub fn load_kind(dir: &Path, threads: usize, kind: EngineKind) -> Result<Self> {
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+        // The cache's variant key must describe the same engine `build_engine` builds.
+        let attn = if kind == EngineKind::Cpu {
+            None
+        } else {
+            Some(engine::attn_device_from_env()?)
+        };
         // A `clef-pack` directory (manifest.json) streams repacked int8 experts; the
         // AutoRound checkpoint itself (quantized expert tensors in the shard index) is
         // read as stored; the BF16 checkpoint is the CPU-only oracle path.
@@ -199,6 +262,8 @@ impl ClefModel {
             audio: Mutex::new(None),
             audio_supported: AudioTower::available(dir),
             tower_release: tower_release_from_env(),
+            engine_kind: kind,
+            attn,
         })
     }
 
@@ -217,6 +282,69 @@ impl ClefModel {
     /// Whether any media is served (the union used by the HTTP front's guards).
     pub fn media_supported(&self) -> bool {
         self.images_supported || self.audio_supported
+    }
+
+    /// Install the disk-backed prefix K/V cache (`--kv-cache-dir`). This never fails
+    /// the load: a locked, corrupt or over-budget namespace is reported and the model
+    /// serves uncached. Text records hit/capture; media records never do.
+    pub fn install_kv_cache(&mut self, opts: &super::cache::Options) {
+        let fp = match thinker_fingerprint(&self.dir) {
+            Ok(fp) => fp,
+            Err(e) => {
+                warn_kv(&format!("could not fingerprint the checkpoint: {e:#}"));
+                return;
+            }
+        };
+        let cfg = &self.backbone.cfg;
+        let variant = format!(
+            "{:?}/{:?}/threads{}/L{}K{}D{}H{}/{}",
+            self.engine_kind,
+            self.attn,
+            self.opts.threads,
+            cfg.layers,
+            cfg.kv_heads,
+            cfg.head_dim,
+            cfg.hidden,
+            self.backbone
+                .engine_label()
+                .unwrap_or_else(|| "cpu-f32".to_string()),
+        );
+        let config = super::cache::Config {
+            root: opts.dir.clone(),
+            model_fingerprint: fp.clone(),
+            variant: variant.clone(),
+            geometry: super::cache::Geometry {
+                layers: cfg.layers,
+                kv_heads: cfg.kv_heads,
+                head_dim: cfg.head_dim,
+                hidden: cfg.hidden,
+            },
+            budget_bytes: opts.budget_mb.saturating_mul(1 << 20),
+        };
+        match super::cache::open(config) {
+            Ok(super::cache::Open::Enabled(cache)) => {
+                let used = cache.summary();
+                let budget = if cache.budget_bytes() == 0 {
+                    "unlimited".to_string()
+                } else {
+                    format!("{} MiB", cache.budget_bytes() >> 20)
+                };
+                let line = format!(
+                    "kv cache: {} fingerprint={} variant={} budget={} chains={} used={:.1} MiB",
+                    cache.dir().display(),
+                    &fp[..fp.len().min(8)],
+                    variant,
+                    budget,
+                    used.chains,
+                    used.bytes as f64 / (1u64 << 20) as f64,
+                );
+                eprintln!("{line}");
+                tracing::info!("{line}");
+                self.backbone.set_kv_cache(cache);
+            }
+            Ok(super::cache::Open::Disabled(why)) => warn_kv(&why),
+            Err(e) => warn_kv(&format!("{e:#}")),
+        }
     }
 
     /// Drop both towers after a request when `ROCKET_CLEF_TOWER_RELEASE=1`: this frees their
@@ -563,6 +691,16 @@ impl BatchAnswers {
             .filter_map(|c| c.phases.as_ref())
             .map(|p| p.experts)
             .sum()
+    }
+
+    /// Prefix rows served from the K/V cache over all passes.
+    pub fn cached_rows(&self) -> usize {
+        self.chunks.iter().map(|c| c.cached_rows).sum()
+    }
+
+    /// Rows planned for capture over all cold passes.
+    pub fn captured_rows(&self) -> usize {
+        self.chunks.iter().map(|c| c.captured_rows).sum()
     }
 }
 

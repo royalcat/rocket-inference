@@ -21,6 +21,9 @@ use crate::clef::{ClefRequest, EncodedRecord};
 use crate::util::http::lock_or_recover;
 
 /// `--batch-window-ms`, `--batch-max`, `--batch-max-tokens` (Clef serve only).
+/// `max_records` is how many requests a worker batch holds; `max_tokens` is NOT a
+/// batcher row cap — it is passed to the model, which caps the rows a pass computes
+/// (the suffix of a cache hit, all rows on a cold pass).
 #[derive(Debug, Clone, Copy)]
 pub struct BatchSettings {
     pub window_ms: u64,
@@ -49,6 +52,11 @@ pub(crate) struct ClefDone {
     pub batch_tokens: usize,
     /// Peak anon over the batch (MiB), from the phase counters.
     pub peak_anon_mib: f64,
+    /// Prefix rows read from the K/V cache, and the equivalent K/V bytes read/written
+    /// (MiB). Zero when no cache is installed.
+    pub cache_hit_rows: usize,
+    pub cache_read_mib: f64,
+    pub cache_write_mib: f64,
 }
 
 pub(crate) struct ClefJob {
@@ -86,9 +94,12 @@ impl ClefFront {
         let limits = BatchLimits {
             window: std::time::Duration::from_millis(settings.window_ms),
             max_jobs: settings.max_records.max(1),
-            max_cost: settings.max_tokens.max(1),
+            // Group by records and window only: the model's cache-aware chunker
+            // enforces the row cap on what it actually computes (the suffix of a
+            // warm pass), so five same-prefix records can share one cheap pass.
+            max_cost: usize::MAX,
         };
-        // the engine's row cap per shared pass equals the batch's token cap
+        // the model's row cap per computed pass (suffix rows on a cache hit).
         let cap = settings.max_tokens;
         let batcher = Batcher::start(limits, move |batch| run_batch(&engine, cap, batch));
         Self {
@@ -175,6 +186,9 @@ fn run_locked(
                 passes = done.passes,
                 experts_read = done.experts_read,
                 peak_anon_mib = (done.peak_anon_mib * 10.0).round() / 10.0,
+                cache_hit_rows = done.cache_hit_rows,
+                cache_read_mib = (done.cache_read_mib * 10.0).round() / 10.0,
+                cache_write_mib = (done.cache_write_mib * 10.0).round() / 10.0,
                 compute_s = (compute_s * 1000.0).round() / 1000.0,
                 "clef batch"
             );
@@ -186,6 +200,9 @@ fn run_locked(
                     batch_records: records,
                     batch_tokens: done.tokens,
                     peak_anon_mib: done.peak_anon_mib,
+                    cache_hit_rows: done.cache_hit_rows,
+                    cache_read_mib: done.cache_read_mib,
+                    cache_write_mib: done.cache_write_mib,
                 });
                 // a client that disconnected meanwhile is simply not answered
                 let _ = reply.send(msg);

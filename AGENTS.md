@@ -3246,7 +3246,8 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
 
 - **Files**: `st.rs` (safetensors/BF16 reader), `math.rs`, `head.rs` (`ClefHead`,
   `LmHeadFile`), `model.rs` (+ `model/`: `Backbone`, layer-streamed f32 CPU decoder, expert
-  source trait for phase 6), `answer.rs` (`systemone_answer`, `round4`, option order),
+  source trait for phase 6), `cache.rs` (disk-backed prefix K/V cache, format `f1`),
+  `answer.rs` (`systemone_answer`, `round4`, option order),
   `encode.rs` (exact port of `encode_record`: piecewise tokenization, `render()` = sorted
   compact JSON with Python float repr, `max_length`/`max_state_tokens` semantics),
   `request.rs` (validation = the Python `systemone` checks; `Invalid` = HTTP 422; media is
@@ -3355,7 +3356,9 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   Server: `server/batcher.rs` (generic worker thread: window counted from the first queued
   job's arrival, `--batch-max` jobs, `--batch-max-tokens` rows, a job that would overshoot
   opens the next batch, shutdown drains in order and does not wait out the window, a dropped
-  receiver is skipped) and `server/clef_batch.rs` (`ClefFront` = tokenizer clone + queue;
+  receiver is skipped — **P3 changed this**: the Clef front now sets `max_cost = usize::MAX`
+  and the model's cache-aware planner enforces the row cap on computed rows, see "Prefix K/V
+  cache" below) and `server/clef_batch.rs` (`ClefFront` = tokenizer clone + queue;
   `run_batch` skips closed replies, takes the model lock once, `catch_compute`, one
   `trim_after_request`, replies per member; `inference` span with `batch`/`batch_tokens`, the
   `clef` span `batch`/`passes`/`experts_read`). The `/v1/systemone` Clef handler parses,
@@ -3527,6 +3530,41 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   (`HF_HOME=/mnt/BtrTrashCan/huggingface`, thinker shards only); tests resolve them through
   `clef::testutil::{model_dir, autoround_dir}`; oracle venv `/mnt/BtrTrashCan/venvs/clef`. 8c gates re-run on
   BF16 (see `docs/experiments/clef-omni.md` end); `/home/royalcat/.cache/clef-8c-dl` deleted.
+
+### Prefix K/V cache (P0-P3, 2026-11-22)
+
+`src/clef/cache.rs` caches, per **128-token block** of a text prefix, all 48 layers' K/V
+plus the block's final hidden rows, in **f32** (**25 MiB/block** at the Clef geometry:
+48 layers × 2 × 4 KV heads × 128 head_dim + 2048 hidden). Blocks are content-addressed by a
+**chained SHA-256 of the token ids** — no prompt text on disk — under
+`<dir>/clef/f1/<fingerprint>/<variant>/`, with a `flock` so **one process per dir**;
+LRU eviction by chain-root mtime enforces the budget and GC removes orphans. The fingerprint
+is SHA-256 of `config.json` (+ `manifest.json` for a pack, else the shard index and sorted
+`*.safetensors` names/sizes); the variant is engine + attention placement + threads +
+geometry + engine label. A `flock` conflict, corruption or a budget refusal is a **warning**:
+the model serves uncached. A **cold** pass computes all rows and captures the shared prefix;
+a **warm** pass reads it and computes only the suffix. **Media is never cached**, and only a
+common *prefix* is: put shared text first and prefer a **string `state`** (object keys sort).
+The K/V values are f32; quantizing them is a TODO.
+
+Flags (generic spelling, all families accept them, **Clef-Omni only for now**):
+`--kv-cache-dir <dir>` (env `ROCKET_KV_CACHE_DIR`), `--kv-cache-mb <MiB>` (env
+`ROCKET_KV_CACHE_MB`, default 4096, `0` = unlimited; env budget ignored without a dir;
+a flag budget without a dir errors). Env `ROCKET_KV_CACHE_LOG=1` logs `cached_rows` /
+`computed_rows` / `captured_rows` / seconds per pass. The `clef batch` line and the
+`decision request` line report `cache_hit_rows`/`cache_read_mib`/`cache_write_mib` (the
+`clef` span carries the same); `decide` prints the per-batch row sums.
+
+**Batching semantics**: `--batch-max` is records per worker batch (default 8), while
+`--batch-max-tokens` (default 4096) caps the rows a pass **computes** (suffix rows on a
+cache hit, all rows on a cold pass), not the raw record rows; the batcher groups by
+records + the window and the cache-aware planner chunks by computed rows, re-checking the
+cache after each pass. Five same-prefix requests: `--batch-window-ms 5000 --batch-max 8
+--kv-cache-dir /mnt/nvme/clef-kv --kv-cache-mb 4096` (one warm pass for the second wave).
+The one-shot `embed`/`gen`/`bench` commands accept the cache flags but ignore them.
+Host smoke (5 same-prefix 533-token records, emulated int8): 210 s cold -> 66 s warm,
+`cache_hit_rows=384`, byte-identical answers; no board measurement yet. Details and gates:
+`docs/experiments/clef-omni.md` "Prefix K/V cache (phase 9)".
 
 ## App reference (moved from README.md on 2026-11-17)
 

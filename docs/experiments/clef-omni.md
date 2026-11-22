@@ -226,6 +226,12 @@ Flags (Clef only; any other family rejects them):
 | `serve --batch-max-tokens <n>` | 4096 | most rows (tokens) per shared pass; a record that would overshoot it opens the next batch, a single record over it runs alone |
 | `decide --batch-max <n>` / `--batch-max-tokens <n>` | 8 / 4096 | the same limits for `--requests`: the cases are grouped in order, one `batch i/n: ... expert read(s) in ...s` line per batch, output order and per-case `error` entries unchanged |
 
+> **P3 update (2026-11-22):** the table above is the phase-7 behaviour (the batcher
+> counted raw rows and split batches on `--batch-max-tokens`). With the prefix K/V cache
+> the batcher groups by records + window only and the model's planner caps the rows a
+> pass **computes** (suffix rows on a hit); `decide` likewise groups by `--batch-max`
+> records and lets the model chunk them. See "Prefix K/V cache (phase 9)" below.
+
 Server semantics: a request is parsed, validated and **encoded in the handler** (media,
 schema and over-cap records are `422` immediately and never queue), then queued; one
 worker thread forms batches and runs each under the model lock (`/health` and
@@ -688,7 +694,8 @@ landed in 8b-8e and the generic batcher in phase 7. What was missing is below.
 - **Row caps count media tokens**: `rows = enc.input_ids.len()` includes the image/video/audio
   placeholders (the 5-record gate below is 2,256 rows, of which 1,044 are media), both in the
   batcher's `cost` and in `decide`'s `plan_batches`. A job over `--batch-max-tokens` opens the
-  next pass.
+  next pass. (P3: `decide` no longer calls `plan_batches` and the batcher's cost cap is
+  unlimited; the cache-aware model chunker enforces the row cap on computed rows — see phase 9.)
 - **Lazy-load tracking in serve logs**: the first use of each tower prints a structured line
   `clef tower loaded (lazy, first use) modality="vision"|"audio" seconds=… placement=…`
   alongside the human `clef: … tower opened in …s` line. `/health` and `/v1/models` never take
@@ -746,6 +753,110 @@ taskset -c 4-7 ./rocket-inference-p8f decide \
 # For serve: ROCKET_CLEF_TOWER_RELEASE=1 as needed to drop both towers between requests;
 # ROCKET_MEM_LOG=1 for the BO split, ROCKET_CLEF_TOWER_CHECK=1 for vision-vs-f32 cosines.
 ```
+
+## Prefix K/V cache (phase 9, 2026-11-22)
+
+A disk-backed prefix cache removes the repeated cost of the shared prompt in a wave of
+similar `/v1/systemone` records. P0 built the store (`src/clef/cache.rs`, format `f1`),
+P1 wired the f32 CPU path, P2 the int8 engine path (host emulation and the board NPU),
+P3 wires the generic CLI flags, the install-on-load, the batching, telemetry and docs.
+P0-P3 are committed as four phase commits; no board run yet (P4).
+
+### Design and storage
+
+- A **block** is 128 tokens. Its file holds, in f32, every one of the 48 layers' K and V
+  (`[128, kv_heads*head_dim]` each) plus the block's last-layer hidden rows (`[128,
+  hidden]`), behind a 128-byte CRC-protected header. At the shipped geometry (4 KV heads,
+  head_dim 128, hidden 2048) that is **25 MiB per block**, 128-byte header included.
+- Blocks are addressed by `h_i = SHA-256(h_{i-1} || ids[128i .. 128i+128])` with a
+  model+variant seed, so `match_len` is a chain walk of `stat()` calls. **No prompt text or
+  token ids are stored**, only the hashes; the chain file registers the block hashes for
+  eviction/GC. Every payload and header is CRC32-checked on read; `.part` files are atomic
+  via rename, and a failed pass drops its incomplete capture.
+- Namespace: `<dir>/clef/f1/<fingerprint>/<variant>/{blocks/<aa>/<bb>/<hash>.bin, chains,
+  lock}`. `flock(LOCK_EX|LOCK_NB)` means **one process per dir**; a second opener is
+  *disabled*, not an error. LRU eviction (chain-root mtime) keeps unique blocks under the
+  byte budget; orphan and `.part` files are GC'd on open.
+- **Fingerprint** = SHA-256 of `config.json`, plus `manifest.json` for a pack, or the
+  `model.safetensors.index.json` bytes and the sorted `*.safetensors` file names and sizes
+  (no 66 GiB hashing). **Variant** = engine kind (`Cpu`/`Emu`/`Npu`), attention device,
+  worker threads, `layers/kv_heads/head_dim/hidden` and the engine label (which carries the
+  int8 group/placement), so incompatible numerics never share blocks. The cache sanitizes
+  both for path components but seeds on the raw strings.
+- **Cold** pass: run all rows, capture the shared prefix of every text member (bounded by
+  each record's `state_end`, i.e. the state/question boundary), commit all layers + final
+  hidden at once. **Warm** pass: read the prefix K/V per layer and the final hidden rows,
+  run only the suffix rows, then re-normalize the assembled sequence (the final RMSNorm is
+  per row). A validation failure invalidates the chain and re-runs uncached.
+
+### Flags and observability
+
+`--kv-cache-dir <dir>` (env `ROCKET_KV_CACHE_DIR`) enables it; `--kv-cache-mb <MiB>` (env
+`ROCKET_KV_CACHE_MB`) caps it (default 4096, `0` = unlimited; an env budget is ignored
+without a dir, a flag budget without a dir is an error). The flags are accepted by every
+command for a generic CLI but only `serve`/`decide` on Clef install a cache; the other
+families print one warning and one-shot commands ignore them. `ROCKET_KV_CACHE_LOG=1`
+prints one `clef kv cache pass` line with `cached_rows`/`computed_rows`/`captured_rows`/
+seconds. The `clef batch` and `decision request` lines report `cache_hit_rows` and
+`cache_read_mib`/`cache_write_mib` (bytes = rows × `(layers*2*kv_heads*head_dim + hidden) *
+4`); the `inference`/`clef` spans carry the same fields. `decide` prints the per-batch
+row sums on its `batch i/n` line.
+
+### Planner and batching
+
+`plan_next` plans from the *remaining* records after every pass: a warm chunk takes a
+text seed with a whole-block hit and adds following records while they share at least that
+prefix and have their own hit (the shared prefix can only shrink, floored to one block); a
+cold chunk takes a seed without a hit and captures the members' common state prefix. P3
+adds one refinement: the cold branch stops before a following text record that already
+has a hit, so it starts a warm chunk instead of recomputing that prefix. Media records
+never hit or capture and disable capture for their chunk.
+
+The server batcher no longer counts raw rows: `BatchLimits.max_cost` is `usize::MAX`
+(`0` now also means unlimited in the generic batcher), so the window and `--batch-max`
+records decide who shares a batch. The model's cache-aware chunker enforces
+`--batch-max-tokens` on the rows a pass actually **computes** (the suffix on a hit, all
+rows on a cold pass). `decide --requests` likewise groups consecutive records into
+`--batch-max` groups and lets the model chunk them; the order and per-case error entries
+are unchanged.
+
+### Gates (dev host, synthetic mini model)
+
+`cargo test -p rocket-inference --no-default-features clef::cache` (11 store tests: chain
+hashing, exact reader/capture round trips, shared-block prefixes, CRC corruption, geometry
+and namespace isolation, LRU eviction, exclusivity, summary), plus in `clef::batch_tests`:
+a cold capture makes the next pass free and survives a reopen, a cold chunk warms the next
+chunk of the same batch (`captured_rows = 256`, `cached_rows = 256`, `computed_rows = 144`
+on both the f32 CPU and emulated int8 paths), a stale following record starts a warm chunk,
+corrupt blocks invalidate, and media never hits or captures. `cli.rs` pins the flag
+semantics; `batcher.rs` pins that `max_cost = 0` batches unlimited records.
+
+### Host smoke (2026-11-22, AutoRound shards, `ROCKET_CLEF_EMU=1`)
+
+`serve --model-dir <autoround snapshot> --device cpu --kv-cache-dir /tmp/opencode/clef-kv
+--kv-cache-mb 4096 --batch-window-ms 5000 --batch-max 8 --max-tokens 4096 --port 8399`,
+five concurrent `/v1/systemone` requests with the same 345-word string `state` (533-535
+tokens each, different `noul` questions), then the same five again:
+
+| wave | `clef kv cache pass` | `clef batch` | wall per request |
+|---|---|---|---|
+| 1 (cold) | `cached_rows=0 computed_rows=2670 captured_rows=384 seconds=204.7` | `passes=1 experts_read=5498 cache_hit_rows=0 cache_write_mib=75.0` | 210.5 s |
+| 2 (warm) | `cached_rows=384 computed_rows=750 captured_rows=0 seconds=60.0` | `passes=1 experts_read=5063 cache_hit_rows=384 cache_read_mib=75.0` | 65.8 s |
+
+All five answers are **byte-identical** between waves (noul probabilities 0.1545 / 0.4578 /
+0.4771 / 0.1871 / 0.0132). The disk namespace holds 76 MiB (three 25 MiB blocks, shared
+by the five chains). `/health` answered in 0.3 ms during the batches. The 3.2x wall win
+is the suffix-only pass (750 computed rows instead of 2670); the per-request wait includes
+the 5 s batch window. No board results are claimed here; the board table stays for P4.
+
+### Limits
+
+Prefix-only (a late change after the shared prefix cannot be reused), f32 blocks only
+(quantizing them is a TODO), media uncached, one process per cache dir, and a cache hit
+only reproduces the prefix rows bit-for-bit — the recomputed suffix keeps the placement's
+own float band. To get a hit: **put the shared text first** and prefer a **string `state`**:
+if `state` is an object, its keys are sorted before rendering, which moves shared words
+apart.
 
 ## Not done
 
@@ -828,11 +939,15 @@ merging this branch).
 ```sh
 rocket-inference serve --pack-dir /models/clef-pack-g128 --device npu \
     --max-tokens 4096 --batch-window-ms 5000 --batch-max 8 --batch-max-tokens 4096 \
+    --kv-cache-dir /mnt/nvme/clef-kv --kv-cache-mb 4096 \
     --port 8385 --model-name clef-omni
 ```
 
 - `--max-tokens` is the per-record cap (CPU attention is O(S^2) and per-expert outputs are
   `rows*8*2048*4` bytes; 4096 keeps a batch under ~1.2 GiB anon + ~1 GiB of BOs).
+- `--kv-cache-dir` turns on the prefix K/V cache (25 MiB per 128-token block, 4096 MiB
+  budget here); `--batch-max-tokens 4096` caps the rows a pass computes, so a warm pass
+  over cached prefixes is cheap. See "Prefix K/V cache (phase 9)" above.
 - Request timeouts on the client side must exceed the batch window plus the batch compute
   (minutes). `/health` and `/v1/models` answer during a batch.
 - Container: mount the pack read-only (O_DIRECT works on btrfs/ext4 bind mounts; set

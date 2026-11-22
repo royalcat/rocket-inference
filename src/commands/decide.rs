@@ -61,6 +61,12 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
     {
         bail!("--batch-max/--batch-max-tokens only apply to the Clef-Omni model");
     }
+    if load.family != Family::Clef && load.kv_cache.is_some() {
+        eprintln!(
+            "kv cache: the {} model has no cache implementation yet (ignoring --kv-cache-dir)",
+            load.family.name()
+        );
+    }
     if load.family == Family::Clef {
         return run_clef(args, &load);
     }
@@ -151,11 +157,14 @@ fn run_clef(args: Args, load: &ResolvedLoad) -> Result<()> {
     } else {
         crate::clef::ClefDevice::Cpu
     };
-    let model = ClefModel::load_placed(
+    let mut model = ClefModel::load_placed(
         &load.model_dir,
         crate::clef::pipeline::default_threads(),
         device,
     )?;
+    if let Some(opts) = &load.kv_cache {
+        model.install_kv_cache(opts);
+    }
     println!(
         "clef model opened in {:.1}s ({:.0} MiB anon)",
         started.elapsed().as_secs_f64(),
@@ -233,26 +242,29 @@ fn run_clef(args: Args, load: &ResolvedLoad) -> Result<()> {
                     }
                 }
             }
-            // Cases share thinker passes: records of one batch pay one expert stream.
-            let lens: Vec<usize> = ready.iter().map(|(_, _, e)| e.input_ids.len()).collect();
+            // Cases share thinker passes: records of one worker batch pay one expert
+            // stream. The cache-aware model planner chunks by the rows it actually
+            // computes (the suffix on a hit) and re-checks the cache after each pass,
+            // so there is no up-front row-planning step here.
             let batch_max = args.batch_max.unwrap_or(CLEF_BATCH_MAX);
             let batch_tokens = args.batch_max_tokens.unwrap_or(CLEF_BATCH_TOKENS);
-            let plan = crate::clef::model::plan_batches(&lens, batch_tokens, batch_max);
-            let mut ready: Vec<Option<_>> = ready.into_iter().map(Some).collect();
-            for (n, range) in plan.iter().enumerate() {
-                let members: Vec<(usize, ClefRequest, crate::clef::EncodedRecord)> = range
-                    .clone()
-                    .map(|i| ready[i].take().expect("planned once"))
-                    .collect();
+            let groups: Vec<Vec<(usize, ClefRequest, crate::clef::EncodedRecord)>> = ready
+                .chunks(batch_max)
+                .map(|group| group.to_vec())
+                .collect();
+            let n_groups = groups.len();
+            for (n, members) in groups.into_iter().enumerate() {
                 let reqs: Vec<&ClefRequest> = members.iter().map(|(_, r, _)| r).collect();
                 let rows: usize = members.iter().map(|(_, _, e)| e.input_ids.len()).sum();
                 let encoded = members.iter().map(|(_, _, e)| Ok(e.clone())).collect();
                 let t0 = Instant::now();
                 let done = model.answer_encoded(&reqs, encoded, batch_tokens);
+                let cached_rows: usize = done.chunks.iter().map(|c| c.cached_rows).sum();
+                let captured_rows: usize = done.chunks.iter().map(|c| c.captured_rows).sum();
                 println!(
-                    "batch {}/{}: {} record(s), {rows} tokens, {} pass(es), {} expert read(s) in {:.1}s",
+                    "batch {}/{}: {} record(s), {rows} tokens, {} pass(es), {} expert read(s), cache {cached_rows} hit / {captured_rows} captured row(s) in {:.1}s",
                     n + 1,
-                    plan.len(),
+                    n_groups,
                     members.len(),
                     done.chunks.len(),
                     done.experts_read(),

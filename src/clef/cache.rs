@@ -112,6 +112,21 @@ pub struct Config {
     pub budget_bytes: u64,
 }
 
+/// CLI-facing options (`--kv-cache-dir` / `--kv-cache-mb`). `budget_mb == 0` means
+/// unlimited; the cache turns MiB into bytes with `saturating_mul`.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub dir: PathBuf,
+    pub budget_mb: u64,
+}
+
+/// Live namespace usage for the load-time report.
+#[derive(Debug, Clone, Copy)]
+pub struct Summary {
+    pub chains: usize,
+    pub bytes: u64,
+}
+
 /// Result of `open`. A held lock disables the cache instead of failing the caller.
 pub enum Open {
     Enabled(KvCache),
@@ -153,6 +168,21 @@ impl KvCache {
 
     pub fn geometry(&self) -> Geometry {
         self.inner.geometry
+    }
+
+    /// Configured byte budget (0 = unlimited).
+    pub fn budget_bytes(&self) -> u64 {
+        self.inner.budget_bytes
+    }
+
+    /// Registered chains and unique block bytes currently in this namespace.
+    pub fn summary(&self) -> Summary {
+        let chains = self.scan_chains(false).unwrap_or_default();
+        let bytes = unique_hashes(&chains).len() as u64 * self.inner.geometry.file_bytes() as u64;
+        Summary {
+            chains: chains.len(),
+            bytes,
+        }
     }
 
     /// Longest cached whole-block prefix of `ids`. File-existence/stat based: payloads
@@ -466,6 +496,12 @@ impl KvCache {
 /// Open a cache. A conflicting lock returns `Open::Disabled`.
 pub fn open(cfg: Config) -> Result<Open> {
     KvCache::open(cfg)
+}
+
+/// `ROCKET_KV_CACHE_LOG=1` (also `true`) prints one line per cache pass (read,
+/// computed and captured rows plus its wall time). Off by default.
+pub fn log_enabled() -> bool {
+    std::env::var("ROCKET_KV_CACHE_LOG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 /// Reader for one pass's cached prefix. All block files are opened in `KvCache::reader`.
@@ -1361,6 +1397,31 @@ mod tests {
             Open::Enabled(_) => {}
             Open::Disabled(msg) => panic!("reopen after drop should work: {msg}"),
         }
+        cleanup(&d);
+    }
+
+    // 11. summary() counts chains and deduplicates shared block bytes.
+    #[test]
+    fn summary_counts_chains_and_unique_blocks() {
+        let d = tmp("summary");
+        let cache = enabled(&d, "m", "v", geom(), 0);
+        let empty = cache.summary();
+        assert_eq!((empty.chains, empty.bytes), (0, 0));
+        assert_eq!(cache.budget_bytes(), 0);
+
+        let a = ids(3 * BLOCK_TOKENS, 7);
+        cap_all(&cache, &a, 3).commit().unwrap();
+        let one = cache.summary();
+        assert_eq!(one.chains, 1);
+        assert_eq!(one.bytes, 3 * geom().file_bytes() as u64);
+
+        // A shorter chain that shares the first two blocks adds a chain but no bytes.
+        cap_all(&cache, &a[..2 * BLOCK_TOKENS], 2).commit().unwrap();
+        let two = cache.summary();
+        assert_eq!(two.chains, 2);
+        assert_eq!(two.bytes, one.bytes);
+        assert!(cache.dir().to_string_lossy().contains("f1"));
+        drop(cache);
         cleanup(&d);
     }
 
