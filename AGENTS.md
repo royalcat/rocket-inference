@@ -1565,7 +1565,8 @@ redeploy needs `serve --cpu-backend flex --device npu --attn-chunk 1024 ...`
 
 ### Tests
 
-`cargo test -p rocket-inference --no-default-features` = **183** tests. The CLI
+`cargo test -p rocket-inference --no-default-features` = **372** tests (26 ignored,
+including the two real-checkpoint cache gates). The CLI
 refactor's 53 cover flag parsing, the auto/CPU/NPU stage resolution including
 the NPU-build case, family-scoped flag rejection, int8 dependencies and
 `--keep-cpu-weights` rules; the decision family adds its contract, readout,
@@ -1994,16 +1995,16 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 | `crates/burn-rocket/examples/probe.rs` | low-level driver probe (open device, pack, matmul, verify vs CPU) |
 | `Cargo.toml` | workspace root + package `rocket-inference`: features `cpu` (default), `npu` (aarch64-gated path dep on `crates/burn-rocket`), `gpu*`; `wgpu_probe` bin behind `gpu` |
 | `src/main.rs`, `src/cli.rs` | dispatch (`serve`/`embed`/`bench`/`gen`/`decide`/`tokenize`/`gemm`), shared flag parser, per-stage placement resolution, usage/help |
-| `src/family.rs` | the five families, checkpoint detection (`config.json` `model_type`, a d3 package's `decision_config.json`, a GGUF arch) and the per-family stage-support predicates |
+| `src/family.rs` | the six families, checkpoint detection (`config.json` `model_type`, a d3 package's `decision_config.json`, a GGUF arch) and the per-family stage-support predicates |
 | `src/commands/` | the family-agnostic commands (`embed`, `bench`, `gen`, `decide`, `tokenize`, `gemm`) and the shared embedding input assembly (`embed_input`) |
 | `src/decision/` | vllm-sr d3 family: `request` (the `d3_server.py` contract), `format` (answer records), `load` (package + readout + model name), `model` (prepare/run/respond, media guards), `mrope`, `vision/` (the tower and the image/video splice) |
 | `src/server/` | one HTTP server: `cli` (flags + model loading), `engine` (capabilities, per-model compute), `error` (panic/NPU mapping), `log` (per-request speed lines), `telemetry` (opt-in OpenTelemetry trace export), `openai` (`/v1/embeddings`, `/v1/chat/completions`, `/v1/models`), `multimodal` (`/embed`), `systemone` (`/v1/systemone`), `ollama` (`/`, `/api/*`) |
-| `src/util/` | shared infra: backend/device, `rss_mib`, server lock/panic helpers (`http`), Q8 low-RAM mapper (`quant`), `Proj`/`ProjKind`/`FusedGroup` (`proj`), `RopeCache` (`rope`), load-report checks (`store`), the shared checkpoint trait (`checkpoint`), GGUF access (`gguf`), the GGUF tokenizer builder (`gguf_tokenizer`), query-chunked causal attention for the NPU path (`causal`), and `hf-hub` model resolution (`hub`) |
-| `src/qwen3_embedding/` | Qwen3-Embedding family: model (layers, RoPE, attention paths, stage timers), loader (f32/f16/bf16, `--quant q8`, per-stage NPU pack-and-drop + `load_cpu_projections`) |
+| `src/util/` | shared infra: backend/device, `rss_mib`, server lock/panic helpers (`http`), Q8 low-RAM mapper (`quant`), `Proj`/`ProjKind`/`FusedGroup` (`proj`), `RopeCache` (`rope`), load-report checks (`store`), the shared checkpoint trait (`checkpoint`), GGUF access (`gguf`), the GGUF tokenizer builder (`gguf_tokenizer`), query-chunked causal attention for the NPU path (`causal`), `hf-hub` model resolution (`hub`), and the family-agnostic disk prefix K/V store (`kv_cache`, format f2) |
+| `src/qwen3_embedding/` | Qwen3-Embedding family: model (layers, RoPE, attention paths, stage timers), loader (f32/f16/bf16, `--quant q8`, per-stage NPU pack-and-drop + `load_cpu_projections`), and the prefix K/V adapter (`cache`) |
 | `src/qwen35_intent/` | Qwen3.5-0.8B intent family: model (chunked/recurrent gated delta rule, gated full attention, caches, greedy generation), loader (`model.language_model.*`, NPU pack-and-drop, `load_for_serving`) |
 | `src/gemma/` | shared Gemma 4 building blocks: `config` schemas, `layers` (NPU/SRQ/`ClippableLinear`), `qat`, `media`, `audio` + `audio_frontend`, `vision`, `inputs`, and the `TowerSet` selector the deferred vision/audio half loads use |
 | `src/gemma/embeddinggemma/` | EmbeddingGemma 2 family: text backbone, multimodal assembly, per-stage NPU loaders |
-| `src/gemma/gemma4/` | Gemma 4 E2B-it family: causal decoder, loader (f32/f16/q8/QAT, `pack_text_for_prefill`), chat template + sampling (`GenStats.stopped`) |
+| `src/gemma/gemma4/` | Gemma 4 E2B-it family: causal decoder, loader (f32/f16/q8/QAT, `pack_text_for_prefill`), chat template + sampling (`GenStats.stopped`), and the prefix K/V adapter (`cache`) |
 | `src/bin/wgpu_probe.rs` | Vulkan/wgpu GPU probe (`gpu-*` features) |
 | `src/bin/vision_attn_bench.rs` | vision-tower attention/softmax microbenchmark (`fused-f16/bf16`, `npu`, `npu-chunk`, `matmul`, `attn-batch`, `softmax`; `npu` feature, log-gemma §18.4/§19/§20) |
 | `src/bin/causal_attn_bench.rs` | causal block attention probe (P2a): the chunked NPU path (`util/causal.rs` compiled from the same source) vs the dense masked op and `attn::flash_attn_ref`, `--window`/`--ref`/`--reps` (`npu` feature) |
@@ -2575,6 +2576,15 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
 
 ## Future work
 
+- **Intent prefix K/V cache (designed, deferred)**: Qwen3.5's 18 Gated DeltaNet layers
+  carry a conv state and a recurrent state instead of K/V, so a block must snapshot both
+  (plus the 6 full-attention layers' K/V) at every 128-token boundary; a cold capture then
+  runs the prefill in 128-row steps (a multiple of `--delta-chunk` keeps the recurrence
+  exact). The value is limited because intent is decode-bound, and the split prefill can
+  perturb greedy near-ties, so it needs an oracle gate before it is wired.
+- **K/V cache quantization**: the store is f32; an f16 (or int8) payload would roughly
+  halve/quarter qwen3's 28 MiB/block (an 8k prefix is ~1.7 GiB) and needs a numerics gate
+  per family.
 - **RK3576 entries**: the part's own conv encoder (`rocket_conv2d_int8_rk3576` and the
   depthwise/per-channel/act variants, the packed-image datapath, the prepacked weight
   handles and the cube/chain surface), its int8 pooling (a different arithmetic — the
@@ -3236,17 +3246,18 @@ the board in `/root/embeddings-fast/data/` (historical) and under
 `data/`. Regenerate them with the `llama-embedding` invocation
 in "Environment facts" if missing.
 
-## Clef-Omni (in progress, 2026-11-14)
+## Clef-Omni (2026-11-14/22)
 
 Cloudflare/clef-omni (`model_type qwen3_omni_moe` + `joint_head.safetensors`): the
 Qwen3-Omni-30B-A3B thinker (48 MoE layers, 128 experts, top-8) plus a `JointSchemaHead`,
 sixth family `Family::Clef` (`--family clef`), same `/v1/systemone` contract as d3 but a
-separate implementation under `src/clef/`. Branch `clef-omni`.
+separate implementation under `src/clef/`; merged to `main`.
 Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-oracle.md`.
 
 - **Files**: `st.rs` (safetensors/BF16 reader), `math.rs`, `head.rs` (`ClefHead`,
   `LmHeadFile`), `model.rs` (+ `model/`: `Backbone`, layer-streamed f32 CPU decoder, expert
-  source trait for phase 6), `cache.rs` (disk-backed prefix K/V cache, format `f1`),
+  source trait for phase 6), `cache.rs` (the Clef adapter over the shared
+  `src/util/kv_cache.rs` f2 store),
   `answer.rs` (`systemone_answer`, `round4`, option order),
   `encode.rs` (exact port of `encode_record`: piecewise tokenization, `render()` = sorted
   compact JSON with Python float repr, `max_length`/`max_state_tokens` semantics),
@@ -3531,12 +3542,12 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   `clef::testutil::{model_dir, autoround_dir}`; oracle venv `/mnt/BtrTrashCan/venvs/clef`. 8c gates re-run on
   BF16 (see `docs/experiments/clef-omni.md` end); `/home/royalcat/.cache/clef-8c-dl` deleted.
 
-### Prefix K/V cache (P0-P4, 2026-11-22)
+### Prefix K/V cache (Clef P0-P4; qwen3 + Gemma 4 multi-model P0-P3, 2026-11-22/23)
 
 The store is shared and family-agnostic (`src/util/kv_cache.rs`, format `f2`: a family
 supplies a `Layout` of named sections); the adapters are `src/clef/cache.rs` (Clef),
 `src/qwen3_embedding/cache.rs` (Qwen3-Embedding, P1) and `src/gemma/gemma4/cache.rs`
-(Gemma 4, P2, both on branch `kv-cache-models`). It caches, per **128-token block** of a
+(Gemma 4, P2). It caches, per **128-token block** of a
 text prefix, all 48 layers' K/V plus the block's final hidden rows, in **f32**
 (**25 MiB/block** at the Clef geometry: 48 layers × 2 × 4 KV heads × 128 head_dim + 2048
 hidden). Qwen3 stores **only** post-RoPE K/V (28 layers, 16/8 heads, head_dim 128 =>
@@ -3550,17 +3561,18 @@ hidden section. `GenKv` is seeded per layer from the store on a warm pass and th
 `shared[...]` states are reconstructed from the layers with `stores_shared_kv`; the warm
 prefill runs only `ids[p..]` at `seq_start = p`, and a cold pass captures after the full
 prefill. A `soft`-token (media) request never hits or captures. Blocks are content-addressed
-by a **chained
-SHA-256 of the token ids** — no prompt text on disk — under
+by a **chained SHA-256 of the token ids** — no prompt text on disk — under
 `<dir>/kv/f2/<fingerprint>/<variant>/`, with a `flock` so **one process per dir**
 (old `clef/f1` namespaces are ignored); LRU eviction by chain-root mtime enforces the
 budget and GC removes orphans. The fingerprint
 is SHA-256 of `config.json` (+ `manifest.json` for a pack, else the shard index and sorted
-`*.safetensors` names/sizes); the variant is engine + attention placement + threads +
-geometry + engine label. A `flock` conflict, corruption or a budget refusal is a **warning**:
-the model serves uncached. A **cold** pass computes all rows and captures the shared prefix;
-a **warm** pass reads it and computes only the suffix. **Media is never cached**, and only a
-common *prefix* is: put shared text first and prefer a **string `state`** (object keys sort).
+`*.safetensors`/`*.gguf` names and sizes); the variant names the family, engine/attention
+placement, dtype/quant, threads, kernel/chunk knobs and geometry, so a placement or dtype
+change cannot read another namespace's K/V. A `flock` conflict, corruption or a budget
+refusal is a **warning**: the model serves uncached. A **cold** pass computes all rows and
+captures the shared prefix; a **warm** pass reads it and computes only the suffix.
+**Media is never cached**, and only a common *prefix* is: put shared text first and prefer
+a **string `state`** (object keys sort).
 The K/V values are f32; quantizing them is a TODO.
 
 Qwen3 install points are `serve` (before the request loop) and the one-shot `embed`;
@@ -3579,8 +3591,9 @@ install a cache, the others warn):
 `--kv-cache-dir <dir>` (env `ROCKET_KV_CACHE_DIR`), `--kv-cache-mb <MiB>` (env
 `ROCKET_KV_CACHE_MB`, default 4096, `0` = unlimited; env budget ignored without a dir;
 a flag budget without a dir errors). Env `ROCKET_KV_CACHE_LOG=1` logs `cached_rows` /
-`computed_rows` / `captured_rows` / seconds per pass (one `gemma4 kv cache pass` line per
-generation). The `clef batch` and `decision request` lines report
+`computed_rows` / `captured_rows` / seconds per pass under `serve` (one `gemma4 kv cache
+pass` line per generation); the one-shot CLI has no tracing subscriber, so it prints its
+`cache: hit ...` summary line instead. The `clef batch` and `decision request` lines report
 `cache_hit_rows`/`cache_read_mib`/`cache_write_mib` (the `clef` span carries the same);
 the `chat request` line and its span carry the same three fields for Gemma 4 (they are
 omitted when zero, so intent and uncached runs keep the old line shape); `decide` prints
@@ -3733,16 +3746,17 @@ the mapping).
 | path | contents |
 |---|---|
 | `src/main.rs`, `src/cli.rs` | dispatch, shared flag parser, per-stage placement resolution, usage/help |
-| `src/family.rs` | the five families, checkpoint detection (`config.json` / GGUF architecture) and per-family stage support |
+| `src/family.rs` | the six families, checkpoint detection (`config.json` / GGUF architecture) and per-family stage support |
 | `src/commands/` | the family-agnostic commands (`embed`, `bench`, `gen`, `decide`, `tokenize`, `gemm`) and the shared embedding input assembly |
 | `src/decision/` | Decision 3.0 (d3): request contract, Qwen3.5 backbone + 255-code readout, mRoPE, vision tower + image/video splice, loader |
+| `src/clef/` | Clef-Omni: the layer-streamed MoE thinker, pack/AutoRound stores, the int8 expert engine, media towers, the joint-schema head, and the Clef adapter over the shared prefix K/V store (`cache`) |
 | `src/server/` | the one server: capability routing, OpenAI + multimodal + Ollama endpoints, `/v1/systemone` for a decision model |
-| `src/util/` | shared infra: backend/device selection, RSS readout, `Proj`/`RopeCache`, the shared checkpoint trait + GGUF access + tokenizer, `hf-hub` resolution |
-| `src/qwen3_embedding/` | Qwen3-Embedding-0.6B: model, loader (f32/f16/bf16/Q8/NPU) |
+| `src/util/` | shared infra: backend/device selection, RSS readout, `Proj`/`RopeCache`, the shared checkpoint trait + GGUF access + tokenizer, `hf-hub` resolution, and the family-agnostic disk prefix K/V store (`kv_cache`, format f2) |
+| `src/qwen3_embedding/` | Qwen3-Embedding-0.6B: model, loader (f32/f16/bf16/Q8/NPU), prefix K/V adapter (`cache`) |
 | `src/qwen35_intent/` | Qwen3.5-0.8B intent model: model, loader (safetensors/GGUF) + NPU pack-and-drop |
 | `src/gemma/` | shared Gemma 4 building blocks: config schemas, low-RAM/NPU linear helpers (`layers`), QAT (`qat`), media decoding, USM audio frontend, vision/audio towers, input assembly |
 | `src/gemma/embeddinggemma/` | EmbeddingGemma 2: text backbone + tower assembly, loaders |
-| `src/gemma/gemma4/` | Gemma 4 E2B-it: causal decoder, loader (f32/f16/q8/QAT), chat template + sampling |
+| `src/gemma/gemma4/` | Gemma 4 E2B-it: causal decoder, loader (f32/f16/q8/QAT), chat template + sampling, prefix K/V adapter (`cache`) |
 | `src/bin/wgpu_probe.rs` | Vulkan/wgpu GPU probe (`gpu-*` features; see §13 of the Qwen log) |
 | `data/` | bench/embedding fixtures, image/audio/video inputs |
 | `tools/` | HF reference scripts (`ref_embeddinggemma2.py`, `ref_gemma4.py`, `debug_audio_hf.py`), the video parity check (`video_parity.py`), the d3 harness (`decision_reference.py` official-runtime reference, `decision_parity.py`, `vision_parity.py`, `decision_fixtures*.json`, `decision.md` format contract) and the OTLP capture receiver (`otel_capture.py`) |
@@ -3892,7 +3906,9 @@ Serving flags: `--model-dir` (required; or `-hf`),
 8383), `--model-name` (default: the model directory name), `--max-tokens`
 (prompt/context cap; **per question** on `decision`, default 32768),
 `--max-new-tokens` (default generation cap),
-`--temperature`, `--video-fps`/`--video-max-frames`, plus the shared load flags
+`--temperature`, `--video-fps`/`--video-max-frames`,
+`--kv-cache-dir`/`--kv-cache-mb` (the prefix K/V cache; Clef, qwen3 and Gemma 4
+install it, the other families warn), plus the shared load flags
 below. `rocket-inference help serve` lists all of them. A flag that does not
 apply to the detected model is rejected.
 
