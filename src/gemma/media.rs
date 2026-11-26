@@ -6,10 +6,11 @@
 //! rescale to [0, 1], patchify channel-last within each patch, and emit the
 //! (x, y) patch position ids.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -251,7 +252,41 @@ pub fn extract_frames(path: &Path, info: &VideoInfo, indices: &[usize]) -> Resul
 #[telemetry::instrument(name = "image.decode", skip_all)]
 pub fn load_image(path: &Path) -> Result<RgbImage> {
     let bytes = std::fs::read(path).with_context(|| format!("read image {}", path.display()))?;
-    decode_image(&bytes).with_context(|| format!("decode image {}", path.display()))
+    // A zero-byte file is what another writer truncating this path (or an
+    // interrupted upload) looks like; name it explicitly instead of leaving the
+    // decoder's `The image format could not be determined` to explain it.
+    if bytes.is_empty() {
+        bail!("read image {}: the file is empty (0 bytes)", path.display());
+    }
+    decode_image(&bytes)
+        .with_context(|| format!("decode image {} ({} bytes)", path.display(), bytes.len()))
+}
+
+/// Decode a media image value to RGB8: a local path, an `http(s)` URL, or a
+/// `data:image/...;base64,<payload>` URI.
+///
+/// **`data:` payloads are decoded straight from memory.** They never become a file,
+/// so concurrent requests cannot share a temp path, truncate the bytes another one is
+/// reading, or delete them when their own guard drops — which is what made one
+/// refinery decision request (three previews) intermittently answer `images[0]: could
+/// not decode the image (The image format could not be determined)`. Paths and remote
+/// URLs keep a file (a fetch has one anyway) and are decoded from it.
+pub fn load_image_value(value: &str, ext: &str) -> Result<RgbImage> {
+    let Some((mime, bytes)) = split_data_uri(value).map_err(|e| anyhow!("{e}"))? else {
+        let resolved = resolve_media_remote(value, ext).map_err(|e| anyhow!("{e}"))?;
+        return load_image(resolved.path());
+    };
+    if bytes.is_empty() {
+        bail!("the {mime} data URI carries no bytes (an empty base64 payload)");
+    }
+    decode_data_uri_image(mime, &bytes)
+}
+
+/// [`decode_image`] for an in-memory `data:` payload, with its size in the error.
+#[telemetry::instrument(name = "image.decode", skip_all)]
+fn decode_data_uri_image(mime: &str, bytes: &[u8]) -> Result<RgbImage> {
+    decode_image(bytes)
+        .with_context(|| format!("decode the {mime} data URI ({} bytes)", bytes.len()))
 }
 
 /// Decode already-read image bytes to RGB8, choosing the decoder by content.
@@ -794,11 +829,12 @@ impl Drop for ResolvedMedia {
     }
 }
 
-/// A media value is either a filesystem path or a `data:<mime>;base64,<payload>`
-/// blob (written to a temp file so ffmpeg/hound can read it).
-pub(crate) fn resolve_media(value: &str, ext: &str) -> Result<ResolvedMedia, String> {
+/// Split a `data:<mime>;base64,<payload>` value into its MIME type and decoded
+/// bytes. `Ok(None)` when the value is any other kind of media reference (a path or
+/// an `http(s)` URL).
+fn split_data_uri(value: &str) -> Result<Option<(&str, Vec<u8>)>, String> {
     let Some(rest) = value.strip_prefix("data:") else {
-        return Ok(ResolvedMedia::local(PathBuf::from(value)));
+        return Ok(None);
     };
     let (mime, b64) = rest
         .split_once(";base64,")
@@ -806,6 +842,15 @@ pub(crate) fn resolve_media(value: &str, ext: &str) -> Result<ResolvedMedia, Str
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("base64: {e}"))?;
+    Ok(Some((mime, bytes)))
+}
+
+/// A media value is either a filesystem path or a `data:<mime>;base64,<payload>`
+/// blob (written to a temp file so ffmpeg/hound can read it).
+pub(crate) fn resolve_media(value: &str, ext: &str) -> Result<ResolvedMedia, String> {
+    let Some((mime, bytes)) = split_data_uri(value)? else {
+        return Ok(ResolvedMedia::local(PathBuf::from(value)));
+    };
     let path = write_temp(&bytes, &extension_for_mime(mime, ext))?;
     Ok(ResolvedMedia::temp(path))
 }
@@ -884,16 +929,52 @@ fn extension_for_mime(mime: &str, fallback: &str) -> String {
     }
 }
 
+/// Write `bytes` to a fresh file under the temp dir and return its path.
+///
+/// The name must be unique: the nanosecond clock alone is not (its granularity is
+/// ~20 ns here, and two requests encode on the blocking pool at once — the process's
+/// requests share this directory), so it also carries a per-process counter and the
+/// pid, and the file is opened with `create_new`, which refuses a name that already
+/// exists (a stale file from a killed run, or a pid reused by another process).
+/// Uniqueness is what keeps one request's guard from deleting — or its write from
+/// truncating — the file another request is decoding: `std::fs::write` opens with
+/// `truncate`, so a collision exposes a zero-byte file, which is exactly the
+/// `The image format could not be determined` 422 seen from `/v1/systemone`.
 fn write_temp(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("rocket-inference");
     std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = dir.join(format!("upload-{}-{nanos}.{ext}", std::process::id()));
-    std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(path)
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("upload-{}-{nanos}-{seq}.{ext}", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("temp file {}: {e}", path.display())),
+        };
+        if let Err(e) = file.write_all(bytes) {
+            // Do not leave a truncated upload behind for the next reader.
+            let _ = std::fs::remove_file(&path);
+            return Err(format!(
+                "write {} ({} bytes): {e}",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        return Ok(path);
+    }
+    Err(format!(
+        "temp dir {}: no unique upload name after 128 attempts",
+        dir.display()
+    ))
 }
 
 /// Write `bytes` to a temporary file with this extension and return it as a
@@ -1257,5 +1338,225 @@ mod tests {
         assert!(!is_jpeg(&png));
         let decoded = decode_image(&png).expect("a PNG decodes");
         assert_eq!(decoded.as_raw(), &[1, 2, 3, 4, 5, 6]);
+    }
+
+    // ---- concurrent media resolution ------------------------------------------------
+
+    /// One fixture: a solid-colour image as a `data:image/...;base64,...` URI, its
+    /// size, and the colour a decode must land on (within `tolerance`, non-zero for
+    /// JPEG because it is lossy). Distinct sizes and colours per fixture, so a
+    /// request that decodes another request's bytes is visible as the wrong
+    /// dimensions or pixels (the temp-file collision symptom).
+    #[derive(Clone)]
+    struct Fixture {
+        uri: String,
+        dims: (u32, u32),
+        colour: [u8; 3],
+        tolerance: u8,
+    }
+
+    fn png_fixture(w: u32, h: u32, rgb: [u8; 3]) -> Fixture {
+        let img = RgbImage::from_pixel(w, h, image::Rgb(rgb));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode a png");
+        Fixture {
+            uri: data_url(&encoded.into_inner(), "image/png"),
+            dims: (w, h),
+            colour: rgb,
+            tolerance: 0,
+        }
+    }
+
+    /// The same shape as [`png_fixture`], but a JPEG: it goes through mozjpeg in
+    /// [`decode_image`], like refinery's previews, so the concurrent path covers the
+    /// decoder that produced the reported 422.
+    fn jpeg_fixture(w: u32, h: u32, rgb: [u8; 3]) -> Fixture {
+        let img = RgbImage::from_pixel(w, h, image::Rgb(rgb));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .expect("encode a jpeg");
+        Fixture {
+            uri: data_url(&encoded.into_inner(), "image/jpeg"),
+            dims: (w, h),
+            colour: rgb,
+            // A flat colour survives JPEG's chroma subsampling closely.
+            tolerance: 12,
+        }
+    }
+
+    fn fixtures() -> [Fixture; 4] {
+        [
+            png_fixture(32, 24, [10, 20, 30]),
+            png_fixture(40, 30, [200, 100, 0]),
+            png_fixture(24, 40, [0, 255, 128]),
+            jpeg_fixture(48, 32, [90, 40, 10]),
+        ]
+    }
+
+    fn assert_decodes_to(img: &RgbImage, fixture: &Fixture, what: &str) {
+        assert_eq!(
+            img.dimensions(),
+            fixture.dims,
+            "{what}: decoded as another fixture"
+        );
+        assert!(
+            img.pixels().all(|p| {
+                p.0.iter()
+                    .zip(fixture.colour)
+                    .all(|(got, want)| got.abs_diff(want) <= fixture.tolerance)
+            }),
+            "{what}: decoded another fixture's pixels"
+        );
+    }
+
+    fn data_url(bytes: &[u8], mime: &str) -> String {
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    /// The temp-file naming regression. `upload-{pid}-{nanos}` collided: the clock
+    /// ticks in ~20 ns steps, so concurrent encoders on the blocking pool read the
+    /// same value, and `std::fs::write`'s truncate (or the other request's `Drop`)
+    /// then emptied the file mid-read. The name now carries a per-process counter
+    /// and `create_new` refuses anything that already exists.
+    #[test]
+    fn concurrent_temp_files_never_share_a_path_or_content() {
+        const THREADS: usize = 16;
+        const ITERS: usize = 128;
+        let mut handles = Vec::new();
+        for t in 0..THREADS {
+            handles.push(std::thread::spawn(move || {
+                let mut paths = Vec::with_capacity(ITERS);
+                for i in 0..ITERS {
+                    // Payloads differ in length and content per call, so a shared
+                    // path shows up as a mismatch even if both writes succeed.
+                    let len = 1 + (t * 137 + i * 61) % 4096;
+                    let bytes: Vec<u8> = (0..len).map(|b| (b ^ t ^ i) as u8).collect();
+                    let media = temporary_file(&bytes, "probe").expect("write a temp file");
+                    // This caller's guard owns the file until it drops: the bytes
+                    // must be exactly what this call wrote.
+                    assert_eq!(
+                        std::fs::read(media.path()).expect("read the upload back"),
+                        bytes,
+                        "another writer truncated or replaced the upload"
+                    );
+                    paths.push(media.path().to_owned());
+                }
+                paths
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.join().expect("temp-file thread"));
+        }
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(
+            unique.len(),
+            THREADS * ITERS,
+            "temp paths must be unique across concurrent writers"
+        );
+    }
+
+    /// refinery sends three `/v1/systemone` requests at once, each carrying three
+    /// previews; every request encodes on the blocking pool, so the nine uploads are
+    /// decoded concurrently. `data:` payloads now decode in memory, so there is no
+    /// shared path to truncate; a mixed-up decode shows as another fixture's
+    /// dimensions/pixels.
+    #[test]
+    fn concurrent_data_url_images_decode_their_own_payload() {
+        let fixtures = fixtures();
+        let mut handles = Vec::new();
+        for request in 0..3 {
+            let fixtures = fixtures.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..25 {
+                    // Three previews per record, in request order.
+                    for preview in 0..3 {
+                        let fixture = &fixtures[(request + round + preview) % fixtures.len()];
+                        let img =
+                            load_image_value(&fixture.uri, "img").expect("a data URI decodes");
+                        assert_decodes_to(&img, fixture, "a concurrent data URL");
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("data-URL thread");
+        }
+    }
+
+    /// The `ResolvedMedia` path (`/embed` images, audio and video) still writes a
+    /// file, so the guard must survive until its own decoder is done: with colliding
+    /// names the other request's write/`Drop` made this read empty or foreign.
+    #[test]
+    fn concurrent_resolved_uploads_survive_until_decoded() {
+        let fixtures = fixtures();
+        let mut handles = Vec::new();
+        for request in 0..4 {
+            let fixtures = fixtures.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..15 {
+                    for preview in 0..3 {
+                        let fixture = &fixtures[(request + round + preview) % fixtures.len()];
+                        let media = resolve_media(&fixture.uri, "img").expect("resolve the upload");
+                        // The guard is alive across the decode, exactly like the server.
+                        let img = load_image(media.path()).expect("decode the upload");
+                        assert_decodes_to(&img, fixture, "a resolved upload");
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("resolved-media thread");
+        }
+    }
+
+    /// A `data:` JPEG decodes to exactly the file's pixels: the in-memory path is
+    /// [`decode_image`] with no temp file, so the decoder dispatch (mozjpeg for a
+    /// JPEG, whatever subtype the URI declares) does not move.
+    #[test]
+    fn a_data_url_image_decodes_like_the_file() {
+        let uri = data_url(CAT_JPEG, "image/png");
+        let from_uri = load_image_value(&uri, "img").expect("decode the data URI");
+        let from_bytes = decode_image(CAT_JPEG).expect("decode the same bytes");
+        assert_eq!(from_uri.dimensions(), from_bytes.dimensions());
+        assert_eq!(from_uri.as_raw(), from_bytes.as_raw());
+    }
+
+    /// The empty/truncated upload diagnostics: the error names the file and its
+    /// size (a colliding truncate used to surface only as the decoder's
+    /// `The image format could not be determined`).
+    #[test]
+    fn empty_uploads_report_the_path_and_size() {
+        let path = std::env::temp_dir().join(format!("rocket-empty-{}.jpg", std::process::id()));
+        std::fs::write(&path, []).expect("write an empty file");
+        let message = format!("{:#}", load_image(&path).expect_err("an empty file"));
+        std::fs::remove_file(&path).ok();
+        assert!(message.contains("empty"), "{message}");
+        assert!(message.contains("0 bytes"), "{message}");
+        assert!(
+            message.contains(&path.display().to_string()),
+            "the error must name the file: {message}"
+        );
+
+        // An empty base64 payload never reaches a decoder.
+        let message = format!(
+            "{:#}",
+            load_image_value("data:image/png;base64,", "img").expect_err("empty payload")
+        );
+        assert!(message.contains("carries no bytes"), "{message}");
+
+        // A cut JPEG keeps the container check's cause, which the 422 shows.
+        let uri = data_url(&CAT_JPEG[..CAT_JPEG.len() - 36], "image/jpeg");
+        let message = format!(
+            "{:#}",
+            load_image_value(&uri, "img").expect_err("a truncated JPEG")
+        );
+        assert!(message.contains("truncated JPEG"), "{message}");
     }
 }

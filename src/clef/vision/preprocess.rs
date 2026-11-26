@@ -22,7 +22,7 @@
 use super::VisionConfig;
 use crate::clef::media::smart_resize;
 use crate::clef::request::Invalid;
-use crate::gemma::media::{load_image, resize_bicubic_aa, resolve_media_remote};
+use crate::gemma::media::{load_image_value, resize_bicubic_aa};
 use anyhow::{Result, bail};
 use image::RgbImage;
 
@@ -147,12 +147,15 @@ pub fn prepare_image(img: &RgbImage, cfg: &VisionConfig) -> Result<PreparedImage
 
 /// Fetch (path / data URI / `http(s)`) and decode one image value of a request
 /// (`images[index]`); PIL `convert("RGB")` semantics, JPEGs through libjpeg(-turbo).
+///
+/// A `data:` payload is decoded straight from its bytes: it never becomes a temp
+/// file, so two concurrent requests cannot share (truncate or delete) one upload
+/// path and one of them answer `could not decode the image`.
 pub fn load_rgb(value: &str, index: usize) -> Result<RgbImage> {
     let bad = |what: &dyn std::fmt::Display| Invalid(format!("images[{index}]: {what}"));
-    let resolved = resolve_media_remote(value, "img").map_err(|e| bad(&e))?;
-    load_image(resolved.path()).map_err(|e| {
+    load_image_value(value, "img").map_err(|e| {
         if value.starts_with("data:") || value.starts_with("http") {
-            // the decoder saw a temp file: do not leak its name, give the cause
+            // a fetched/decoded payload: do not leak the fetch temp path, give the cause
             bad(&format_args!(
                 "could not decode the image ({})",
                 e.root_cause()

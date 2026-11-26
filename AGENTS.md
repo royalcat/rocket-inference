@@ -1565,7 +1565,7 @@ redeploy needs `serve --cpu-backend flex --device npu --attn-chunk 1024 ...`
 
 ### Tests
 
-`cargo test -p rocket-inference --no-default-features` = **372** tests (26 ignored,
+`cargo test -p rocket-inference --no-default-features` = **378** tests (26 ignored,
 including the two real-checkpoint cache gates). The CLI
 refactor's 53 cover flag parsing, the auto/CPU/NPU stage resolution including
 the NPU-build case, family-scoped flag rejection, int8 dependencies and
@@ -3541,6 +3541,26 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   (`HF_HOME=/mnt/BtrTrashCan/huggingface`, thinker shards only); tests resolve them through
   `clef::testutil::{model_dir, autoround_dir}`; oracle venv `/mnt/BtrTrashCan/venvs/clef`. 8c gates re-run on
   BF16 (see `docs/experiments/clef-omni.md` end); `/home/royalcat/.cache/clef-8c-dl` deleted.
+- **Concurrent image uploads (2026-11-26)**: a `data:` image now decodes **from its bytes**
+  (`gemma::media::load_image_value` -> `decode_image`) and never becomes a temp file; every
+  media path that still needs one (audio, video, `http(s)` fetches, `/embed` images) gets a
+  name carrying a per-process counter and is opened with `create_new`
+  (`upload-{pid}-{nanos}-{seq}.{ext}`). The old nanos-only name collided at the ~20 ns clock
+  tick, so three concurrent refinery decision requests (three previews each, all encoded on
+  the blocking pool at once) could share one path: another request's `std::fs::write`
+  truncate (or its `ResolvedMedia::drop`) left a 0-byte/partial file, which surfaced as
+  `422 {"detail":"images[0]: could not decode the image (The image format could not be
+  determined)"}`. Reproduced with the legacy naming at 3-16 concurrent writers (one
+  colliding name per 9k writes with three writers, 22 per 6.4k with sixteen; empty or
+  deleted-file reads in most runs) and restoring it fails the temp-file concurrency test
+  in every run (8 of 8). Empty reads now report the file and its size instead of only the
+  decoder's message.
+  Tests: `concurrent_temp_files_never_share_a_path_or_content`,
+  `concurrent_data_url_images_decode_their_own_payload`,
+  `concurrent_resolved_uploads_survive_until_decoded`,
+  `a_data_url_image_decodes_like_the_file`, `empty_uploads_report_the_path_and_size`, plus
+  `clef::vision::tests::a_data_url_image_decodes_like_its_file` (the `images[i]` boundary);
+  details in `docs/experiments/clef-omni.md` "Concurrent uploads".
 
 ### Prefix K/V cache (Clef P0-P4; qwen3 + Gemma 4 multi-model P0-P3, 2026-11-22/23)
 

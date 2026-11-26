@@ -450,6 +450,65 @@ thinker's expert-stream wall is unchanged and the peak anon (the tower's mapped 
 every request). To measure the tower alone, compare the `vision tower` seconds against
 `ROCKET_CLEF_TOWER_DEVICE=cpu`.
 
+## Concurrent uploads (2026-11-26)
+
+A valid baseline JPEG (`512x910`, as a `data:image/jpeg;base64,...` URL) intermittently got
+`422 {"detail":"images[0]: could not decode the image (The image format could not be determined)"}`
+from the AutoRound `/v1/systemone` server, while the same JPEGs sent alone or as a three-image
+request answered 200. The bytes the decoder saw were empty/partial, not a vision or checkpoint
+failure: `image::load_from_memory` says exactly that for empty input.
+
+**Cause.** `resolve_media` wrote every `data:` payload to
+`<tmp>/rocket-inference/upload-{pid}-{nanos}.{ext}`, with the name from
+`SystemTime::now().as_nanos()` only, through `std::fs::write` (which opens with `truncate`), and
+`ResolvedMedia::drop` removed the path. The clock ticks in **20 ns** steps on the dev host, so two
+encoders that read the same tick share a path. `/v1/systemone` encodes on the blocking pool
+(`server::blocking`), and refinery sends **three concurrent decision requests with three previews
+each**, i.e. nine concurrent uploads: one request's truncate (or its guard's `drop`) can empty or
+delete the file another one is reading, giving `The image format could not be determined` (a
+`read` of a deleted path is the other shape, `No such file or directory`). Legacy-naming probe,
+same temp dir and payload sizes as `data/cat.jpeg`:
+
+| writers | writes | duplicate names | empty reads | content mismatches | missing files |
+|---|---|---|---|---|---|
+| 3 | 9,000 | 1 | 1 | 0 | 1 |
+| 4 | 12,000 | 8 | 7 | 1 | 7 |
+| 8 | 8,000 | 9 | 8 | 2 | 5 |
+| 16 | 6,400 | 22 | 3 | 20 | 0 |
+
+**Fix** (`src/gemma/media.rs`, `src/clef/vision/preprocess.rs`):
+
+* A `data:` image decodes **from its bytes** through the new `load_image_value` ->
+  `decode_image`, with no temp file at all: nothing to collide on or delete. `load_rgb`
+  (server and `decide`) uses it; paths and `http(s)` URLs keep the file/guard path.
+* Every media value that still needs a file (audio, video, remote fetches, the `/embed`
+  images) gets `upload-{pid}-{nanos}-{seq}.{ext}`: a per-process `AtomicU64`, the pid, and
+  `create_new`, which also refuses a stale file from a killed run or a reused pid. The file is
+  written through that handle (`write_all`), and a failed write removes the partial file.
+* `load_image` reports an empty file with its path and size (and `decode_image`'s context now
+  includes the byte count), so a truncated-share, if it ever happens again, names the cause
+  instead of only "could not determine the format". No retry: complete bytes never failed, and
+  a retry would have hidden the collision.
+
+**Tests** (`src/gemma/media.rs`, all dev-host, no model): `concurrent_temp_files_never_share_a_path_or_content`
+(16 threads x 128 temp writes, every caller's bytes intact and all paths unique),
+`concurrent_data_url_images_decode_their_own_payload` (three concurrent requests x three
+previews x 25 rounds over four fixtures, one of them a JPEG through mozjpeg: every decode
+lands on its own dimensions/colour), `concurrent_resolved_uploads_survive_until_decoded`
+(the guard path `/embed` images use, four x three x 15), `a_data_url_image_decodes_like_the_file`
+(a JPEG declared `image/png` still decodes as a JPEG, pixel-identical to `decode_image`), and
+`empty_uploads_report_the_path_and_size` (empty file, empty base64 payload, truncated JPEG),
+plus `clef::vision::tests::a_data_url_image_decodes_like_its_file` (the `images[i]` boundary:
+identical pixels to the file, `images[2]: ... carries no bytes` for an empty payload).
+Restoring the legacy naming fails the temp-file test every run (empty read / duplicate path);
+`cargo test -p rocket-inference --no-default-features` = 378 pass / 26 ignored,
+`cargo fmt --check` is clean and clippy gains no new warnings.
+
+**Residual risk.** Remote `http(s)` images and the EmbeddingGemma `/embed` image path still
+decode from a fetched temp file, now uniquely named. A killed process leaves stale uploads in
+`<tmp>/rocket-inference` (no sweep; `create_new` skips them). Nothing about the decode itself
+changed: pixel gates on the same fixtures still pass bit for bit.
+
 ## Video requests (phase 8d, 2026-11-15)
 
 `videos` requests work end to end (soundtracks since phase 8e, see "Audio requests"; the

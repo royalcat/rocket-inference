@@ -1499,3 +1499,32 @@ fn scaled_frames_match_pyav_on_clips_above_the_frame_cap() {
         assert_eq!(differ, 0, "{name}: scaled frames differ from PyAV");
     }
 }
+
+/// `images[i]` accepts a `data:` URL and decodes it to exactly the file's pixels: the
+/// payload is decoded from memory, so there is no temp path two concurrent requests can
+/// share (the `/v1/systemone` 422 this pins was a shared, truncated upload file).
+#[test]
+fn a_data_url_image_decodes_like_its_file() {
+    use base64::Engine as _;
+    let png = app_path("data/clef-tiny.png");
+    if !png.exists() {
+        eprintln!("skipping: no {}", png.display());
+        return;
+    }
+    let bytes = std::fs::read(&png).expect("read the fixture");
+    let url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    let from_url = load_rgb(&url, 0).expect("the data URL decodes");
+    let from_path = load_rgb(png.to_str().unwrap(), 0).expect("the path decodes");
+    assert_eq!(from_url.dimensions(), from_path.dimensions());
+    assert_eq!(from_url.as_raw(), from_path.as_raw());
+    // An empty payload is a client error naming the entry and the byte count.
+    let message = format!(
+        "{:#}",
+        load_rgb("data:image/png;base64,", 2).expect_err("an empty payload")
+    );
+    assert!(message.contains("images[2]"), "{message}");
+    assert!(message.contains("carries no bytes"), "{message}");
+}
