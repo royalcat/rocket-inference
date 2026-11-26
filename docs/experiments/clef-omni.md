@@ -1323,3 +1323,59 @@ motion 0.1785, sound 0.1234. (A 2-record image pass likewise reproduced image-sm
 --no-default-features clef` = 132 passed, 24 ignored; the aarch64 `npu` release build
 succeeds. Artifacts kept in `/root/rocket-clef-media/` (binary, fixtures, `data/`, `logs/`,
 outputs); no large scratch to delete.
+
+## Peak-memory round (2026-11-26)
+
+Dev host, `RssAnon` sampled every 20 ms, release build, AutoRound checkpoint
+(`moeshawky/clef-omni-int8-autoround`) with `ROCKET_CLEF_EMU=1` (the host
+emulation of the NPU engine). Records: `long-incident` (800 tokens) and an
+843-token record with `data/cat.jpeg`. "Answers" compares the output JSON with
+the pre-change binary byte for byte.
+
+| case | before | after | wall | answers |
+|---|---|---|---|---|
+| long-incident, 800 tok | 1,238-1,244 MiB | **796-797 MiB** | 67-68 -> 65.5-67 s | identical |
+| cat.jpeg, 843 tok | 1,239 MiB | **843 MiB** | 72.4 / 72.6 s | identical |
+
+**C1, the glibc mmap threshold.** A 48-layer pass allocates and frees several
+Multi-MiB buffers per layer (`n`, `q`, `k`, `v`, `ctx`, `hid`, `n2`, the unpacked
+linears, the expert buckets). glibc's *dynamic* mmap threshold rises after the
+first big free (up to 32 MiB), so the next layers' buffers come from the heap and
+the freed pages stay resident: the peak was ~450 MiB of retained free memory
+above the live set (1,238 vs 785 MiB with `MALLOC_MMAP_THRESHOLD_=131072`, same
+wall). `util::mem::pin_mmap_threshold()` pins the threshold to its built-in
+128 KiB default at `ClefModel::load_kind` (an explicit env value wins) and the
+process logs one line. A per-layer `malloc_trim` was measured first and recovered
+only ~20 MiB: the freed blocks are fragmented between live allocations, so the
+arena is never empty. Buffer reuse would be the other fix; the threshold pin is
+the same effect with no code churn, and the wall is unchanged (the mmaps replace
+page faults the heap suffered anyway).
+
+**C2, bounded ordered combine.** `PackEngine::run_layer` collected every expert's
+weighted `m x hidden` output (`s * top_k * hidden`: 52 MiB at 800 rows, 262 MiB at
+the 4,096-row batch cap) and `combine` added them afterwards. `OrderedAcc` adds
+each output into `y` as soon as its expert's turn comes, in ascending expert-id
+order — the exact addition sequence `combine` used, so results are bit-identical —
+and buffers out-of-order successors under a 32 MiB budget with a condvar. The
+first version used a count budget (`workers + 2`), which let a straggler block its
+peers for +11 s of `moe`; the byte budget removes the wait (moe 44.4 s before and
+after; `combine` 0.10 -> 0.23 s). Expert outputs no longer live past their own
+worker, and the per-worker `xe`/`out` buffers are reused across experts.
+
+**C3/C4, media and copies.** `MediaFeatures::assemble` copies each tower row
+straight into its destination (a per-row `Vec` allocated and copied twice per
+patch, thousands of times for one image); `answer_encoded_inner` drops the
+`Arc<RecordMedia>` (decoded/preprocessed pixels or mel) right after that record's
+tower run; `embed_input_into` fills the batch buffer directly instead of building
+a per-record `Vec` and extending; the final norm runs per record instead of over
+a chunk-wide buffer that was then copied again.
+
+Not done: the DeepStack rows (`[3 taps, image rows, hidden]`: ~100 MB for a
+4,096-patch image at hidden 2048) live through the whole 48-layer pass although
+they are consumed at layers 0-2. Freeing them needs the media features to be
+mutable along `forward_batch_media` -> `run_batch` (today `RecordRef.media` is a
+shared reference), so it is a separate, contained follow-up.
+
+**Gates**: `cargo test -p rocket-inference --no-default-features` 378 passed;
+the text and image answers byte-identical to the pre-change binary; the engine's
+batch-vs-single tests (`clef::batch_tests`) cover the ordered accumulate.

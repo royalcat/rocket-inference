@@ -9,6 +9,12 @@ use burn::prelude::*;
 use burn::tensor::DType;
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 use burn::tensor::TensorData;
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+use burn_store::burn_pack::{Shape, Tensor as PackTensor};
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+use burn_store::{FloatCastAdapter, ModuleAdapter, ModuleContext, PyTorchToBurnAdapter, bridge};
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+use std::sync::{Arc, Mutex};
 
 use crate::gemma::config::Emb2Config;
 use crate::gemma::embeddinggemma::model::{AudioTowers, Emb2Model, VisionTowers};
@@ -72,14 +78,71 @@ pub fn load_model(
     crate::gemma::layers::set_model_dtype(dtype);
     let t0 = Instant::now();
     let mut model = Emb2Model::new(&cfg.text_config, device);
-    let result = ckpt.load_into(&mut model, dtype).with_context(|| {
-        format!(
-            "load {} text backbone from {}",
-            ckpt.format(),
-            model_dir.display()
-        )
-    })?;
-    crate::util::store::check_load_report(&result, |_| false)?;
+    // `--npu` text: pack each projection into resident memory *while* the store
+    // applies it, so the model never holds the whole f32/bf16 text body (the old
+    // load-then-pack order made that body the load-time peak).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    let applied = if let Some(opts) = npu.filter(|o| o.text) {
+        burn_rocket::init(opts.threads)
+            .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
+        // Same parameter ids, no lazy initializer: the adapter's `[1, 1]` stub then
+        // matches the parameter it replaces.
+        model
+            .text_mut()
+            .for_each_projection_mut(|lin| crate::gemma::layers::drop_linear_weight(lin, device));
+        crate::gemma::layers::drop_linear_weight(
+            model.text_mut().ple_mut().projection_mut(),
+            device,
+        );
+        let packed = Arc::new(Mutex::new(PackedText::default()));
+        let adapter = NpuPackAdapter {
+            dtype,
+            opts,
+            device: device.clone(),
+            layers: cfg.text_config.num_hidden_layers,
+            ple_dim: cfg.text_config.hidden_size_per_layer_input,
+            packed: packed.clone(),
+        };
+        // The adapter first (it stubs the packed projections), then the usual
+        // PyTorch-layout and dtype passes for everything that stays host-resident.
+        let adapter = adapter
+            .chain(PyTorchToBurnAdapter)
+            .chain(FloatCastAdapter::to(dtype));
+        let result = ckpt
+            .load_into_with(&mut model, Box::new(adapter))
+            .with_context(|| {
+                format!(
+                    "load {} text backbone from {}",
+                    ckpt.format(),
+                    model_dir.display()
+                )
+            })?;
+        crate::util::store::check_load_report(&result, |_| false)?;
+        finish_packed_text(&mut model, packed, t0.elapsed().as_secs_f64(), opts);
+        result.applied.len()
+    } else {
+        let result = ckpt.load_into(&mut model, dtype).with_context(|| {
+            format!(
+                "load {} text backbone from {}",
+                ckpt.format(),
+                model_dir.display()
+            )
+        })?;
+        crate::util::store::check_load_report(&result, |_| false)?;
+        result.applied.len()
+    };
+    #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
+    let applied = {
+        let result = ckpt.load_into(&mut model, dtype).with_context(|| {
+            format!(
+                "load {} text backbone from {}",
+                ckpt.format(),
+                model_dir.display()
+            )
+        })?;
+        crate::util::store::check_load_report(&result, |_| false)?;
+        result.applied.len()
+    };
     // A f32 body keeps the token table at f16: the gathered rows are cast back
     // per forward, so the body's arithmetic is unchanged, and it halves a 512 MiB
     // table (the same policy qwen3's low-RAM path uses). Native bf16 checkpoints
@@ -95,7 +158,7 @@ pub fn load_model(
     }
     println!(
         "loaded {} text tensors as {:?} from {} in {:.2}s (resident {:.0} MiB anon)",
-        result.applied.len(),
+        applied,
         dtype,
         ckpt.format(),
         t0.elapsed().as_secs_f64(),
@@ -506,78 +569,237 @@ fn load_npu_text(
     opts: NpuOpts,
     device: &Device,
 ) -> Result<(Emb2Model, Emb2Config)> {
-    burn_rocket::init(opts.threads)
-        .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
-    let t0 = Instant::now();
-    let mut count = 0usize;
-    let mut bytes = 0usize;
-    let mut native_bf16_count = 0usize;
-    model.text_mut().for_each_projection_mut(|lin| {
-        let w = lin.weight.val();
-        let w = if crate::gemma::layers::is_quantized() {
-            w.dequantize()
-        } else {
-            w
-        };
-        let [k, n] = w.shape().dims::<2>();
-        // Burn `Linear` is `[in, out]`; the NPU packs HF `[out, in]` = `[N, K]`.
-        // The weight keeps its native dtype (f32 packs a resident fp16 weight,
-        // bf16 stays native and uses the bf16 stream).
-        let tensor = match w.dtype() {
-            DType::F32 => {
-                let values: Vec<f32> = w.into_data().try_to_vec().expect("f32 projection weights");
-                let t = crate::gemma::layers::transpose_nk(&values, k, n);
-                Tensor::<2>::from_data(TensorData::new(t, [n, k]), (&*device, DType::F32))
-            }
-            DType::BF16 => {
-                let values: Vec<burn::tensor::bf16> =
-                    w.into_data().try_to_vec().expect("bf16 projection weights");
-                let t = crate::gemma::layers::transpose_nk(&values, k, n);
-                Tensor::<2>::from_data(TensorData::new(t, [n, k]), (&*device, DType::BF16))
-            }
-            other => panic!("emb2 NPU pack: unsupported weight dtype {other:?} (f32 or bf16)"),
-        };
-        let native_bf16 = tensor.dtype() == DType::BF16;
-        let id = if opts.int8 {
-            burn_rocket::pack_i8(tensor, opts.i8_group)
-        } else {
-            burn_rocket::pack(tensor)
-        };
-        crate::gemma::layers::register_npu_weight(&lin.weight, id);
-        // Shrink the (now redundant) copy in place: `Param::map` keeps the
-        // parameter id, so the registry lookup in `lin` still hits.
-        let dev = device.clone();
-        lin.weight = lin.weight.clone().map(|_| Tensor::zeros([1, 1], &dev));
-        count += 1;
-        bytes += n * k * if opts.int8 { 1 } else { 2 };
-        native_bf16_count += usize::from(native_bf16 && !opts.int8);
-    });
+    // The text projections were packed into resident memory while the store
+    // applied them (see `NpuPackAdapter`); this only finishes the placement.
+    let _ = device;
     if opts.attn {
         model.text_mut().set_npu_attn(true);
     }
     crate::gemma::layers::set_npu_glue(true);
     crate::util::trim_heap();
+    Ok((model, cfg))
+}
+
+/// Text projections packed during the store pass.
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+#[derive(Default)]
+struct PackedText {
+    /// `module path` (no `.weight`) -> resident weight.
+    weights: std::collections::HashMap<String, burn_rocket::WeightId>,
+    /// The PLE table's per-layer weights, in layer order.
+    ple: Vec<burn_rocket::WeightId>,
+    bytes: usize,
+}
+
+/// Packs the text projections as the store applies them (`--npu`).
+///
+/// The old order loaded the whole f32/bf16 text body (1.08 GiB at f32) into the
+/// model, then packed each weight and dropped the CPU copy, so the load peak was
+/// the full body. Packing in `adapt` keeps one tensor resident at a time;
+/// `bridge::map_data` replaces each with the `[1, 1]` stub the parameters were
+/// pre-sized to. Weight data arrives in the checkpoint's HF `[N, K]` layout,
+/// which is exactly the NPU's, so no transpose is needed either.
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+struct NpuPackAdapter {
+    dtype: DType,
+    opts: NpuOpts,
+    device: Device,
+    layers: usize,
+    ple_dim: usize,
+    packed: std::sync::Arc<std::sync::Mutex<PackedText>>,
+}
+
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+impl NpuPackAdapter {
+    fn packed(path: &str) -> Option<bool> {
+        packed_text_projection(path)
+    }
+}
+
+/// Which text parameters the `--npu` pack replaces: `Some(true)` for the PLE
+/// table (split into one weight per layer), `Some(false)` for a single
+/// projection, `None` for everything that stays host-resident. Only the text
+/// backbone matches; the towers have their own store pass and keep the
+/// load-then-pack path.
+#[cfg_attr(
+    not(all(feature = "npu", target_arch = "aarch64")),
+    allow(dead_code) // the NPU pack is the only caller; the test still checks it
+)]
+fn packed_text_projection(path: &str) -> Option<bool> {
+    if !path.starts_with("language_model.") {
+        return None;
+    }
+    let path = path.strip_suffix(".weight").unwrap_or(path);
+    if path.ends_with("ple.per_layer_model_projection") {
+        return Some(true);
+    }
+    const SUFFIXES: [&str; 10] = [
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".self_attn.o_proj",
+        ".mlp.gate_proj",
+        ".mlp.up_proj",
+        ".mlp.down_proj",
+        ".ple_block.per_layer_input_gate",
+        ".ple_block.per_layer_projection",
+        ".embedding_projection",
+    ];
+    SUFFIXES.iter().any(|s| path.ends_with(s)).then_some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_text_projection;
+
+    #[test]
+    fn the_npu_pack_matches_only_the_text_projections() {
+        // Module paths (the visitor form) and parameter paths (the adapter form).
+        for (path, want) in [
+            ("language_model.layers.0.self_attn.q_proj", Some(false)),
+            ("language_model.layers.23.mlp.down_proj.weight", Some(false)),
+            ("language_model.embedding_projection", Some(false)),
+            (
+                "language_model.layers.5.ple_block.per_layer_projection",
+                Some(false),
+            ),
+            ("language_model.ple.per_layer_model_projection", Some(true)),
+            ("language_model.embed_tokens.weight", None),
+            ("language_model.norm.weight", None),
+            ("vision_tower.layers.0.mlp.gate_proj.weight", None),
+            (
+                "audio_tower.layers.0.feed_forward1.ffw_layer_1.linear.weight",
+                None,
+            ),
+        ] {
+            assert_eq!(packed_text_projection(path), want, "{path}");
+        }
+    }
+}
+
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+impl ModuleAdapter for NpuPackAdapter {
+    fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
+        let name = tensor.name.clone();
+        let Some(is_ple) = Self::packed(&name) else {
+            return tensor;
+        };
+        let path = name.strip_suffix(".weight").unwrap_or(&name).to_string();
+        let packed = self.packed.clone();
+        let (opts, device, dtype) = (self.opts, self.device.clone(), self.dtype);
+        let (layers, ple_dim) = (self.layers, self.ple_dim);
+        bridge::map_data(tensor, name, dtype, Shape::new([1, 1]), move |data| {
+            let data = data.convert_dtype(dtype);
+            let [n, k] = data.shape().dims::<2>();
+            let bytes = if opts.int8 { 1 } else { 2 };
+            let t: Tensor<2> = Tensor::from_data(data, (&device, dtype));
+            let mut g = packed.lock().unwrap_or_else(|p| p.into_inner());
+            if is_ple {
+                assert_eq!(n, layers * ple_dim, "PLE projection rows");
+                for i in 0..layers {
+                    let part = t.clone().slice([i * ple_dim..(i + 1) * ple_dim, 0..k]);
+                    g.ple.push(pack_resident_weight(part, &opts));
+                }
+                g.bytes += n * k * bytes;
+            } else {
+                g.weights
+                    .insert(path.clone(), pack_resident_weight(t, &opts));
+                g.bytes += n * k * bytes;
+            }
+            TensorData::new(vec![0.0f32], [1, 1])
+        })
+    }
+
+    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+        Box::new(Self {
+            dtype: self.dtype,
+            opts: self.opts,
+            device: self.device.clone(),
+            layers: self.layers,
+            ple_dim: self.ple_dim,
+            packed: self.packed.clone(),
+        })
+    }
+}
+
+/// One `[N, K]` weight (already in the NPU's layout) into resident memory.
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+fn pack_resident_weight(w: Tensor<2>, opts: &NpuOpts) -> burn_rocket::WeightId {
+    if opts.int8 {
+        burn_rocket::pack_i8(w, opts.i8_group)
+    } else {
+        burn_rocket::pack(w)
+    }
+}
+
+/// Bind the packed weights to their parameters and install the PLE chunks.
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+fn finish_packed_text(
+    model: &mut Emb2Model,
+    packed: std::sync::Arc<std::sync::Mutex<PackedText>>,
+    seconds: f64,
+    opts: NpuOpts,
+) {
+    use burn::module::{ModuleVisitor, Param};
+
+    #[derive(Default)]
+    struct Paths {
+        stack: Vec<String>,
+        out: Vec<(String, burn::module::ParamId)>,
+    }
+    impl ModuleVisitor for Paths {
+        fn enter_module(&mut self, name: &str, _container_type: &str) {
+            self.stack.push(name.to_string());
+        }
+        fn exit_module(&mut self, _name: &str, _container_type: &str) {
+            self.stack.pop();
+        }
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.out.push((self.stack.join("."), param.id));
+        }
+    }
+    let mut packed = match std::sync::Arc::try_unwrap(packed) {
+        Ok(m) => m.into_inner().unwrap_or_else(|p| p.into_inner()),
+        Err(arc) => std::mem::take(&mut *arc.lock().unwrap_or_else(|p| p.into_inner())),
+    };
+    let ple = std::mem::take(&mut packed.ple);
+    model.text_mut().ple_mut().set_chunks(ple);
+    let mut paths = Paths::default();
+    model.visit(&mut paths);
+    let mut count = 0usize;
+    for (path, id) in paths.out {
+        // The visitor path is the module path (`...q_proj`); the stash key is the
+        // adapter's parameter path with `.weight` already stripped. Accept either
+        // form so the binding cannot depend on which one Burn reports.
+        let key = path.strip_suffix(".weight").unwrap_or(&path);
+        if let Some(wid) = packed.weights.remove(key) {
+            crate::gemma::layers::register_npu_weight_id(id, wid);
+            count += 1;
+        }
+    }
+    if !packed.weights.is_empty() {
+        eprintln!(
+            "warning: {} packed text weights matched no parameter (e.g. {:?})",
+            packed.weights.len(),
+            packed.weights.keys().next()
+        );
+    }
+    let ple_count = model.text().ple_chunks_len();
     println!(
-        "NPU: offloaded {count} text projections ({:.2} GiB, {} threads) in {:.2}s \
+        "NPU: offloaded {} text projections ({:.2} GiB, {} threads) in {:.2}s \
          ({}, attention on the {}; resident {:.0} MiB anon)",
-        bytes as f64 / (1u64 << 30) as f64,
+        count + ple_count,
+        packed.bytes as f64 / (1u64 << 30) as f64,
         opts.threads,
-        t0.elapsed().as_secs_f64(),
+        seconds,
         if opts.int8 {
             "int8 g32".to_string()
-        } else if native_bf16_count == count {
-            if burn_rocket::bf16_stream_mode() {
-                "native bf16 via the bf16 stream".to_string()
-            } else {
-                "native bf16 packed resident fp16".to_string()
-            }
         } else {
-            format!("resident fp16 ({native_bf16_count}/{count} bf16)")
+            "resident fp16".to_string()
         },
         if opts.attn { "NPU" } else { "CPU" },
         rss_mib()
     );
-    Ok((model, cfg))
 }
 
 /// Low-RAM mode (`--quant q8`): projection weights stay Q8_0-quantized

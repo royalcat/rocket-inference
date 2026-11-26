@@ -571,31 +571,38 @@ impl MediaFeatures {
             ..Default::default()
         };
         let (mut ni, mut nv, mut na) = (0usize, 0usize, 0usize);
+        // Copy each tower row straight into its destination: a per-row `Vec` would
+        // allocate (and copy) twice per patch, thousands of times for one image.
         for (i, &tok) in ids.iter().enumerate() {
-            let take =
-                |src: &[f32], n: usize| -> Vec<f32> { src[n * hidden..(n + 1) * hidden].to_vec() };
             match tok {
                 IMAGE_PAD => {
                     f.splice_idx.push(i);
-                    f.splice_rows.extend_from_slice(&take(&t.image, ni));
+                    f.splice_rows
+                        .extend_from_slice(&t.image[ni * hidden..(ni + 1) * hidden]);
                     f.deepstack_idx.push(i);
                     for k in 0..DEEPSTACK_LAYERS {
-                        f.deepstack[k].extend_from_slice(&take(&t.image_deepstack[k], ni));
+                        f.deepstack[k].extend_from_slice(
+                            &t.image_deepstack[k][ni * hidden..(ni + 1) * hidden],
+                        );
                     }
                     ni += 1;
                 }
                 VIDEO_PAD => {
                     f.splice_idx.push(i);
-                    f.splice_rows.extend_from_slice(&take(&t.video, nv));
+                    f.splice_rows
+                        .extend_from_slice(&t.video[nv * hidden..(nv + 1) * hidden]);
                     f.deepstack_idx.push(i);
                     for k in 0..DEEPSTACK_LAYERS {
-                        f.deepstack[k].extend_from_slice(&take(&t.video_deepstack[k], nv));
+                        f.deepstack[k].extend_from_slice(
+                            &t.video_deepstack[k][nv * hidden..(nv + 1) * hidden],
+                        );
                     }
                     nv += 1;
                 }
                 AUDIO_PAD => {
                     f.splice_idx.push(i);
-                    f.splice_rows.extend_from_slice(&take(&t.audio, na));
+                    f.splice_rows
+                        .extend_from_slice(&t.audio[na * hidden..(na + 1) * hidden]);
                     na += 1;
                 }
                 _ => {}

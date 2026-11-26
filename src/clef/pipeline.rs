@@ -158,6 +158,14 @@ impl ClefModel {
 
     /// Load with an explicit thinker engine.
     pub fn load_kind(dir: &Path, threads: usize, kind: EngineKind) -> Result<Self> {
+        // A layer's scratch buffers are several MiB each and short-lived; keep
+        // glibc from raising its mmap threshold and retaining them (~450 MiB
+        // across a 48-layer pass).
+        if crate::util::mem::pin_mmap_threshold() {
+            println!(
+                "clef: glibc mmap threshold pinned to 128 KiB (layer buffers are not retained)"
+            );
+        }
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
         // The cache's variant key must describe the same engine `build_engine` builds.
@@ -585,11 +593,14 @@ impl ClefModel {
         // tower failed leave the shared thinker pass.
         let mut features: Vec<Option<MediaFeatures>> = Vec::with_capacity(recs.len());
         let (mut idx2, mut recs2) = (Vec::new(), Vec::new());
-        for (&i, r) in idx.iter().zip(recs) {
+        for (&i, mut r) in idx.iter().zip(recs) {
             match self.media_features(&r) {
                 Ok(f) => {
                     features.push(f);
                     idx2.push(i);
+                    // The tower run consumed the decoded/preprocessed media; the
+                    // thinker only needs the token ids and the features.
+                    r.media = None;
                     recs2.push(r);
                 }
                 Err(e) => results[i] = Some(Err(e)),

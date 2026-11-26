@@ -33,7 +33,6 @@ use super::model::{
 use super::pack::format::{Dims, ExpertRecord};
 use super::pack::reader::{AlignedBuf, PackDir};
 use anyhow::{Result, anyhow, bail};
-use rayon::prelude::*;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -312,31 +311,88 @@ impl Buckets {
     }
 }
 
-/// `y[t] += sum over the token's experts (ascending expert id) of outs[e][row]`; the
-/// expert-id order makes the sum independent of how the experts were scheduled.
-pub fn combine(
-    y: &mut [f32],
+/// Bounded, ordered expert-output accumulator.
+///
+/// Workers deposit their routed, weighted expert output as soon as it is ready; the
+/// outputs are added into `y` in ascending expert-id order — the same order the old
+/// all-at-once `combine` used — so the sum stays bit-identical. At most `depth`
+/// outputs are buffered instead of every expert's `m x hidden` block
+/// (`s * top_k * hidden` floats: 52 MiB at 800 rows, 262 MiB at the 4096-row batch
+/// cap). The in-order owner never blocks, so work cannot deadlock.
+struct OrderedAcc<'a> {
+    y: &'a mut [f32],
     h: usize,
-    top_k: usize,
-    b: &Buckets,
-    outs: &[Option<Vec<f32>>],
-) -> Result<()> {
-    y.par_chunks_mut(h)
-        .enumerate()
-        .try_for_each(|(t, yr)| -> Result<()> {
-            let mut sl: Vec<(u32, u32)> = b.slots[t * top_k..(t + 1) * top_k].to_vec();
-            sl.sort_unstable_by_key(|&(e, _)| e);
-            for (e, row) in sl {
-                let out = outs[e as usize]
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("expert {e} produced no output"))?;
-                let r = &out[row as usize * h..(row as usize + 1) * h];
-                for (a, v) in yr.iter_mut().zip(r) {
-                    *a += v;
-                }
+    /// Experts with at least one token, ascending (the merge order).
+    hit: &'a [usize],
+    /// Index in `hit` of the next output to add.
+    pos: usize,
+    pending: std::collections::BTreeMap<usize, Vec<f32>>,
+    pending_bytes: usize,
+    /// Cap on the buffered out-of-order outputs: a straggler may hold its peers back
+    /// only until this much output waits for it.
+    budget: usize,
+    combine_s: f64,
+}
+
+impl<'a> OrderedAcc<'a> {
+    fn new(y: &'a mut [f32], h: usize, hit: &'a [usize], budget: usize) -> Self {
+        Self {
+            y,
+            h,
+            hit,
+            pos: 0,
+            pending: std::collections::BTreeMap::new(),
+            pending_bytes: 0,
+            budget,
+            combine_s: 0.0,
+        }
+    }
+
+    /// Whether expert `e`'s output can be deposited now (its turn, or buffer room).
+    fn accepts(&self, e: usize, bytes: usize) -> bool {
+        self.pos >= self.hit.len()
+            || self.hit[self.pos] == e
+            || self.pending_bytes + bytes <= self.budget
+    }
+
+    /// Add expert `e`'s rows, then every contiguously pending successor.
+    fn deposit(&mut self, b: &Buckets, e: usize, out: &[f32]) {
+        debug_assert_eq!(self.hit[self.pos], e, "out-of-order deposit");
+        self.add(b, e, out);
+        self.pos += 1;
+        while self.pos < self.hit.len() {
+            let next = self.hit[self.pos];
+            let Some(v) = self.pending.remove(&next) else {
+                break;
+            };
+            self.pending_bytes -= v.len() * 4;
+            self.add(b, next, &v);
+            self.pos += 1;
+        }
+    }
+
+    /// Buffer an out-of-order output (the buffer has room, checked by `accepts`).
+    fn buffer(&mut self, e: usize, out: &[f32]) {
+        self.pending_bytes += out.len() * 4;
+        self.pending.insert(e, out.to_vec());
+    }
+
+    fn add(&mut self, b: &Buckets, e: usize, out: &[f32]) {
+        let t = Instant::now();
+        let h = self.h;
+        for (&(t, _), row) in b.rows[e].iter().zip(out.chunks(h)) {
+            let dst = &mut self.y[t as usize * h..(t as usize + 1) * h];
+            for (a, v) in dst.iter_mut().zip(row) {
+                *a += v;
             }
-            Ok(())
-        })
+        }
+        self.combine_s += t.elapsed().as_secs_f64();
+    }
+
+    /// The number of outputs still buffered (the final check).
+    fn buffered(&self) -> usize {
+        self.pending.len()
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -497,8 +553,9 @@ impl Drop for Stream {
 // ---------------------------------------------------------------------------------------
 // the MoE engine
 
-/// Per-expert weighted outputs, summed worker times, summed read-wait seconds, experts run.
-type LayerRun = (Vec<Option<Vec<f32>>>, ExpertTimes, f64, usize);
+/// Summed worker times, summed read-wait seconds, experts run, the in-order combine's
+/// summed seconds.
+type LayerRun = (ExpertTimes, f64, usize, f64);
 
 pub struct PackEngine {
     label: String,
@@ -551,7 +608,8 @@ impl PackEngine {
         })
     }
 
-    /// Run the layer's experts on the consumers; returns the per-expert weighted outputs.
+    /// Run the layer's experts on the consumers, adding each weighted output into
+    /// `y` in ascending expert order (see [`OrderedAcc`]).
     #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &self,
@@ -560,15 +618,21 @@ impl PackEngine {
         layer: usize,
         b: &Buckets,
         n2: &[f32],
+        y: &mut [f32],
     ) -> Result<LayerRun> {
         let h = self.cfg.hidden;
         let dims = self.reader.dims();
-        let need = b.hit().len();
+        let hit = b.hit();
+        let need = hit.len();
         let taken = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
         let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let panic_payload: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(None);
-        let outs: Mutex<Vec<(usize, Vec<f32>)>> = Mutex::new(Vec::with_capacity(need));
+        // Enough room for several stragglers' successors (an expert's bucket is at
+        // most `s` rows, ~0.4 MiB at 800 rows) without approaching the old
+        // all-at-once buffer (262 MiB at the 4096-row batch cap).
+        let acc = Mutex::new(OrderedAcc::new(y, h, &hit, 32 << 20));
+        let acc_cv = std::sync::Condvar::new();
         let totals: Mutex<(ExpertTimes, f64)> = Mutex::new((ExpertTimes::default(), 0.0));
         let rx = st.full_rx.as_ref().expect("stream receiver");
         let free_tx = st.free_tx.as_ref().expect("stream free list");
@@ -581,12 +645,23 @@ impl PackEngine {
         };
         std::thread::scope(|sc| {
             for w in workers.iter_mut() {
-                let (taken, abort, outs, totals, fail, panic_payload) =
-                    (&taken, &abort, &outs, &totals, &fail, &panic_payload);
+                let (taken, abort, acc, acc_cv, totals, fail, panic_payload) = (
+                    &taken,
+                    &abort,
+                    &acc,
+                    &acc_cv,
+                    &totals,
+                    &fail,
+                    &panic_payload,
+                );
                 sc.spawn(move || {
                     let body = || {
                         let mut times = ExpertTimes::default();
                         let mut wait = 0f64;
+                        // Reused across this worker's experts: the k-th expert's `m`
+                        // changes but the buffers keep their capacity.
+                        let mut xe: Vec<f32> = Vec::new();
+                        let mut out: Vec<f32> = Vec::new();
                         loop {
                             if abort.load(Ordering::SeqCst) {
                                 break;
@@ -633,16 +708,18 @@ impl PackEngine {
                                     break;
                                 }
                             };
-                            let r = (|| -> Result<(usize, Vec<f32>)> {
+                            let r = (|| -> Result<()> {
                                 let tg = Instant::now();
                                 let rec = ExpertRecord::parse(dims, buf.as_slice())?;
                                 let rows = &b.rows[it.expert];
                                 let m = rows.len();
-                                let mut xe = Vec::with_capacity(m * h);
+                                xe.clear();
+                                xe.reserve(m * h);
                                 for &(t, _) in rows {
                                     xe.extend_from_slice(&n2[t as usize * h..(t as usize + 1) * h]);
                                 }
-                                let mut out = vec![0f32; m * h];
+                                out.clear();
+                                out.resize(m * h, 0f32);
                                 times.glue += tg.elapsed().as_secs_f64();
                                 w.run(&rec, &xe, m, &mut out, &mut times)?;
                                 let tg = Instant::now();
@@ -650,15 +727,26 @@ impl PackEngine {
                                     row.iter_mut().for_each(|v| *v *= wt);
                                 }
                                 times.glue += tg.elapsed().as_secs_f64();
-                                Ok((it.expert, out))
+                                // Deposit in expert order; wait for buffer room only
+                                // when this output cannot be buffered yet.
+                                let bytes = out.len() * 4;
+                                let mut g = lock(acc);
+                                while !g.accepts(it.expert, bytes) {
+                                    g = acc_cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                                }
+                                if g.hit[g.pos] == it.expert {
+                                    g.deposit(b, it.expert, &out);
+                                } else {
+                                    g.buffer(it.expert, &out);
+                                }
+                                drop(g);
+                                acc_cv.notify_all();
+                                Ok(())
                             })();
                             free_tx.send(buf).ok();
-                            match r {
-                                Ok(o) => lock(outs).push(o),
-                                Err(e) => {
-                                    fail(e);
-                                    break;
-                                }
+                            if let Err(e) = r {
+                                fail(e);
+                                break;
                             }
                         }
                         let mut g = lock(totals);
@@ -678,16 +766,16 @@ impl PackEngine {
         if let Some(e) = lock(&first_err).take() {
             return Err(e);
         }
-        let mut by_expert: Vec<Option<Vec<f32>>> = vec![None; self.cfg.experts];
-        let got = lock(&outs).len();
-        for (e, o) in std::mem::take(&mut *lock(&outs)) {
-            by_expert[e] = Some(o);
-        }
-        if got != need {
-            bail!("layer {layer}: {got} of {need} experts were processed");
+        let g = acc.into_inner().unwrap_or_else(|p| p.into_inner());
+        if g.buffered() != 0 || g.pos != hit.len() {
+            bail!(
+                "layer {layer}: {} of {need} experts were combined ({} buffered)",
+                g.pos,
+                g.buffered()
+            );
         }
         let (times, wait) = *lock(&totals);
-        Ok((by_expert, times, wait, need))
+        Ok((times, wait, need, g.combine_s))
     }
 }
 
@@ -751,7 +839,7 @@ impl LayerEngine for PackEngine {
         y: &mut [f32],
     ) -> Result<()> {
         let t_all = Instant::now();
-        let (h, k) = (self.cfg.hidden, self.cfg.top_k);
+        let k = self.cfg.top_k;
         let b = Buckets::build(ids, wts, s, k, self.cfg.experts);
         let hit = b.hit();
         let res = {
@@ -762,23 +850,19 @@ impl LayerEngine for PackEngine {
                 st.queue(layer, hit.clone());
             }
             let mut workers = lock(&self.workers);
-            let r = self.run_layer(st, &mut workers, layer, &b, n2);
+            let r = self.run_layer(st, &mut workers, layer, &b, n2, y);
             if r.is_err() {
                 *g = None; // tear the reader down; the next request starts afresh
             }
             r
         };
-        let (outs, times, wait, nexp) = match res {
+        let (times, wait, nexp, combine_s) = match res {
             Ok(r) => r,
             Err(e) => {
                 raise_if_device_failure(&e);
                 return Err(e);
             }
         };
-        let t_c = Instant::now();
-        combine(y, h, k, &b, &outs)?;
-        let combine_s = t_c.elapsed().as_secs_f64();
-        drop(outs);
         self.reader.release_layer(layer);
         self.reader.release_resident();
         // the next layer's reads overlap the combine's tail, the tap and the attention

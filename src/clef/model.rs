@@ -950,15 +950,29 @@ impl Backbone {
     /// The input of layer 0 for one record: the token rows with `media`'s features
     /// spliced over the placeholder positions.
     pub fn embed_input(&self, ids: &[u32], media: Option<&MediaFeatures>) -> Result<Vec<f32>> {
+        let mut x = Vec::new();
+        self.embed_input_into(ids, media, &mut x)?;
+        Ok(x)
+    }
+
+    /// [`Self::embed_input`], appended to `out` (the batched path fills one buffer
+    /// for the whole chunk instead of copying each record's rows in).
+    pub fn embed_input_into(
+        &self,
+        ids: &[u32],
+        media: Option<&MediaFeatures>,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
         let h = self.cfg.hidden;
-        let mut x = vec![0f32; ids.len() * h];
-        for (r, &id) in x.chunks_mut(h).zip(ids) {
+        let start = out.len();
+        out.resize(start + ids.len() * h, 0f32);
+        for (r, &id) in out[start..].chunks_mut(h).zip(ids) {
             self.weights.embed_row(id, r)?;
         }
         if let Some(m) = media {
-            m.splice(&mut x, h);
+            m.splice(&mut out[start..], h);
         }
-        Ok(x)
+        Ok(())
     }
 
     fn run(
@@ -1150,7 +1164,7 @@ impl Backbone {
         let total: usize = lens.iter().sum();
         let mut x = Vec::with_capacity(total * h);
         for r in records {
-            x.extend(self.embed_input(r.ids, r.media)?);
+            self.embed_input_into(r.ids, r.media, &mut x)?;
         }
         // Plain text everywhere: one shared table (unchanged); else one table per record.
         let any_positions = records
@@ -1228,12 +1242,12 @@ impl Backbone {
             eng.finish_request(total);
         }
         let nw = self.weights.final_norm()?;
-        let normed = rms_norm(&x, h, &nw, cfg.eps);
         let mut outs = Vec::with_capacity(records.len());
         let mut off = 0;
         for &s in &lens {
+            // Norm per record instead of a chunk-wide buffer that is then copied again.
             outs.push(BackboneOut {
-                final_normed: normed[off * h..(off + s) * h].to_vec(),
+                final_normed: rms_norm(&x[off * h..(off + s) * h], h, &nw, cfg.eps),
                 final_hidden: x[off * h..(off + s) * h].to_vec(),
             });
             off += s;

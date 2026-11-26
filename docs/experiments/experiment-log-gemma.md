@@ -2535,3 +2535,72 @@ out of each request. Cache: 2 blocks x 4,718,720 B = 4.5 MiB each (10 MiB on dis
   of fp16 BOs. The int8 per-channel path was not re-measured here; the cache
   variant string includes dtype and placement, so the two paths cannot share
   blocks.
+
+## 24. Peak-memory round: per-layer PLE, streamed video, pack-during-load (2026-11-26)
+
+Dev host, `RssAnon` sampled every 20 ms (`/proc/<pid>/status`), release build,
+`--device cpu`. Models: `unsloth/embeddinggemma-2-GGUF:Q8_0` (the production
+shape, f32 body) and the safetensors f32 checkpoint. "Vectors" compares the CLI
+JSON with the pre-change binary byte for byte.
+
+| run | before | after | vectors |
+|---|---|---|---|
+| GGUF Q8_0, 8,192 tok | 1,737-1,751 MiB | **1,473-1,476 MiB** | identical |
+| safetensors f32, 8,192 tok | 1,762 MiB | **1,299 MiB** | identical |
+| GGUF Q8_0, 2,587 tok | 1,270 MiB | 1,262-1,294 MiB | identical |
+| `--quant q8` / `--dtype bf16` / both, 2,587 tok | — | identical, forward 10.57 -> 9.67 s (q8) | identical |
+| 40 s 1280x720 clip, 32 frames | 2,135 MiB | **1,887 MiB** | embedding + ids identical |
+
+The 2,587-token row is load-peak bound (1,264 MiB is the safetensors/GGUF load
+transient), so the PLE saving is hidden there; the 8k and video rows show it.
+`MALLOC_MMAP_THRESHOLD_=131072` changed the 8k peak by 41 MiB only, i.e. these
+were real buffers, not glibc retention.
+
+**E1, per-layer PLE.** `TextPle::forward` built `[B, S, 24, 512]` (48 KiB/token:
+384 MiB at 8k in f32), then `mul_scalar` and the projection norm each allocated
+another full copy, and the table stayed alive across all 24 layers — every
+layer's peak included it. `TextPle::projection` now projects one decoder layer's
+`[B, S, hidden] x [hidden, 512]` slice just before that layer runs, from the
+scaled token embedding `x0` (which must stay alive alongside `h`: one extra
+`[B,S,512]` buffer). `PleSource` keeps the weight host-side (`Dense`, dequantized
+once per forward under `--quant q8`, where slicing the Q8 weight per layer would
+dequantize it 24 times) or as per-layer resident weights (`Npu`). The projection
+is ~1 % of the forward FLOPs, so wall is unchanged (q8 even improves: the old
+path moved the 25 MiB table twice per forward).
+
+**E3, streamed video.** `media::for_each_frame` spawns ffmpeg with a piped
+stdout and reads one `width*height*3` frame at a time; `extract_frames` is the
+collecting wrapper (the d3 video path still uses it). `gemma/inputs.rs` resizes,
+patchifies and encodes each frame inside the callback. Before, `Command::output`
+held the whole rawvideo stream (88 MiB for 32x720p), `RgbImage::from_raw` copied
+every frame into a second 88 MiB set, and repeated sampled indices cloned again.
+
+**E2, pack during load (NPU builds; not device-tested).** The old `--npu` order
+loaded the complete f32/bf16 text body (1.08 GiB at f32) and then packed each
+projection and dropped the CPU copy, so the load peak *was* the full body. Now
+`NpuPackAdapter` packs inside the store pass, one tensor at a time:
+`load_model` initialises the NPU engine, pre-stubs every packed projection with
+`Param::initialized(id, [1, 1])` (same id, no lazy initializer), then
+`load_into_with(adapter.chain(PyTorchToBurnAdapter).chain(FloatCastAdapter))`.
+The adapter sees the checkpoint's HF `[N, K]` layout — which is already the NPU's,
+so the old host transpose is gone — casts to the load dtype (the same rounding
+the store used), packs (fp16 or int8 g32) and returns a `[1, 1]` stub via
+`bridge::map_data`. The PLE table is split into the 24 per-layer weights inside
+the adapter. `finish_packed_text` walks the module tree (`ModuleVisitor`) and
+binds each `WeightId` to its `ParamId` by path, exactly like `register_qat_npu`.
+Only `language_model.*` projections match (`packed()`), so the tower tensors keep
+their own later store pass and its load-then-pack path. Expected: load peak
+~1.45 GiB -> ~0.6-0.7 GiB on an f32 text body; the aarch64 `npu` build and
+clippy are clean, but this host has no device, so the first board run is the
+gate. `--quant q8` with `--npu --text` packs from the full-precision file data
+(the global q8 flag is only set after the text pass, for the towers), matching
+the old behaviour.
+
+Not done: the deferred tower halves still load-then-pack (f32 vision 0.64 GiB /
+audio 1.16 GiB transient; `--npu` packs the vision half only). The same adapter
+would cover them once their store passes take it.
+
+**Gates**: `cargo test -p rocket-inference --no-default-features` 378 passed / 26
+ignored; `cargo fmt --all -- --check`; host and aarch64 `npu` clippy; the video
+parity check against the pre-change binary (ids and embedding identical) and the
+40 s overflow clip.

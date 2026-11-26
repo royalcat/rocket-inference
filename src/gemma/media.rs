@@ -182,6 +182,27 @@ pub fn sample_frame_indices(info: &VideoInfo, fps: f64, max_frames: usize) -> Ve
 /// indexes the decoded array (`video[indices]`) and keeps every repeat.
 #[telemetry::instrument(name = "video.frames", skip_all, fields(frames = indices.len()))]
 pub fn extract_frames(path: &Path, info: &VideoInfo, indices: &[usize]) -> Result<Vec<RgbImage>> {
+    let mut frames = Vec::with_capacity(indices.len());
+    for_each_frame(path, info, indices, |frame| {
+        frames.push(frame);
+        Ok(())
+    })?;
+    Ok(frames)
+}
+
+/// Stream the sampled frames of a video: ffmpeg decodes once and each frame is
+/// handed to `f` as soon as it is read, in request order (a repeated sampled
+/// index repeats the callback).
+///
+/// [`extract_frames`] collects them all; the streaming form keeps one frame (plus
+/// any repeated one) resident, where collecting a 32-frame 720p clip held the
+/// whole rawvideo stream (88 MiB) plus a per-frame copy (another 88 MiB).
+pub fn for_each_frame(
+    path: &Path,
+    info: &VideoInfo,
+    indices: &[usize],
+    mut f: impl FnMut(RgbImage) -> Result<()>,
+) -> Result<()> {
     let mut unique = indices.to_vec();
     unique.sort_unstable();
     unique.dedup();
@@ -190,7 +211,7 @@ pub fn extract_frames(path: &Path, info: &VideoInfo, indices: &[usize]) -> Resul
         .map(|i| format!("eq(n\\,{i})"))
         .collect::<Vec<_>>()
         .join("+");
-    let out = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -204,43 +225,45 @@ pub fn extract_frames(path: &Path, info: &VideoInfo, indices: &[usize]) -> Resul
             "rgb24",
             "-",
         ])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .context("run ffmpeg for frame extraction")?;
-    if !out.status.success() {
-        bail!(
-            "ffmpeg frame extraction failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let mut stdout = child.stdout.take().expect("piped stdout");
     let frame_bytes = info.width * info.height * 3;
-    let data = out.stdout;
-    if data.len() < frame_bytes {
-        bail!(
-            "ffmpeg returned {} bytes, expected at least one {frame_bytes}-byte frame",
-            data.len()
-        );
+    // A frame the sampler repeats is decoded once and kept until its repeats ran.
+    let mut kept: Vec<Option<RgbImage>> = vec![None; unique.len()];
+    let result = (|| -> Result<()> {
+        for (u, &index) in unique.iter().enumerate() {
+            let mut buf = vec![0u8; frame_bytes];
+            stdout.read_exact(&mut buf).with_context(|| {
+                format!("ffmpeg returned no frame {index} ({frame_bytes} bytes)")
+            })?;
+            let repeats = indices.iter().filter(|&&i| i == index).count();
+            let img = RgbImage::from_raw(info.width as u32, info.height as u32, buf)
+                .context("build frame image")?;
+            if repeats > 1 {
+                kept[u] = Some(img.clone());
+            }
+            f(img)?;
+            for _ in 1..repeats {
+                f(kept[u].as_ref().expect("repeated frame kept").clone())?;
+            }
+        }
+        Ok(())
+    })();
+    // Drain the pipe and reap the decoder even when the callback failed.
+    drop(stdout);
+    let mut err = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
     }
-    let mut decoded = Vec::with_capacity(unique.len());
-    for chunk in data.chunks_exact(frame_bytes) {
-        let img = RgbImage::from_raw(info.width as u32, info.height as u32, chunk.to_vec())
-            .context("build frame image")?;
-        decoded.push(img);
+    let status = child.wait().context("wait for ffmpeg")?;
+    result?;
+    if !status.success() {
+        bail!("ffmpeg frame extraction failed: {}", err.trim());
     }
-    if decoded.len() != unique.len() {
-        bail!(
-            "ffmpeg returned {} frames for {} requested indices",
-            decoded.len(),
-            unique.len()
-        );
-    }
-    // Frames come back in decode (index) order, so a binary search maps each
-    // requested index (duplicates included) to its frame.
-    let mut frames = Vec::with_capacity(indices.len());
-    for &index in indices {
-        let pos = unique.binary_search(&index).expect("requested index");
-        frames.push(decoded[pos].clone());
-    }
-    Ok(frames)
+    Ok(())
 }
 
 /// Decode an image file to RGB8 (PIL `convert('RGB')` equivalent).

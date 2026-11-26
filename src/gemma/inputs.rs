@@ -247,20 +247,21 @@ pub fn prepare<M: MediaModel>(
         let vspec = model.vision_spec();
         let info = media::video_info(path)?;
         let indices = media::sample_frame_indices(&info, req.video_fps, req.video_max_frames);
-        let frames = media::extract_frames(path, &info, &indices)?;
         println!(
             "video: {:.2}s at {:.2} fps, {} frames -> sampled {} at {} fps",
             info.duration,
             info.fps,
             info.total_frames,
-            frames.len(),
+            indices.len(),
             req.video_fps
         );
-        let mut frame_tokens = Vec::with_capacity(frames.len());
+        // Decode, resize, patchify and encode one frame at a time: the decoder's
+        // stream and the per-frame image are never held for the whole clip.
+        let mut frame_tokens = Vec::with_capacity(indices.len());
         let mut per_frame = 0usize;
-        for frame in frames.iter() {
+        media::for_each_frame(path, &info, &indices, |frame| {
             let resized = media::resize_rgb(
-                frame,
+                &frame,
                 vspec.patch_size,
                 req.video_soft_tokens,
                 vspec.pooling,
@@ -274,10 +275,11 @@ pub fn prepare<M: MediaModel>(
                 None,
                 None,
             ));
-        }
-        n_video = per_frame * frames.len();
+            Ok(())
+        })?;
+        n_video = per_frame * indices.len();
         println!("video: {per_frame} soft tokens per frame, {n_video} total");
-        text = expand_video_placeholder(&text, frames.len(), per_frame)?;
+        text = expand_video_placeholder(&text, indices.len(), per_frame)?;
         token_rows.push(Tensor::cat(frame_tokens, 0));
     }
 

@@ -57,6 +57,27 @@ pub fn trim_heap() {
     }
 }
 
+/// Pin glibc's `mmap` threshold to its built-in default (128 KiB) for this
+/// process.
+///
+/// glibc otherwise raises the threshold ("dynamic mmap threshold") after the
+/// first large block is freed, up to `DEFAULT_MMAP_THRESHOLD_MAX` (32 MiB), so
+/// an inference loop that allocates and frees multi-MiB layer buffers ends up
+/// serving them from the heap and keeping the freed pages: clef's 48-layer
+/// pass retained ~450 MiB of its ~700 MiB peak that way (`RssAnon` 1.24 GiB vs
+/// 785 MiB with the threshold pinned, same wall clock). An explicit
+/// `MALLOC_MMAP_THRESHOLD_` in the environment wins.
+///
+/// A no-op on platforms without `mallopt`.
+pub fn pin_mmap_threshold() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+        return unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) } != 0;
+    }
+    let _ = 128 * 1024;
+    false
+}
+
 /// Whether a completed served request should release its heap high-water mark.
 ///
 /// On by default (long requests otherwise leave tens to hundreds of MiB

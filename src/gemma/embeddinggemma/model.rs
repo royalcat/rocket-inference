@@ -299,6 +299,23 @@ impl TextPleBlock {
 pub struct TextPle {
     per_layer_model_projection: Linear,
     per_layer_projection_norm: RmsNorm,
+    /// Per-layer resident weights (`--npu`): the projection is packed as one
+    /// `[ple_dim, hidden]` weight per decoder layer, so a forward computes only
+    /// the layer it is about to use. Empty on the CPU path (and on an NPU build
+    /// whose text stage stays on the CPU), which reads the dense weight instead.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    #[module(skip)]
+    ple_chunks: Vec<burn_rocket::WeightId>,
+}
+
+/// Where the per-layer PLE projection comes from for one forward. The dense
+/// weight is hosted once per call, and dequantized once in `--quant q8` (the
+/// low-RAM path otherwise re-dequantizes per layer).
+#[allow(clippy::large_enum_variant)] // one value per forward; the tensor is a descriptor
+enum PleSource {
+    Dense(Tensor<2>),
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    Npu(Vec<burn_rocket::WeightId>),
 }
 
 impl TextPle {
@@ -312,16 +329,70 @@ impl TextPle {
             per_layer_projection_norm: RmsNormConfig::new(cfg.hidden_size_per_layer_input)
                 .with_epsilon(cfg.rms_norm_eps)
                 .init(device),
+            #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+            ple_chunks: Vec::new(),
         }
     }
 
-    /// `[B, S, hidden] -> [B, S, num_layers, ple_dim]`.
-    fn forward(&self, x: Tensor<3>, spec: &TextSpec) -> Tensor<4> {
-        let [b, s, _] = x.dims();
+    /// The projection weight for one forward (resident per-layer weights, or
+    /// the dense host weight).
+    fn source(&self, spec: &TextSpec) -> PleSource {
+        #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+        if !self.ple_chunks.is_empty() {
+            return PleSource::Npu(self.ple_chunks.clone());
+        }
+        let w = self.per_layer_model_projection.weight.val();
+        debug_assert_eq!(
+            w.dims()[1],
+            spec.num_layers * spec.ple_dim,
+            "PLE projection width"
+        );
+        if crate::gemma::layers::is_quantized() {
+            let dt = crate::gemma::layers::weight_dtype(&self.per_layer_model_projection.weight);
+            PleSource::Dense(w.dequantize().cast(dt))
+        } else {
+            PleSource::Dense(w)
+        }
+    }
+
+    /// `[B, S, hidden] -> [B, S, ple_dim]` for decoder layer `i`.
+    ///
+    /// Computed one layer at a time instead of projecting the whole
+    /// `[B, S, num_layers, ple_dim]` table up front: that table is 48 KiB per
+    /// token (384 MiB at 8k in f32) and it stayed alive across every layer.
+    /// Projecting a `[B, S, hidden] x [hidden, ple_dim]` slice per layer keeps
+    /// only the token embedding plus the running hidden state.
+    fn projection(&self, src: &PleSource, x: &Tensor<3>, spec: &TextSpec, i: usize) -> Tensor<3> {
+        let d = spec.ple_dim;
+        let p = match src {
+            PleSource::Dense(w) => {
+                let ws = w.clone().slice(s![.., i * d..(i + 1) * d]);
+                burn::tensor::module::linear(x.clone(), ws, None)
+            }
+            #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+            PleSource::Npu(ids) => burn_rocket::matmul(x.clone(), &ids[i]),
+        };
         let scale = (spec.hidden_size as f64).powf(-0.5);
-        let p = lin(&self.per_layer_model_projection, x).mul_scalar(scale);
-        let p = p.reshape([b, s, spec.num_layers, spec.ple_dim]);
+        let p = p.mul_scalar(scale);
         crate::gemma::layers::rms_norm(&self.per_layer_projection_norm, p)
+    }
+
+    /// The projection weight, for the loader's per-layer NPU pack.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn projection_mut(&mut self) -> &mut Linear {
+        &mut self.per_layer_model_projection
+    }
+
+    /// Install the per-layer resident weights (`--npu`).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn set_chunks(&mut self, ids: Vec<burn_rocket::WeightId>) {
+        self.ple_chunks = ids;
+    }
+
+    /// How many per-layer resident weights are installed (the load report).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn chunks_len(&self) -> usize {
+        self.ple_chunks.len()
     }
 }
 
@@ -725,7 +796,10 @@ impl TextModel {
         &self.spec
     }
 
-    /// Visit every text projection weight (q/k/v/o, MLP, PLE, output projection).
+    /// Visit every text projection weight (q/k/v/o, MLP, the output projection).
+    ///
+    /// The PLE projection is handled separately by the NPU loader: it is packed
+    /// one layer at a time (see [`TextPle::projection`]).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     pub fn for_each_projection_mut(&mut self, mut f: impl FnMut(&mut Linear)) {
         for layer in &mut self.layers {
@@ -739,8 +813,19 @@ impl TextModel {
             f(&mut layer.ple_block.per_layer_input_gate);
             f(&mut layer.ple_block.per_layer_projection);
         }
-        f(&mut self.ple.per_layer_model_projection);
         f(&mut self.embedding_projection);
+    }
+
+    /// The PLE projection block (the loader packs its weight per layer).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn ple_mut(&mut self) -> &mut TextPle {
+        &mut self.ple
+    }
+
+    /// Installed per-layer PLE weights (the load report).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn ple_chunks_len(&self) -> usize {
+        self.ple.chunks_len()
     }
 
     /// Enable/disable NPU attention on every layer (`--text-attn-device npu`).
@@ -812,16 +897,18 @@ impl TextModel {
 
     /// The decoder stack over already-embedded inputs `[B, S, hidden]`.
     pub fn forward_embeds(&self, x: Tensor<3>, rope: &TextRope, chunk: usize) -> Tensor<3> {
-        let [b, s, _] = x.dims();
         let spec = &self.spec;
-        let ple = self.ple.forward(x.clone(), spec);
-        let mut h = x;
+        // The PLE projection is evaluated one layer at a time from the scaled
+        // token embedding, so `x0` stays alive through the loop (one
+        // `[B, S, hidden]` buffer instead of the whole per-layer table).
+        let x0 = x;
+        let ple = self.ple.source(spec);
+        let mut h = x0.clone();
         for (i, layer) in self.layers.iter().enumerate() {
             let ls = &spec.layers[i];
-            let ple_i = ple
-                .clone()
-                .slice(s![.., .., i..i + 1, ..])
-                .reshape([b, s, spec.ple_dim]);
+            let t = Instant::now();
+            let ple_i = self.ple.projection(&ple, &x0, spec, i);
+            T_PLE_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
             let rope = if ls.sliding {
                 rope.sliding.as_ref().expect("sliding rope table")
             } else {

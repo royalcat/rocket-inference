@@ -475,6 +475,31 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   The emb2 recipe carries the deployed shape
   (`ROCKET_MATMUL_CHUNK_M=1024 ... --attn-chunk 512`); the library defaults for
   the chunk size and `--npu-threads` are unchanged.
+- **Peak-memory round** (2026-11-26, log-gemma §24): three changes, numerics-neutral.
+  (1) **Per-layer PLE**: `TextPle::forward` used to build `[B, S, 24, 512]` (48 KiB/token,
+  384 MiB at 8k f32) plus a `mul_scalar` and a norm copy, all alive across the 24 layers;
+  `TextPle::projection` now computes one layer's `[B,S,hidden] x [hidden,512]` slice from
+  the scaled embedding just before that layer (`x0` stays alive next to `h`). `PleSource`
+  is the host weight (`Dense`: dequantized once per forward under `--quant q8`, slicing the
+  Q8 weight per layer would dequantize it 24x) or per-layer resident weights (`Npu`, 24
+  `WeightId`s in the `#[module(skip)] ple_chunks` field, packed at load; the loader's
+  `for_each_projection_mut` no longer visits the PLE projection).
+  (2) **Streamed video**: `media::for_each_frame` pipes ffmpeg's rawvideo and hands one
+  frame at a time to the caller; `gemma/inputs.rs` resizes/patchifies/encodes inside the
+  callback. `extract_frames` is the collecting wrapper the d3 video path still uses.
+  (3) **Pack during load** (NPU builds): `NpuPackAdapter` packs each text projection while
+  the store applies it. `load_model` inits the engine, pre-stubs the packed projections
+  with `Param::initialized(id, [1,1])`, loads with
+  `adapter.chain(PyTorchToBurnAdapter).chain(FloatCastAdapter::to(dtype))`, and
+  `finish_packed_text` binds ids by module path (the `register_qat_npu` pattern). The
+  adapter sees HF `[N,K]`, which is the NPU layout, so the old transpose is gone; the PLE
+  table is split into 24 weights inside it. Only `language_model.*` projections match;
+  the tower halves still load-then-pack. **Not device-tested** (no NPU on the dev host).
+  Dev-host `RssAnon` (20 ms sampling, `--device cpu`): 8k GGUF Q8_0 1,737-1,751 ->
+  **1,473-1,476 MiB**, 8k safetensors f32 1,762 -> **1,299 MiB**, 40 s 720p video (32
+  frames) 2,135 -> **1,887 MiB**; vectors/ids byte-identical, q8 2,587-token forward
+  10.57 -> 9.67 s. The 2,587-token peak is the 1,264 MiB load transient, so it does not
+  move on the CPU path (E2 is what lowers that on an NPU build).
 - **Vision tower round** (2026-10-24, log-gemma §18): the tower now has phase
   timers (`vision_stats`, `encode=` in `gemma embed|bench`, `encode_s` +
   `vision_attn` in serve; `ROCKET_VISION_LOG=1` prints one line per forward and,
@@ -3527,6 +3552,25 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   Small (`<= 0.008`) run-to-run probability drift on long media records is board variance,
   not the release knob (a later default run reproduced the release values). The two live
   containers were stopped for the runs and restored healthy.
+- **Peak-memory round** (2026-11-26, clef-omni §"Peak-memory round"): (1)
+  **glibc mmap threshold** pinned to its 128 KiB default at `ClefModel::load_kind`
+  (`util::mem::pin_mmap_threshold`, an explicit `MALLOC_MMAP_THRESHOLD_` wins): the
+  dynamic threshold was retaining ~450 MiB of the per-layer buffers across the 48-layer
+  pass (1,238 vs 785 MiB with the pin, same wall; a per-layer `malloc_trim` recovers only
+  ~20 MiB because the free blocks are fragmented). (2) **`OrderedAcc`** replaces the
+  all-at-once expert output buffer (52 MiB at 800 rows, 262 MiB at the 4,096-row batch
+  cap) with an in-order accumulate into `y` (ascending expert id, the old `combine` order,
+  so bit-identical) buffering out-of-order successors under a 32 MiB budget plus a
+  condvar; a count budget let a straggler idle its peers for +11 s, the byte budget does
+  not (moe 44.4 s unchanged). Per-worker `xe`/`out` are reused. (3) media lifetimes:
+  `MediaFeatures::assemble` copies rows directly (no per-row `Vec`), `answer_encoded_inner`
+  drops `RecordMedia` after the tower run, `embed_input_into` fills the batch buffer, and
+  the final norm runs per record. Dev host (AutoRound, `ROCKET_CLEF_EMU=1`): 800-token
+  text **1,238-1,244 -> 796-797 MiB** (wall 67-68 -> 65.5-67 s), 843-token image request
+  **1,239 -> 843 MiB**; answers byte-identical. Not done: the DeepStack rows (~100 MB per
+  4,096-patch image) live through the whole pass although only layers 0-2 use them;
+  freeing them needs `&mut` media features through `forward_batch_media`/`run_batch`.
+
 - **Step 0 (shard streaming, 2026-11-14)**: `serve`/`decide` for Clef work directly from the
   AutoRound checkpoint (`-hf moeshawky/clef-omni-int8-autoround`, no `:quant` = snapshot
   download of the thinker shards, or `--model-dir <dir>`); no repack. `src/clef/autoround_store.rs`
