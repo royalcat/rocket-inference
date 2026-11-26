@@ -505,19 +505,77 @@ pub fn rope_index(ids: &[u32], layout: &MediaLayout) -> Result<Positions> {
     Ok(list.p)
 }
 
+/// `ROCKET_CLEF_KEEP_MEDIA=1` keeps the splice/DeepStack rows after they are used
+/// (the pre-2026-11-27 behaviour) for peak-memory A/Bs.
+fn keep_media() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ROCKET_CLEF_KEEP_MEDIA").is_ok_and(|v| v == "1"))
+}
+
 /// Features the backbone consumes for one record. Rows are `hidden` floats each.
-#[derive(Debug, Clone, Default)]
+///
+/// The two large row buffers are consumed by the pass (`splice_once` after the
+/// input embedding, `inject_deepstack_once` at layers 0-2): a batch that holds
+/// several image records would otherwise keep ~82 MB per 2,520-patch image
+/// (`[3 taps, rows, hidden]` DeepStack plus the splice rows) alive through all
+/// 48 layers. They sit behind a `RefCell` so the consuming methods can take
+/// `&self` — the pass holds the features by shared reference.
+#[derive(Debug, Default)]
 pub struct MediaFeatures {
     /// `[3, S]` mRoPE positions (`None` = plain text positions).
     pub positions: Option<Positions>,
     /// Sequence positions whose embedding is replaced (image, video and audio pads).
     pub splice_idx: Vec<usize>,
-    /// `[splice_idx.len(), hidden]` replacement rows.
-    pub splice_rows: Vec<f32>,
+    /// `[splice_idx.len(), hidden]` replacement rows; emptied by `splice_once`.
+    splice_rows: std::sync::Mutex<Vec<f32>>,
     /// Visual pad positions (sorted): the rows DeepStack adds to.
     pub deepstack_idx: Vec<usize>,
-    /// `[deepstack_idx.len(), hidden]` features added after decoder layer 0, 1, 2.
-    pub deepstack: [Vec<f32>; DEEPSTACK_LAYERS],
+    /// `[deepstack_idx.len(), hidden]` features added after decoder layer 0, 1, 2;
+    /// tap `k` is emptied by `inject_deepstack_once(k)`.
+    deepstack: std::sync::Mutex<[Vec<f32>; DEEPSTACK_LAYERS]>,
+}
+
+impl Clone for MediaFeatures {
+    fn clone(&self) -> Self {
+        Self {
+            positions: self.positions.clone(),
+            splice_idx: self.splice_idx.clone(),
+            splice_rows: std::sync::Mutex::new(self.splice_rows().clone()),
+            deepstack_idx: self.deepstack_idx.clone(),
+            deepstack: std::sync::Mutex::new(self.deepstack().clone()),
+        }
+    }
+}
+
+impl MediaFeatures {
+    /// The splice rows (`[splice_idx.len(), hidden]`); empty once consumed.
+    pub fn splice_rows(&self) -> std::sync::MutexGuard<'_, Vec<f32>> {
+        self.splice_rows.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The DeepStack taps (`[deepstack_idx.len(), hidden]` each); a consumed tap is
+    /// empty.
+    pub fn deepstack(&self) -> std::sync::MutexGuard<'_, [Vec<f32>; DEEPSTACK_LAYERS]> {
+        self.deepstack.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// One record's features from already-collected rows (the shape checks of
+    /// [`Self::assemble`] are skipped; [`Self::validate`] still applies).
+    pub fn from_rows(
+        positions: Option<Positions>,
+        splice_idx: Vec<usize>,
+        splice_rows: Vec<f32>,
+        deepstack_idx: Vec<usize>,
+        deepstack: [Vec<f32>; DEEPSTACK_LAYERS],
+    ) -> Self {
+        Self {
+            positions,
+            splice_idx,
+            splice_rows: std::sync::Mutex::new(splice_rows),
+            deepstack_idx,
+            deepstack: std::sync::Mutex::new(deepstack),
+        }
+    }
 }
 
 /// Tower outputs of one record, merged rows of `hidden` floats (image rows concatenated
@@ -571,17 +629,18 @@ impl MediaFeatures {
             ..Default::default()
         };
         let (mut ni, mut nv, mut na) = (0usize, 0usize, 0usize);
+        let mut splice_rows = Vec::new();
+        let mut deepstack: [Vec<f32>; DEEPSTACK_LAYERS] = Default::default();
         // Copy each tower row straight into its destination: a per-row `Vec` would
         // allocate (and copy) twice per patch, thousands of times for one image.
         for (i, &tok) in ids.iter().enumerate() {
             match tok {
                 IMAGE_PAD => {
                     f.splice_idx.push(i);
-                    f.splice_rows
-                        .extend_from_slice(&t.image[ni * hidden..(ni + 1) * hidden]);
+                    splice_rows.extend_from_slice(&t.image[ni * hidden..(ni + 1) * hidden]);
                     f.deepstack_idx.push(i);
                     for k in 0..DEEPSTACK_LAYERS {
-                        f.deepstack[k].extend_from_slice(
+                        deepstack[k].extend_from_slice(
                             &t.image_deepstack[k][ni * hidden..(ni + 1) * hidden],
                         );
                     }
@@ -589,11 +648,10 @@ impl MediaFeatures {
                 }
                 VIDEO_PAD => {
                     f.splice_idx.push(i);
-                    f.splice_rows
-                        .extend_from_slice(&t.video[nv * hidden..(nv + 1) * hidden]);
+                    splice_rows.extend_from_slice(&t.video[nv * hidden..(nv + 1) * hidden]);
                     f.deepstack_idx.push(i);
                     for k in 0..DEEPSTACK_LAYERS {
-                        f.deepstack[k].extend_from_slice(
+                        deepstack[k].extend_from_slice(
                             &t.video_deepstack[k][nv * hidden..(nv + 1) * hidden],
                         );
                     }
@@ -601,18 +659,20 @@ impl MediaFeatures {
                 }
                 AUDIO_PAD => {
                     f.splice_idx.push(i);
-                    f.splice_rows
-                        .extend_from_slice(&t.audio[na * hidden..(na + 1) * hidden]);
+                    splice_rows.extend_from_slice(&t.audio[na * hidden..(na + 1) * hidden]);
                     na += 1;
                 }
                 _ => {}
             }
         }
+        f.splice_rows = std::sync::Mutex::new(splice_rows);
+        f.deepstack = std::sync::Mutex::new(deepstack);
         f.validate(ids.len(), hidden)?;
         Ok(f)
     }
 
-    /// Shape checks against a record of `s` tokens.
+    /// Shape checks against a record of `s` tokens. A buffer the pass already
+    /// consumed is empty and accepted.
     pub fn validate(&self, s: usize, hidden: usize) -> Result<()> {
         if let Some(p) = &self.positions {
             ensure!(
@@ -621,8 +681,9 @@ impl MediaFeatures {
                 p.len()
             );
         }
+        let splice_rows = self.splice_rows();
         ensure!(
-            self.splice_rows.len() == self.splice_idx.len() * hidden,
+            splice_rows.is_empty() || splice_rows.len() == self.splice_idx.len() * hidden,
             "splice rows do not match the splice positions"
         );
         ensure!(
@@ -636,9 +697,11 @@ impl MediaFeatures {
             self.deepstack_idx.windows(2).all(|w| w[0] < w[1]),
             "deepstack positions must be strictly increasing"
         );
-        for (k, d) in self.deepstack.iter().enumerate() {
+        let deepstack = self.deepstack();
+        for (k, d) in deepstack.iter().enumerate() {
             ensure!(
-                d.len() == self.deepstack_idx.len() * hidden
+                d.is_empty()
+                    || d.len() == self.deepstack_idx.len() * hidden
                     || (d.is_empty() && self.deepstack_idx.is_empty()),
                 "deepstack {k}: {} floats for {} positions",
                 d.len(),
@@ -650,16 +713,35 @@ impl MediaFeatures {
 
     /// `x[splice_idx] = splice_rows` on the `[s, hidden]` embeddings.
     pub fn splice(&self, x: &mut [f32], hidden: usize) {
+        let rows = self.splice_rows();
         for (k, &i) in self.splice_idx.iter().enumerate() {
-            x[i * hidden..(i + 1) * hidden]
-                .copy_from_slice(&self.splice_rows[k * hidden..(k + 1) * hidden]);
+            x[i * hidden..(i + 1) * hidden].copy_from_slice(&rows[k * hidden..(k + 1) * hidden]);
+        }
+    }
+
+    /// [`Self::splice`], then release the rows: a record's features are applied once.
+    pub fn splice_once(&self, x: &mut [f32], hidden: usize) {
+        let mut rows = self.splice_rows();
+        if rows.is_empty() {
+            debug_assert!(
+                self.splice_idx.is_empty(),
+                "media splice rows were already consumed"
+            );
+            return;
+        }
+        for (k, &i) in self.splice_idx.iter().enumerate() {
+            x[i * hidden..(i + 1) * hidden].copy_from_slice(&rows[k * hidden..(k + 1) * hidden]);
+        }
+        if !keep_media() {
+            *rows = Vec::new();
         }
     }
 
     /// Add DeepStack feature `layer` (0-based decoder layer that just ran) to the visual
     /// rows of the `[s, hidden]` hidden state; a no-op for `layer >= 3`.
     pub fn inject_deepstack(&self, layer: usize, x: &mut [f32], hidden: usize) {
-        let Some(d) = self.deepstack.get(layer) else {
+        let d = self.deepstack();
+        let Some(d) = d.get(layer) else {
             return;
         };
         for (k, &i) in self.deepstack_idx.iter().enumerate() {
@@ -669,6 +751,33 @@ impl MediaFeatures {
             {
                 *a += b;
             }
+        }
+    }
+
+    /// [`Self::inject_deepstack`], then release that tap: layers 0-2 consume them in
+    /// order and nothing reads a tap twice.
+    pub fn inject_deepstack_once(&self, layer: usize, x: &mut [f32], hidden: usize) {
+        let mut d = self.deepstack();
+        let Some(d) = d.get_mut(layer) else {
+            return;
+        };
+        if d.is_empty() {
+            debug_assert!(
+                self.deepstack_idx.is_empty(),
+                "a DeepStack tap was already consumed"
+            );
+            return;
+        }
+        for (k, &i) in self.deepstack_idx.iter().enumerate() {
+            for (a, b) in x[i * hidden..(i + 1) * hidden]
+                .iter_mut()
+                .zip(&d[k * hidden..(k + 1) * hidden])
+            {
+                *a += b;
+            }
+        }
+        if !keep_media() {
+            *d = Vec::new();
         }
     }
 }

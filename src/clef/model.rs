@@ -744,6 +744,10 @@ pub struct ForwardOpts {
     pub threads: usize,
     /// Drop the shards' mapped pages after every layer (keeps RSS low).
     pub release_pages: bool,
+    /// Keep each record's pre-norm hidden state in [`BackboneOut::final_hidden`].
+    /// Only parity/debug callers need it; serving reads `final_normed` alone, and a
+    /// batch would otherwise copy up to `rows * hidden * 4` bytes (33 MiB at 4,096).
+    pub keep_final_hidden: bool,
 }
 
 impl Default for ForwardOpts {
@@ -751,6 +755,7 @@ impl Default for ForwardOpts {
         Self {
             threads: 8,
             release_pages: true,
+            keep_final_hidden: true,
         }
     }
 }
@@ -758,7 +763,8 @@ impl Default for ForwardOpts {
 pub struct BackboneOut {
     /// `[s, hidden]`: the final RMSNorm output (the head input).
     pub final_normed: Vec<f32>,
-    /// `[s, hidden]`: the last layer's output (before the final norm).
+    /// `[s, hidden]`: the last layer's output (before the final norm); empty when
+    /// [`ForwardOpts::keep_final_hidden`] is false.
     pub final_hidden: Vec<f32>,
 }
 
@@ -970,7 +976,9 @@ impl Backbone {
             self.weights.embed_row(id, r)?;
         }
         if let Some(m) = media {
-            m.splice(&mut out[start..], h);
+            // Consume the rows: one record's features are applied once, and a batch
+            // holds several records' worth (a 2,520-patch image is ~20 MB).
+            m.splice_once(&mut out[start..], h);
         }
         Ok(())
     }
@@ -1023,7 +1031,7 @@ impl Backbone {
             };
             x = out.hidden;
             if let Some(m) = media {
-                m.inject_deepstack(l, &mut x, h);
+                m.inject_deepstack_once(l, &mut x, h);
             }
             on_layer(&Tap {
                 layer: l,
@@ -1229,7 +1237,7 @@ impl Backbone {
                 for r in records {
                     let s = r.ids.len();
                     if let Some(m) = r.media {
-                        m.inject_deepstack(l, &mut x[off * h..(off + s) * h], h);
+                        m.inject_deepstack_once(l, &mut x[off * h..(off + s) * h], h);
                     }
                     off += s;
                 }
@@ -1246,9 +1254,14 @@ impl Backbone {
         let mut off = 0;
         for &s in &lens {
             // Norm per record instead of a chunk-wide buffer that is then copied again.
+            let hidden = &x[off * h..(off + s) * h];
             outs.push(BackboneOut {
-                final_normed: rms_norm(&x[off * h..(off + s) * h], h, &nw, cfg.eps),
-                final_hidden: x[off * h..(off + s) * h].to_vec(),
+                final_normed: rms_norm(hidden, h, &nw, cfg.eps),
+                final_hidden: if opts.keep_final_hidden {
+                    hidden.to_vec()
+                } else {
+                    Vec::new()
+                },
             });
             off += s;
         }
@@ -1380,7 +1393,7 @@ impl Backbone {
                 for r in records {
                     let s = r.ids.len() - p;
                     if let Some(m) = r.media {
-                        m.inject_deepstack(l, &mut x[off * h..(off + s) * h], h);
+                        m.inject_deepstack_once(l, &mut x[off * h..(off + s) * h], h);
                     }
                     off += s;
                 }
@@ -1421,16 +1434,25 @@ impl Backbone {
                 let normed = rms_norm(&full, h, &nw, cfg.eps);
                 outs.push(BackboneOut {
                     final_normed: normed,
-                    final_hidden: full,
+                    final_hidden: if opts.keep_final_hidden {
+                        full
+                    } else {
+                        Vec::new()
+                    },
                 });
                 off += ln;
             }
         } else {
             let normed = rms_norm(&x, h, &nw, cfg.eps);
             for &ln in &lens {
+                let hidden = &x[off * h..(off + ln) * h];
                 outs.push(BackboneOut {
                     final_normed: normed[off * h..(off + ln) * h].to_vec(),
-                    final_hidden: x[off * h..(off + ln) * h].to_vec(),
+                    final_hidden: if opts.keep_final_hidden {
+                        hidden.to_vec()
+                    } else {
+                        Vec::new()
+                    },
                 });
                 off += ln;
             }

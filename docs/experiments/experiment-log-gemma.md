@@ -2604,3 +2604,53 @@ would cover them once their store passes take it.
 ignored; `cargo fmt --all -- --check`; host and aarch64 `npu` clippy; the video
 parity check against the pre-change binary (ids and embedding identical) and the
 40 s overflow clip.
+
+## 25. Second peak-memory round: f16 table at load, global mmap pin (2026-11-27)
+
+Same sampler and models as §24 (`--device cpu`, release). This round's changes
+are the token-table load path (E5), the process-wide glibc mmap pin (E), the
+single-chunk attention shortcut (F) and Clef's `final_hidden` opt-out (D, see
+`clef-omni.md`). B (tower halves packed during their own store pass) and C (Clef
+media ownership) were measured and left out; see below.
+
+| run | before | after | vectors |
+|---|---|---|---|
+| GGUF Q8_0, load (short text) | 1,466 MiB | **1,065 MiB** | identical |
+| GGUF Q8_0, 2,587 tok | 1,294 MiB | **1,065 MiB** | identical |
+| GGUF Q8_0 + `--quant q8`, 2,587 tok | — | — | identical |
+| safetensors f32, load (short text) | 1,292 MiB | **1,231 MiB** | identical |
+| safetensors bf16 (default), load | 963-965 MiB | 962-979 MiB | — (noise) |
+| GGUF Q8_0 + `--quant q8 --defer-towers --image cat.jpeg` | 1,466 MiB | **1,129 MiB** | identical |
+| safetensors f32 + `--defer-towers --image cat.jpeg` | 1,887 MiB | 1,887 MiB | unchanged (B not done) |
+
+**E5, f16 token table from the stored dtype.** An f32 body keeps the table f16,
+but the loader loaded it f32 (536 MB) and then `cast(F16)` created the 268 MB
+copy, so the *load peak* carried both. `BodyCastAdapter` is a store cast that
+converts every float tensor to the model dtype except `embed_tokens.weight`,
+which it converts straight to f16: for safetensors from the file's bf16 (no f32
+table ever exists), for GGUF through the new `load_into_with_f16` +
+`GgufFile::values_f16`, which dequantizes Q8_0/F32/F16/BF16 element-wise to f16
+(`dequantize_as::<T>`, one implementation for both output types). The table
+adapter matches by suffix, so it works for both checkpoint formats; the hoisted
+`embed_table_to_f16` (and its `malloc_trim`) is gone. `ROCKET_TABLE_F16=0` keeps
+the old f32 table for an A/B.
+
+**F, one-chunk attention.** `chunked_attention` returns the single chunk's tensor
+directly instead of `Tensor::cat`ing a one-element vector (every short prompt and
+every full layer under `--attn-chunk`); the multi-chunk path is unchanged.
+
+**Not done.** B (pack the tower halves inside their store passes) would need the
+fused q|k|v / gate|up groups buffered by the adapter plus a path-based installer
+for the `qkv_fused`/`gateup_fused` fields (no `ModuleVisitor` hook exists for
+them) and a store-time Q8 mapper; the measured win is −0.6 GiB on the
+safetensors-f32 first-image pass and −64 MiB on the deployed GGUF Q8 shape after
+E5 (1,129 -> 1,065), because the text+table load is now the peak there. C (Clef
+media ownership) was done in the same round: the features' splice and DeepStack
+rows are single-use now (the Clef log has the numbers — −20 MB for one cat.jpeg
+record, −65 MB for four in one batch, answers identical).
+
+**Gates**: `cargo test -p rocket-inference --no-default-features` 380 passed / 26
+ignored; `cargo fmt --all -- --check`; host and aarch64 `npu` clippy; embeddings
+byte-identical to the pre-change binary on GGUF Q8_0 (f32 and `--quant q8`),
+safetensors (f32 and bf16), and the cat image; qwen3 f32 2,587-token vector
+byte-identical with the pin.

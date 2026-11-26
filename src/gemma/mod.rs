@@ -128,5 +128,9 @@ pub(crate) fn chunked_attention(
         outs.push(p.matmul(vc));
         q0 = q1;
     }
+    // A single chunk is the whole sequence: no concatenation copy.
+    if outs.len() == 1 {
+        return outs.pop().expect("one chunk");
+    }
     Tensor::cat(outs, 2)
 }

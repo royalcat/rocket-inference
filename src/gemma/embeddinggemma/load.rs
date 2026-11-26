@@ -10,9 +10,9 @@ use burn::tensor::DType;
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 use burn::tensor::TensorData;
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-use burn_store::burn_pack::{Shape, Tensor as PackTensor};
-#[cfg(all(feature = "npu", target_arch = "aarch64"))]
-use burn_store::{FloatCastAdapter, ModuleAdapter, ModuleContext, PyTorchToBurnAdapter, bridge};
+use burn_store::burn_pack::Shape;
+use burn_store::burn_pack::Tensor as PackTensor;
+use burn_store::{ModuleAdapter, ModuleContext, PyTorchToBurnAdapter, bridge};
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 use std::sync::{Arc, Mutex};
 
@@ -78,6 +78,19 @@ pub fn load_model(
     crate::gemma::layers::set_model_dtype(dtype);
     let t0 = Instant::now();
     let mut model = Emb2Model::new(&cfg.text_config, device);
+    // A f32 body keeps the token table at f16: the gathered rows are cast back
+    // per forward, so the body's arithmetic is unchanged, and it halves a 512 MiB
+    // table (the same policy qwen3's low-RAM path uses). Native bf16 checkpoints
+    // already hold it at 16 bits. `ROCKET_TABLE_F16=0` keeps the f32 table for an
+    // A/B. The table is converted straight from the stored dtype by the store
+    // adapter ([`BodyCastAdapter`]), and a GGUF source is dequantized element-wise
+    // to f16 ([`AnyCheckpoint::load_into_with_f16`]), so the f32 table copy (and
+    // its `cast` pass) never exists.
+    let table_f16 = dtype == DType::F32
+        && std::env::var("ROCKET_TABLE_F16")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+    let cast = BodyCastAdapter { dtype, table_f16 };
     // `--npu` text: pack each projection into resident memory *while* the store
     // applies it, so the model never holds the whole f32/bf16 text body (the old
     // load-then-pack order made that body the load-time peak).
@@ -105,11 +118,8 @@ pub fn load_model(
         };
         // The adapter first (it stubs the packed projections), then the usual
         // PyTorch-layout and dtype passes for everything that stays host-resident.
-        let adapter = adapter
-            .chain(PyTorchToBurnAdapter)
-            .chain(FloatCastAdapter::to(dtype));
-        let result = ckpt
-            .load_into_with(&mut model, Box::new(adapter))
+        let adapter = adapter.chain(PyTorchToBurnAdapter).chain(cast.clone());
+        let applied = load_store(&mut ckpt, &mut model, Box::new(adapter), table_f16)
             .with_context(|| {
                 format!(
                     "load {} text backbone from {}",
@@ -117,43 +127,30 @@ pub fn load_model(
                     model_dir.display()
                 )
             })?;
-        crate::util::store::check_load_report(&result, |_| false)?;
         finish_packed_text(&mut model, packed, t0.elapsed().as_secs_f64(), opts);
-        result.applied.len()
+        applied
     } else {
-        let result = ckpt.load_into(&mut model, dtype).with_context(|| {
+        let adapter = PyTorchToBurnAdapter.chain(cast.clone());
+        load_store(&mut ckpt, &mut model, Box::new(adapter), table_f16).with_context(|| {
             format!(
                 "load {} text backbone from {}",
                 ckpt.format(),
                 model_dir.display()
             )
-        })?;
-        crate::util::store::check_load_report(&result, |_| false)?;
-        result.applied.len()
+        })?
     };
     #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
     let applied = {
-        let result = ckpt.load_into(&mut model, dtype).with_context(|| {
+        let adapter = PyTorchToBurnAdapter.chain(cast);
+        load_store(&mut ckpt, &mut model, Box::new(adapter), table_f16).with_context(|| {
             format!(
                 "load {} text backbone from {}",
                 ckpt.format(),
                 model_dir.display()
             )
-        })?;
-        crate::util::store::check_load_report(&result, |_| false)?;
-        result.applied.len()
+        })?
     };
-    // A f32 body keeps the token table at f16: the gathered rows are cast back
-    // per forward, so the body's arithmetic is unchanged, and it halves a 512 MiB
-    // table (the same policy qwen3's low-RAM path uses). Native bf16 checkpoints
-    // already hold it at 16 bits. `ROCKET_TABLE_F16=0` keeps the f32 table for an
-    // A/B.
-    if dtype == DType::F32
-        && std::env::var("ROCKET_TABLE_F16")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    {
-        model.embed_table_to_f16();
+    if table_f16 {
         println!("token table: f16 (f32 body; ROCKET_TABLE_F16=0 keeps f32)");
     }
     println!(
@@ -344,6 +341,56 @@ pub fn load_towers(
 /// tree, so a missing one is an error (`check_missing`) and the other half's
 /// tensors report as unused. The NPU-packed vision half stays f32 because
 /// [`tower_quant_group`] excludes it.
+/// Store cast for the text body: every float to the model dtype, except the
+/// token table, which stays f16 when the body is f32 (see
+/// [`TextModel::embed_table_to_f16`]). Converting from the stored dtype in one
+/// pass is what keeps the 536 MB f32 table from ever existing.
+#[derive(Clone)]
+struct BodyCastAdapter {
+    dtype: DType,
+    table_f16: bool,
+}
+
+impl ModuleAdapter for BodyCastAdapter {
+    fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
+        let want = if self.table_f16 && tensor.name.ends_with("embed_tokens.weight") {
+            DType::F16
+        } else {
+            self.dtype
+        };
+        if !tensor.dtype.is_float() || tensor.dtype == want {
+            return tensor;
+        }
+        let (name, shape) = (tensor.name.clone(), tensor.shape.clone());
+        bridge::map_data(tensor, name, want, shape, move |data| {
+            data.convert_dtype(want)
+        })
+    }
+
+    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+        Box::new(self.clone())
+    }
+}
+
+/// The text store pass. With `table_f16` the token table is dequantized to f16
+/// by the checkpoint (GGUF) and cast in one pass (safetensors), so no f32 table
+/// copy is ever built.
+fn load_store<M: burn_store::ModuleSnapshot>(
+    ckpt: &mut AnyCheckpoint,
+    model: &mut M,
+    adapter: Box<dyn ModuleAdapter>,
+    table_f16: bool,
+) -> Result<usize> {
+    let is_table = |key: &str| key.ends_with("embed_tokens.weight");
+    let result = if table_f16 {
+        ckpt.load_into_with_f16(model, adapter, &is_table)
+    } else {
+        ckpt.load_into_with(model, adapter)
+    }?;
+    crate::util::store::check_load_report(&result, |_| false)?;
+    Ok(result.applied.len())
+}
+
 #[telemetry::instrument(
     name = "towers.half",
     skip_all,

@@ -50,6 +50,12 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // Per-layer buffers (activations, unpacked weights) are large and short-lived;
+    // glibc's dynamic mmap threshold otherwise retains most of them in the arenas
+    // (Clef measured ~450 MiB over its 48 layers). Clef pins it itself; doing it
+    // for every command keeps qwen3/d3/gemma4 batch runs at the same footprint.
+    // An explicit `MALLOC_MMAP_THRESHOLD_` still wins.
+    crate::util::mem::pin_mmap_threshold();
     // Hidden maintenance command (not in `--help`): repack the AutoRound int8
     // checkpoint into a Clef pack (docs/experiments/clef-pack.md).
     if cmd == "clef-pack" {

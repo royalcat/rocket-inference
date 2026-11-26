@@ -116,6 +116,18 @@ impl GgufFile {
             dequantize(raw, k, n).with_context(|| format!("dequantize '{name}'"))?,
         ))
     }
+
+    /// Dequantize one tensor straight into f16 values (no f32 intermediate).
+    pub fn values_f16(&self, name: &str) -> Result<Option<Vec<f16>>> {
+        let Some((shape, k)) = self.shape_and_kind(name)? else {
+            return Ok(None);
+        };
+        let n: usize = shape.iter().product();
+        let raw = self.raw(name)?.expect("tensor exists");
+        Ok(Some(
+            dequantize_f16(raw, k, n).with_context(|| format!("dequantize '{name}'"))?,
+        ))
+    }
 }
 
 /// The on-disk byte length of `n` values of the given GGML type id.
@@ -139,8 +151,38 @@ pub fn byte_len(kind: u32, n: usize) -> Result<usize> {
     })
 }
 
+/// A dequantization target: f32 for the general path, f16 for tensors that are
+/// kept 16-bit (the token table never needs an f32 copy).
+pub trait Scalar: Copy {
+    fn of(v: f32) -> Self;
+}
+
+impl Scalar for f32 {
+    #[inline]
+    fn of(v: f32) -> Self {
+        v
+    }
+}
+
+impl Scalar for f16 {
+    #[inline]
+    fn of(v: f32) -> Self {
+        f16::from_f32(v)
+    }
+}
+
 /// Dequantize `raw` into `n` f32 values for the given GGML type id.
 pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
+    dequantize_as(raw, kind, n)
+}
+
+/// Dequantize `raw` into `n` f16 values. The conversion happens per element, so
+/// no f32 buffer of the tensor is ever built.
+pub fn dequantize_f16(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f16>> {
+    dequantize_as(raw, kind, n)
+}
+
+fn dequantize_as<T: Scalar>(raw: &[u8], kind: u32, n: usize) -> Result<Vec<T>> {
     match kind {
         kind::F32 => {
             let need = n * 4;
@@ -148,7 +190,10 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
                 bail!("F32 tensor: {} bytes < {} needed", raw.len(), need);
             }
             let (chunks, _) = raw[..need].as_chunks::<4>();
-            Ok(chunks.iter().map(|b| f32::from_le_bytes(*b)).collect())
+            Ok(chunks
+                .iter()
+                .map(|b| T::of(f32::from_le_bytes(*b)))
+                .collect())
         }
         kind::F16 => {
             let need = n * 2;
@@ -158,7 +203,7 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
             let (chunks, _) = raw[..need].as_chunks::<2>();
             Ok(chunks
                 .iter()
-                .map(|b| f16::from_bits(u16::from_le_bytes(*b)).to_f32())
+                .map(|b| T::of(f16::from_bits(u16::from_le_bytes(*b)).to_f32()))
                 .collect())
         }
         kind::BF16 => {
@@ -169,7 +214,7 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
             let (chunks, _) = raw[..need].as_chunks::<2>();
             Ok(chunks
                 .iter()
-                .map(|b| bf16::from_bits(u16::from_le_bytes(*b)).to_f32())
+                .map(|b| T::of(bf16::from_bits(u16::from_le_bytes(*b)).to_f32()))
                 .collect())
         }
         kind::F64 => {
@@ -180,7 +225,7 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
             let (chunks, _) = raw[..need].as_chunks::<8>();
             Ok(chunks
                 .iter()
-                .map(|b| f64::from_le_bytes(*b) as f32)
+                .map(|b| T::of(f64::from_le_bytes(*b) as f32))
                 .collect())
         }
         kind::I32 => {
@@ -191,7 +236,7 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
             let (chunks, _) = raw[..need].as_chunks::<4>();
             Ok(chunks
                 .iter()
-                .map(|b| i32::from_le_bytes(*b) as f32)
+                .map(|b| T::of(i32::from_le_bytes(*b) as f32))
                 .collect())
         }
         kind::Q8_0 => {
@@ -209,7 +254,7 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
             for blk in blocks {
                 let d = f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
                 for &q in &blk[2..34] {
-                    out.push(d * (q as i8) as f32);
+                    out.push(T::of(d * (q as i8) as f32));
                 }
             }
             Ok(out)
@@ -218,6 +263,18 @@ pub fn dequantize(raw: &[u8], kind: u32, n: usize) -> Result<Vec<f32>> {
             bail!("unsupported GGML tensor type id {other} (supported: F32/F16/BF16/F64/I32/Q8_0)")
         }
     }
+}
+
+/// Build a `TensorData` from f16 `values` with `dims` (rank 0..=4).
+pub fn tensor_data_f16(values: Vec<f16>, dims: &[usize]) -> Result<TensorData> {
+    Ok(match dims {
+        [a] => TensorData::new(values, [*a]),
+        [a, b] => TensorData::new(values, [*a, *b]),
+        [a, b, c] => TensorData::new(values, [*a, *b, *c]),
+        [a, b, c, d] => TensorData::new(values, [*a, *b, *c, *d]),
+        [] => TensorData::new(values, [1]),
+        other => bail!("unsupported tensor rank {}", other.len()),
+    })
 }
 
 /// Reverse a GGUF `ne[]` shape to the HF/PyTorch order.
@@ -258,6 +315,61 @@ mod tests {
         assert_eq!(v[0], -0.5);
         assert_eq!(v[1], 0.0);
         assert_eq!(v[2], 0.5);
+    }
+
+    #[test]
+    fn the_f16_reader_matches_the_f32_reader() {
+        // f16 output is the f32 dequant narrowed once, for every supported kind.
+        let q8 = {
+            let mut raw = vec![0u8; 68];
+            raw[0..2].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+            for (i, b) in raw[2..34].iter_mut().enumerate() {
+                *b = (i as i8 as u8).wrapping_mul(7);
+            }
+            raw[34..36].copy_from_slice(&f16::from_f32(0.001).to_bits().to_le_bytes());
+            raw[36] = 0x7f;
+            raw
+        };
+        let cases: [(u32, Vec<u8>); 4] = [
+            (kind::Q8_0, q8),
+            (
+                kind::F32,
+                [0.1f32, -3.5, 1e-7, 12345.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ),
+            (
+                kind::F16,
+                [
+                    f16::from_f32(0.1),
+                    f16::from_f32(-3.5),
+                    f16::from_f32(0.0001),
+                    f16::from_f32(7.0),
+                ]
+                .iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect(),
+            ),
+            (
+                kind::BF16,
+                [0.1f32, -3.5, 0.0001, 7.0]
+                    .iter()
+                    .flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+            ),
+        ];
+        for (k, raw) in cases {
+            let n = match k {
+                kind::Q8_0 => 64,
+                _ => 4,
+            };
+            let f32s = dequantize(&raw, k, n).unwrap();
+            let f16s = dequantize_f16(&raw, k, n).unwrap();
+            for (a, b) in f32s.iter().zip(&f16s) {
+                assert_eq!(f16::from_f32(*a), *b, "kind {k}: {a}");
+            }
+        }
     }
 
     #[test]

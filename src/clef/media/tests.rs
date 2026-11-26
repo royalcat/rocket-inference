@@ -416,9 +416,10 @@ fn run_gate(model: &ClefModel, ids_env: &str, tight: bool) {
             .unwrap_or_default();
         assert_eq!(media.deepstack_idx, vis, "{id}: visual_pos_idx");
         for k in 0..3 {
+            let want = opt(&npz, &format!("deepstack_L{k}"));
             assert_eq!(
-                media.deepstack[k],
-                opt(&npz, &format!("deepstack_L{k}")),
+                media.deepstack()[k].as_slice(),
+                want.as_slice(),
                 "{id}: deepstack_L{k}"
             );
         }

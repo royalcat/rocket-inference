@@ -214,6 +214,7 @@ impl ClefModel {
         let head = ClefHead::load(dir).context("load joint_head.safetensors")?;
         let opts = ForwardOpts {
             threads: threads.max(1),
+            keep_final_hidden: false,
             ..ForwardOpts::default()
         };
         let pool = rayon::ThreadPoolBuilder::new()

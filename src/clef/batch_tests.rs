@@ -281,6 +281,7 @@ fn opts() -> ForwardOpts {
     ForwardOpts {
         threads: 4,
         release_pages: false,
+        keep_final_hidden: true,
     }
 }
 
@@ -446,13 +447,13 @@ fn media_for(len: usize, seed: u64) -> MediaFeatures {
     }
     let n = 6.min(len.saturating_sub(2));
     let idx: Vec<usize> = (2..2 + n).collect();
-    MediaFeatures {
-        positions: Some(p),
-        splice_rows: r.vec(idx.len() * h, 1.0),
-        deepstack: [r.vec(n * h, 0.5), r.vec(n * h, 0.5), r.vec(n * h, 0.5)],
-        deepstack_idx: idx.clone(),
-        splice_idx: idx,
-    }
+    MediaFeatures::from_rows(
+        Some(p),
+        idx.clone(),
+        r.vec(idx.len() * h, 1.0),
+        idx,
+        [r.vec(n * h, 0.5), r.vec(n * h, 0.5), r.vec(n * h, 0.5)],
+    )
 }
 
 #[test]
@@ -460,22 +461,26 @@ fn media_records_batch_like_singles_and_media_changes_the_result() {
     let m = Arc::new(Mini::new());
     let recs = [record(11, 12), record(12, 20), record(13, 9), record(14, 5)];
     let feats = [None, Some(media_for(20, 5)), Some(media_for(9, 6)), None];
-    let refs: Vec<RecordRef<'_>> = recs
-        .iter()
-        .zip(&feats)
-        .map(|(r, f)| RecordRef {
-            ids: r,
-            media: f.as_ref(),
-            state_end: r.len(),
-        })
-        .collect();
     for (name, bb, exact) in [
         ("emu", emu_backbone(&m, 3), true),
         ("cpu", cpu_backbone(&m), false),
     ] {
+        // A record's features are single-use (the pass frees the rows as it goes),
+        // so each arm gets its own copy.
+        let batch_feats = feats.clone();
+        let refs: Vec<RecordRef<'_>> = recs
+            .iter()
+            .zip(&batch_feats)
+            .map(|(r, f)| RecordRef {
+                ids: r,
+                media: f.as_ref(),
+                state_end: r.len(),
+            })
+            .collect();
         let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
         for (i, r) in refs.iter().enumerate() {
-            let want = bb.forward_media(r.ids, r.media, &opts()).unwrap();
+            let fresh = feats[i].clone();
+            let want = bb.forward_media(r.ids, fresh.as_ref(), &opts()).unwrap();
             let got = fwd.outs[i].as_ref().unwrap();
             if exact {
                 assert_eq!(
@@ -1100,11 +1105,23 @@ fn a_cache_with_media_never_hits_or_captures_and_takes_the_uncached_media_path()
     assert_eq!(plan.prefix, 0);
     assert!(plan.capture.is_none());
     drop(plan);
+    drop(refs);
 
     for (name, mut bb, exact) in [
         ("emu", emu_backbone(&m, 3), true),
         ("cpu", cpu_backbone(&m), false),
     ] {
+        // The pass frees each record's rows, so every arm gets its own copy.
+        let batch_feats = feats.clone();
+        let refs: Vec<RecordRef<'_>> = recs
+            .iter()
+            .zip(&batch_feats)
+            .map(|(r, f)| RecordRef {
+                ids: r,
+                media: f.as_ref(),
+                state_end: r.len(),
+            })
+            .collect();
         bb.set_kv_cache(cache.clone());
         let fwd = bb.forward_batch_media(&refs, &opts(), 0).unwrap();
         assert_eq!(fwd.chunks.len(), 1, "{name}");
@@ -1115,12 +1132,13 @@ fn a_cache_with_media_never_hits_or_captures_and_takes_the_uncached_media_path()
 
         // Compare against a fresh, cache-less backbone running the same media singles.
         for (i, r) in refs.iter().enumerate() {
+            let fresh = feats[i].clone();
             let want = if exact {
                 emu_backbone(&m, 3)
             } else {
                 cpu_backbone(&m)
             }
-            .forward_media(r.ids, r.media, &opts())
+            .forward_media(r.ids, fresh.as_ref(), &opts())
             .unwrap();
             let got = fwd.outs[i].as_ref().unwrap();
             if exact {
@@ -1140,14 +1158,22 @@ fn a_cache_with_media_never_hits_or_captures_and_takes_the_uncached_media_path()
         );
 
         // A single media record with a cache installed falls back to forward_media_tapped.
-        let single = refs[1];
+        // `refs[1]`'s features were consumed by the batch above; each arm needs a fresh
+        // copy (features are single-use).
+        let got_feats = feats[1].clone();
+        let want_feats = feats[1].clone();
+        let single = RecordRef {
+            ids: &recs[1],
+            media: got_feats.as_ref(),
+            state_end: recs[1].len(),
+        };
         let got = bb.forward_record(single, &opts()).unwrap();
         let want = if exact {
             emu_backbone(&m, 3)
         } else {
             cpu_backbone(&m)
         }
-        .forward_media(single.ids, single.media, &opts())
+        .forward_media(single.ids, want_feats.as_ref(), &opts())
         .unwrap();
         assert_eq!(
             bits(&got.final_normed),

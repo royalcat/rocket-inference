@@ -500,6 +500,20 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   frames) 2,135 -> **1,887 MiB**; vectors/ids byte-identical, q8 2,587-token forward
   10.57 -> 9.67 s. The 2,587-token peak is the 1,264 MiB load transient, so it does not
   move on the CPU path (E2 is what lowers that on an NPU build).
+  Follow-up (2026-11-27, log-gemma §25): the load transient itself is gone. The f32 body
+  used to load the token table f32 and `cast(F16)` it, so both lived at the peak;
+  `BodyCastAdapter` casts the body to the model dtype but `embed_tokens.weight` straight
+  to f16, and a GGUF source dequantizes to f16 element-wise
+  (`AnyCheckpoint::load_into_with_f16` + `GgufFile::values_f16`), so no f32 table copy is
+  ever built (`ROCKET_TABLE_F16=0` keeps the old arm; `embed_table_to_f16` is gone). The
+  load peak drops **1,466 -> 1,065 MiB** on GGUF Q8_0 and 1,292 -> 1,231 MiB on
+  safetensors f32 (the native-bf16 shape is unchanged); 2,587-to-8k requests now peak at
+  the same 1,065 MiB, and GGUF Q8 + `--quant q8 --defer-towers --image cat.jpeg` 1,466 ->
+  **1,129 MiB**. `chunked_attention` also returns a one-chunk tensor directly instead of
+  `Tensor::cat`ing it. All embeddings byte-identical. Not done: the tower halves still
+  load-then-pack (-0.6 GiB on the safetensors-f32 first image, -64 MiB on the deployed
+  GGUF Q8 arm after the table fix; needs the fused q|k|v/gate|up groups buffered by the
+  adapter and a path-based installer for their skip fields).
 - **Vision tower round** (2026-10-24, log-gemma §18): the tower now has phase
   timers (`vision_stats`, `encode=` in `gemma embed|bench`, `encode_s` +
   `vision_attn` in serve; `ROCKET_VISION_LOG=1` prints one line per forward and,
@@ -3570,6 +3584,22 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   **1,239 -> 843 MiB**; answers byte-identical. Not done: the DeepStack rows (~100 MB per
   4,096-patch image) live through the whole pass although only layers 0-2 use them;
   freeing them needs `&mut` media features through `forward_batch_media`/`run_batch`.
+  Follow-up (2026-11-27, clef-omni "Peak-memory round" follow-up): `ForwardOpts::
+  keep_final_hidden` (default true; the serving pipeline sets false) drops the per-record
+  `final_hidden` copies in the batch paths (6.6 MiB at 800 rows, 33.5 at the 4,096 cap),
+  and `pin_mmap_threshold()` now runs in `main()` for every command (explicit env still
+  wins), so qwen3/d3 batch runs get the C1 behaviour too (-44 MiB qwen3 f32 2,587 tok,
+  -47 MiB d3 short case, vectors identical). Clef dev host: 800-token text 797 -> **749
+  MiB**, cat.jpeg 843 -> **796 MiB**, answers byte-identical. C (same round): the splice
+  rows and the three DeepStack taps of a record are single-use, so a batch no longer
+  holds every record's ~82 MB through all 48 layers: the buffers sit behind `Mutex`es
+  (`MediaFeatures` stays `Sync` and borrowed by the pass), `splice_once` frees the rows
+  after the input embedding and `inject_deepstack_once(k)` frees tap `k` after layer `k`;
+  `ROCKET_CLEF_KEEP_MEDIA=1` restores the old behaviour for A/Bs, and the features are
+  documented single-use (tests clone per arm). Measured `ROCKET_CLEF_EMU=1` on
+  cat.jpeg, answers byte-identical: 1 image 792 -> **772 MiB**, 4 images 1,086 ->
+  **1,022 MiB** (the peak is in layers 0-2, where the taps are still live, so the win
+  is below the per-image arithmetic and scales with the batch's media count).
 
 - **Step 0 (shard streaming, 2026-11-14)**: `serve`/`decide` for Clef work directly from the
   AutoRound checkpoint (`-hf moeshawky/clef-omni-int8-autoround`, no `:quant` = snapshot

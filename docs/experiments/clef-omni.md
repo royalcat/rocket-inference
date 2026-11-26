@@ -1379,3 +1379,42 @@ shared reference), so it is a separate, contained follow-up.
 **Gates**: `cargo test -p rocket-inference --no-default-features` 378 passed;
 the text and image answers byte-identical to the pre-change binary; the engine's
 batch-vs-single tests (`clef::batch_tests`) cover the ordered accumulate.
+
+### Follow-up (2026-11-27): `final_hidden` opt-out, process-wide pin
+
+- **D, optional `final_hidden`.** `BackboneOut.final_hidden` (the last layer's
+  pre-norm rows) exists for parity/debug callers; the head reads `final_normed`
+  alone. `ForwardOpts::keep_final_hidden` (default `true`) lets the serving
+  pipeline set `false`, and the batch paths then skip the per-record
+  `x[..].to_vec()` copy (6.6 MiB at 800 rows, 33.5 MiB at the 4,096-row cap).
+  The single-record path still moves `x` (free) and returns it when kept.
+- **E, pin everywhere.** `util::mem::pin_mmap_threshold()` moved into `main()`,
+  so every command gets the C1 behaviour (Clef keeps its own call, which also
+  logs); an explicit `MALLOC_MMAP_THRESHOLD_` still wins. Measured elsewhere on
+  the dev host at 2,587 tokens (f32, CPU): qwen3 −44 MiB, d3 one short case
+  −47 MiB; both vectors byte-identical.
+
+| case | before | after | answers |
+|---|---|---|---|
+| long-incident, 800 tok | 796-797 MiB | **749 MiB** | identical |
+| cat.jpeg, 843 tok | 843 MiB | **796 MiB** | identical |
+
+**C, media features are single-use (2026-11-27).** A record's `MediaFeatures`
+held its splice rows (~20 MB for a 2,520-patch image) and the three DeepStack
+taps (~62 MB) through all 48 layers, although the splice happens before layer 0
+and tap `k` is consumed by layer `k`. The pass keeps `&MediaFeatures` (and the
+chunk planner copies `RecordRef`s), so the two buffers moved behind
+`Mutex<Vec<f32>>` / `Mutex<[Vec<f32>; DEEPSTACK_LAYERS]>`: `splice_once` frees
+the rows right after the input embedding and `inject_deepstack_once(k)` frees a
+tap right after it is added. `validate` accepts consumed buffers, `MediaFeatures`
+has a deep manual `Clone` (tests give each arm its own copy), and
+`ROCKET_CLEF_KEEP_MEDIA=1` restores the old keep-everything behaviour for A/Bs.
+The measured win is smaller than the 82 MB/image arithmetic because the peak
+sits in layers 0-2, where the current tap and its successors are still live; it
+scales with the number of media records in the batch, which is the case this was
+for (`ROCKET_CLEF_EMU=1`, AutoRound, cat.jpeg, answers byte-identical):
+
+| batch | keep (`ROCKET_CLEF_KEEP_MEDIA=1`) | single-use | delta |
+|---|---|---|---|
+| 1 image record | 792 MiB | **772 MiB** | −20 MB |
+| 4 image records | 1,086 MiB | **1,022 MiB** | −65 MB |

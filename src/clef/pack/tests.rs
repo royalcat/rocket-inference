@@ -386,6 +386,7 @@ fn the_backbone_on_the_pack_equals_the_backbone_on_the_dequantized_weights() {
     let opts = ForwardOpts {
         threads: 2,
         release_pages: true,
+        keep_final_hidden: true,
     };
     let from_pack = Backbone::open_pack(&out)
         .unwrap()

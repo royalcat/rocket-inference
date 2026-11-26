@@ -24,7 +24,7 @@ use burn_store::{
 };
 use tokenizers::Tokenizer;
 
-use crate::util::gguf::{GgufFile, hf_shape, tensor_data_f32};
+use crate::util::gguf::{GgufFile, hf_shape, tensor_data_f16, tensor_data_f32};
 
 /// Generation/special token ids a checkpoint declares.
 #[allow(dead_code)] // consumed by the chat families as they are wired to the trait
@@ -75,6 +75,22 @@ impl AnyCheckpoint {
         adapter: Box<dyn ModuleAdapter>,
     ) -> Result<ApplyResult> {
         let tensors = self.pack_tensors()?;
+        Ok(model.apply(tensors, None, Some(adapter), false))
+    }
+
+    /// Like [`AnyCheckpoint::load_into_with`], but a GGUF source hands every key
+    /// matched by `is_f16` to the store as f16 (dequantized element-wise, no f32
+    /// tensor). Safetensors keep their stored dtype; the adapter's cast applies.
+    pub fn load_into_with_f16<M: ModuleSnapshot>(
+        &mut self,
+        model: &mut M,
+        adapter: Box<dyn ModuleAdapter>,
+        is_f16: &dyn Fn(&str) -> bool,
+    ) -> Result<ApplyResult> {
+        let tensors = match self {
+            Self::Gguf(c) => c.pack_tensors_f16(is_f16)?,
+            Self::Safetensors(c) => c.pack_tensors()?,
+        };
         Ok(model.apply(tensors, None, Some(adapter), false))
     }
 }
@@ -472,6 +488,16 @@ impl GgufCheckpoint {
 
     /// All tensors as burn-store entries for a custom adapter chain.
     pub fn pack_tensors(&mut self) -> Result<Vec<burn_store::burn_pack::Tensor>> {
+        self.pack_tensors_f16(&|_| false)
+    }
+
+    /// Like [`GgufCheckpoint::pack_tensors`], but keys matched by `is_f16` are
+    /// dequantized straight to f16 (no f32 copy is ever built). The mmproj tower
+    /// tensors keep the f32 path: their shape fixes (`per_dim_scale`) need it.
+    pub fn pack_tensors_f16(
+        &mut self,
+        is_f16: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<burn_store::burn_pack::Tensor>> {
         let mut tensors = Vec::with_capacity(self.map.len());
         for (hf, gguf_name) in &self.map {
             let Some((gdims, _)) = self.file.shape_and_kind(gguf_name)? else {
@@ -483,11 +509,23 @@ impl GgufCheckpoint {
             let mmproj = self.mmproj;
             let gguf_name = gguf_name.clone();
             let f = self.file.clone();
+            let f16 = !mmproj && is_f16(&name);
             let provider = move || -> Result<TensorData, PackError> {
                 let (gdims, _) = f
                     .shape_and_kind(&gguf_name)
                     .map_err(|e| PackError::ValidationError(format!("{e:#}")))?
                     .ok_or_else(|| PackError::ValidationError(format!("missing {gguf_name}")))?;
+                if f16 {
+                    let values = f
+                        .values_f16(&gguf_name)
+                        .map_err(|e| PackError::ValidationError(format!("{e:#}")))?
+                        .ok_or_else(|| {
+                            PackError::ValidationError(format!("missing {gguf_name}"))
+                        })?;
+                    let dims = final_dims(false, &hf_key, &gdims);
+                    return tensor_data_f16(values, &dims)
+                        .map_err(|e| PackError::ValidationError(format!("{e:#}")));
+                }
                 let values = f
                     .values_f32(&gguf_name)
                     .map_err(|e| PackError::ValidationError(format!("{e:#}")))?
@@ -497,7 +535,8 @@ impl GgufCheckpoint {
                 tensor_data_f32(values, &hf_dims)
                     .map_err(|e| PackError::ValidationError(format!("{e:#}")))
             };
-            tensors.push(bridge::deferred(name, DType::F32, shape, None, provider));
+            let dtype = if f16 { DType::F16 } else { DType::F32 };
+            tensors.push(bridge::deferred(name, dtype, shape, None, provider));
         }
         Ok(tensors)
     }
