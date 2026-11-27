@@ -137,6 +137,7 @@ pub fn load_decision_model(
         (None, true) => println!("decision: vision tower deferred to the first media request"),
         (None, false) => println!("decision: text-only package, no vision tower"),
     }
+    let vision_last_used = vision.as_ref().map(|_| std::time::Instant::now());
     Ok(DecisionModel {
         backbone,
         readout,
@@ -146,6 +147,7 @@ pub fn load_decision_model(
         model_dir: model_dir.to_path_buf(),
         defer_towers,
         vision_declared,
+        vision_last_used,
         image_token_id,
         video_token_id,
     })

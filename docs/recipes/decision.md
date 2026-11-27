@@ -67,6 +67,7 @@ paths here. Use `--request '<json>'` for a single case.
 |---|---|---|
 | Exact token table | `--embed-f16` | +211 MiB (lite), +424 MiB (nano) |
 | Tower loaded at startup | `--no-defer-towers` | +196 MiB RAM, no first-media delay |
+| Release the tower when idle | `--unload-idle 300` (default; `0` keeps it) | the next media request reloads it |
 | Smaller NPU buffers | `--npu-dtype int8 --int8-group 512` | 474 MiB instead of 966 MiB, but +6.5 % wall, +18 % CPU and text error 3.4e-2 (over the bar); not recommended |
 | CPU only | `--device cpu` | f32 compute, about 1.3 GiB, 265 s instead of 147 s for the 5-question case |
 | Longer prompts | `--max-tokens 32768` | the default on the CLI; the board recipe uses 8192 to bound the RoPE table |

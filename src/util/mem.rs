@@ -122,6 +122,19 @@ pub fn trim_npu_scratch() {
     burn_rocket::trim_scratch();
 }
 
+/// Resident NPU weight bytes (`0` without the `npu` feature or before
+/// `burn_rocket::init`). The idle unload logs the drop it causes.
+pub fn npu_weight_bytes() -> usize {
+    #[cfg(feature = "npu")]
+    {
+        burn_rocket::mem_stats().map_or(0, |s| s.weights_bytes)
+    }
+    #[cfg(not(feature = "npu"))]
+    {
+        0
+    }
+}
+
 /// Drop cached NPU scratch (matmul + attention) until at most `mib` MiB stay
 /// resident. A no-op without the `npu` feature.
 pub fn trim_npu_scratch_to(mib: usize) {

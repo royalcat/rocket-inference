@@ -274,6 +274,42 @@ pub fn register_npu_weight_id(param: burn::module::ParamId, id: burn_rocket::Wei
         .insert(param.val(), id);
 }
 
+/// Release every resident NPU weight owned by `module` (a lazily loaded tower
+/// being unloaded): every per-linear registry entry keyed by its `ParamId`s is
+/// removed and the engine BOs are dropped.
+///
+/// Fused `pack2`/`pack3` handles are stored on the module, not as `Param`s, so
+/// the owner takes them first (see `VisionTower::take_npu_weights`). Returns the
+/// number of weights released.
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+pub fn release_module_npu_weights<M: burn::module::Module>(module: &M) -> usize {
+    struct ParamIds(Vec<u64>);
+    impl burn::module::ModuleVisitor for ParamIds {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.0.push(param.id.val());
+        }
+    }
+    let mut ids = ParamIds(Vec::new());
+    module.visit(&mut ids);
+    let mut releases = Vec::new();
+    {
+        let mut guard = NPU_WEIGHTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(map) = guard.as_mut() {
+            for param in ids.0 {
+                if let Some(id) = map.remove(&param) {
+                    releases.push(id);
+                }
+            }
+        }
+    }
+    for id in &releases {
+        burn_rocket::release_weight(*id);
+    }
+    releases.len()
+}
+
 /// The tied LM head packed as a resident per-channel int8 NPU weight (QAT
 /// checkpoints under `--npu-dtype int8`); `logits` uses it instead of the dense
 /// head tensor.

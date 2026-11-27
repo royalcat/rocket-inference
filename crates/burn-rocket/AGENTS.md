@@ -40,8 +40,11 @@ Moved here verbatim from the old `README.md` on 2026-11-17 (headings demoted one
   ```
 
   `pack`/`pack2`/`pack3` consume f32/f16 weights and keep fp16 resident copies in NPU
-  memory for the process lifetime (`WeightId` handles), and bf16 weights pack the same
-  way via an exact bf16->f16 conversion. Fused packs
+  memory (`WeightId` handles, valid until `burn_rocket::release_weight`; the server
+  uses that to unload idle deferred towers, otherwise they live for the process
+  lifetime), and bf16 weights pack the same way via an exact bf16->f16 conversion.
+  `release_weight` is unsafe to call while any caller still holds the id (its BOs are
+  freed). Fused packs
   concatenate several weights that share one input along N, so one matmul produces all
   their outputs (the example packs q|k|v and gate|up that way). Matmuls are chunked
   above `ROCKET_MATMUL_CHUNK_M` rows (env, default 8192, `0` disables) to bound the

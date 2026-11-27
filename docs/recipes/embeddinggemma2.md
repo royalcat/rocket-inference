@@ -42,6 +42,7 @@ line and any `hint:` lines before it loads.
 |---|---|---|
 | Fastest text | `--dtype f32` | 13.3 s instead of 15.2 s; 1.3 GiB instead of 0.7 GiB |
 | No first-request delay | `--no-defer-towers` | about 1.3 GiB more RAM and about 10 s more startup |
+| Release media towers when idle | `--unload-idle 300` (default; `0` keeps them) | a later media request pays the tower load again |
 | Lowest memory on long inputs | `ROCKET_MATMUL_CHUNK_M=1024` | 8k text peak 1.4 → 0.8 GiB of NPU buffers, wall unchanged |
 | Even smaller attention scratch | `--attn-chunk 256` | slightly more dispatch overhead |
 | Less NPU buffer memory | `--npu-threads 3` | −131 MiB, +12 % wall at 8k tokens |

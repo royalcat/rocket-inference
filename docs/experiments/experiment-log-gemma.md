@@ -2654,3 +2654,57 @@ ignored; `cargo fmt --all -- --check`; host and aarch64 `npu` clippy; embeddings
 byte-identical to the pre-change binary on GGUF Q8_0 (f32 and `--quant q8`),
 safetensors (f32 and bf16), and the cat image; qwen3 f32 2,587-token vector
 byte-identical with the pin.
+
+## 26. Idle unload of deferred towers (2026-11-27)
+
+`--defer-towers` halves used to stay resident for the process lifetime: a
+text-only service that answered one image request kept the vision tower (and its
+packed NPU weights) forever. `serve` now accepts `--unload-idle <secs>`
+(default **300**, `0` disables; env `ROCKET_UNLOAD_IDLE`) and drops a half that
+has not been used for that long; the next request of that modality reloads it.
+
+The unloader is a dedicated `idle-unload` thread. It **tries** the model lock, so
+a running forward makes it skip the tick instead of queueing behind it; when it
+gets the lock it drops the idle halves, trims the scratch and heap, and logs
+`towers: unloaded ... after idle (...)`. The same timer covers the d3 deferred
+vision tower (`decision: unloaded vision tower after ...`) and the Clef
+vision/audio towers (`clef: unloaded tower weights after idle ...`; Clef's
+existing `ROCKET_CLEF_TOWER_RELEASE=1` remains the immediate-release A/B switch).
+Eager towers (`--no-defer-towers`) are never unloaded.
+
+The emb2 vision half's resident NPU weights are really freed:
+`burn_rocket::release_weight(WeightId)` drops the engine entry (the id is invalid
+afterwards), `gemma::layers::release_module_npu_weights` removes the tower's
+`ParamId`→`WeightId` registry entries, and `VisionTower::take_npu_weights`
+collects the fused `pack2`/`pack3` handles that are not `Param`s. Other families
+drop host modules only (Clef's tower owns a `RocketCtx`, whose drop frees its
+BOs).
+
+Dev host (release, GGUF Q8_0, `--device cpu --defer-towers --unload-idle 2`,
+`data/cat.jpeg`, 2394 patches):
+
+| step | RssAnon | wall |
+|---|---|---|
+| after the first image request (tower loaded) | 1494 MiB | 9.2 s |
+| after the idle unload (2 s timeout) | **893 MiB** | — |
+| second image request (reload + forward) | 1507 MiB at the tower load | 9.1 s, reload 0.73 s |
+
+The two image embeddings are **bit-identical** (max |d| 0.0); a text request
+between them did not reload the tower (the `towers: loaded` count stayed at two).
+
+Clef (`ROCKET_CLEF_EMU=1`, AutoRound shards, `--unload-idle 2`, `data/clef-tiny.png`
+through `/v1/systemone`): the 21.3 s first record opened the vision tower
+(`clef: vision tower opened ...`), the reaper dropped it 2 s after the request
+returned (`clef: unloaded tower weights after idle (vision=true, ...)`), and the
+second record reopened it and produced a byte-identical answer (21.3 s; the
+238-token prompt). The idle window is stamped at the end of the tower's work,
+not at its open (a long thinker pass must not look like tower idleness).
+
+**Gates**: `cargo test -p rocket-inference --no-default-features` 383 passed / 26
+ignored (new: `TowerUse` expiry, the d3 load -> unload -> pending -> reload
+fixture, `LazySlot` expiry and the `--unload-idle`/env resolver);
+`cargo fmt --all -- --check`; host and aarch64 `npu` clippy. **Not run on the
+board**: the NPU release path (the 65 resident vision weights, 0.28 GiB) is
+compile-checked on the aarch64 `npu` target; verify it there with
+`ROCKET_MEM_LOG=1` (the `weights` bytes must drop on unload and come back on the
+reload).

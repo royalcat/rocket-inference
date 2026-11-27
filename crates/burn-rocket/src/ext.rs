@@ -37,8 +37,9 @@ use crate::{
 type FlexTensor = FloatTensor<Flex>;
 
 /// Handle to a weight resident in NPU memory, returned by [`pack`], [`pack2`]
-/// or [`pack3`]. Weights are never released; their ids are valid for the
-/// process lifetime (bench/serve load one model).
+/// or [`pack3`]. An id is valid until [`release_weight`] drops it; the process
+/// lifetime is the default because bench/serve load one model, but a lazy part
+/// (a deferred tower) can be unloaded and loaded again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WeightId(u64);
 
@@ -1431,6 +1432,22 @@ impl WeightId {
     /// checkpoint's SRQ rounding around it.
     pub fn is_qat(self) -> bool {
         with_engine(|e| e.qat_weights.contains_key(&self.0))
+    }
+}
+
+/// Release a resident weight and its NPU BOs (or host copy).
+///
+/// The handle becomes invalid: the caller must have dropped the module that
+/// owned it and must not pass the id to [`matmul`] afterwards. The server's
+/// idle unload of a deferred tower is the one caller (weights packed after
+/// startup), so an id is otherwise valid for the process lifetime.
+pub fn release_weight(id: WeightId) {
+    let mut guard = engine();
+    if let Some(e) = guard.as_mut() {
+        let _ = e.weights.remove(&id.0);
+        let _ = e.bf16_weights.remove(&id.0);
+        let _ = e.i8_weights.remove(&id.0);
+        let _ = e.qat_weights.remove(&id.0);
     }
 }
 

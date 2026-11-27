@@ -50,6 +50,7 @@ has not been run end to end on the board.
 | The f16 path on a QAT checkpoint | `--dtype f16` | 4.7 GiB peak RAM text-only, 5.2 tok/s decode on the dev host |
 | Everything on the CPU | `--device cpu` | no NPU; slow |
 | Towers loaded at startup | `--no-defer-towers` | about 1.9 GiB more RAM, no first-request delay |
+| Release the towers when idle | `--unload-idle 300` (default; `0` keeps them) | a later media request pays the tower load again |
 | Lowest RAM on the CPU | `--device cpu --quant q8` | 3.7 GiB but 0.09 tok/s |
 | Fewer NPU workers | `--npu-threads 3` (already the QAT default) | more workers only contend for the 3 cores |
 | Bit-exact f32 parity | `--device cpu --dtype f32` | 12.5 GiB; dev host only |

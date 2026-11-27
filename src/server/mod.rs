@@ -22,7 +22,7 @@ mod systemone;
 pub(crate) mod telemetry;
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::util::http::lock_or_recover;
 
@@ -62,6 +62,9 @@ pub struct Settings {
     pub temperature: f32,
     /// Clef `/v1/systemone` batching (ignored by the other families).
     pub batch: BatchSettings,
+    /// `--unload-idle`: drop a deferred tower half after this long without a
+    /// request that uses it (`0` keeps it resident for the process lifetime).
+    pub idle_unload: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +139,64 @@ impl AppState {
     }
 }
 
+/// The `--unload-idle` worker: drops deferred towers that have been idle for
+/// the timeout.
+///
+/// A dedicated thread (like the Clef batcher). It *tries* the model lock: a
+/// running request holds it, so an idle tick is skipped instead of queueing
+/// behind a long forward.
+struct IdleUnloader {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IdleUnloader {
+    fn start(engine: Arc<Mutex<Engine>>, timeout: Duration) -> Option<Self> {
+        if timeout.is_zero() {
+            return None;
+        }
+        // Wake often enough to honour a short timeout; the default 300 s caps at
+        // 30 s, so an idle process wakes twice a minute at most.
+        let tick = (timeout / 4).clamp(Duration::from_secs(1), Duration::from_secs(30));
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
+            .name("idle-unload".into())
+            .spawn(move || {
+                loop {
+                    match rx.recv_timeout(tick) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    let mut engine = match engine.try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::WouldBlock) => continue,
+                        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    };
+                    if engine.unload_idle(timeout) {
+                        // The drop freed host pages and NPU BOs: give the heap
+                        // back and print the scratch line under `ROCKET_MEM_LOG`.
+                        crate::util::trim_after_request();
+                        crate::util::log_npu_mem();
+                    }
+                }
+            })
+            .expect("spawn the idle unloader");
+        Some(Self {
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for IdleUnloader {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Serve one loaded model on `addr` until the process is stopped.
 pub fn serve(addr: &str, engine: Engine, settings: Settings) -> Result<()> {
     // Installs the log subscriber; with `OTEL_SDK_ENABLED=true` it also builds
@@ -157,6 +218,9 @@ pub fn serve(addr: &str, engine: Engine, settings: Settings) -> Result<()> {
         _ => None,
     };
     let inner = Arc::new(Mutex::new(engine));
+    // `--unload-idle`: drop deferred towers that stay unused (`0` disables it).
+    // The guard stops and joins the worker when `serve` returns.
+    let _idle_unloader = IdleUnloader::start(inner.clone(), settings.idle_unload);
     let clef = clef_tokenizer.map(|(tokenizer, images)| {
         Arc::new(clef_batch::ClefFront::start(
             inner.clone(),

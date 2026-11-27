@@ -124,6 +124,9 @@ pub struct DecisionModel {
     /// `config.json` declares a `vision_config`, i.e. the package *is*
     /// image-capable whether or not the tower is loaded yet (`has_vision`).
     pub vision_declared: bool,
+    /// When the deferred tower was last loaded or used (`--unload-idle`). Only
+    /// meaningful under `--defer-towers`: an eager tower is never unloaded.
+    pub(crate) vision_last_used: Option<Instant>,
     /// `config.json` `image_token_id`: the id one `<|image_pad|>` expands from.
     pub image_token_id: u32,
     /// `config.json` `video_token_id`: the id of one `<|video_pad|>`.
@@ -313,7 +316,42 @@ impl DecisionModel {
             weight_dtype
         );
         self.vision = Some(tower);
+        self.vision_last_used = Some(Instant::now());
         Ok(())
+    }
+
+    /// Drop the deferred vision tower after `timeout` without a media request
+    /// (`--unload-idle`); returns whether it was dropped.
+    ///
+    /// Only a deferred tower unloads: an eager one (`--no-defer-towers`) stays
+    /// for the process lifetime. [`DecisionModel::towers_pending`] then reads
+    /// `true` again, so the next media request reloads it via
+    /// [`DecisionModel::ensure_vision`].
+    pub fn unload_idle_vision(&mut self, timeout: std::time::Duration) -> bool {
+        if !self.defer_towers || self.vision.is_none() {
+            return false;
+        }
+        let Some(last) = self.vision_last_used else {
+            return false;
+        };
+        let idle = last.elapsed();
+        if idle < timeout {
+            return false;
+        }
+        let dropped = self.vision.take().is_some();
+        if dropped {
+            self.vision_last_used = None;
+            crate::util::trim_heap();
+            println!(
+                "decision: unloaded vision tower after {:.0}s idle",
+                idle.as_secs_f64()
+            );
+            tracing::info!(
+                idle_s = idle.as_secs_f64(),
+                "decision vision tower unloaded (idle)"
+            );
+        }
+        dropped
     }
 
     /// Preprocess and encode the request's images and videos once.
@@ -444,6 +482,9 @@ impl DecisionModel {
                 features,
             });
         }
+        // The tower work is done: the idle window starts here, not at the
+        // ensure_vision() load (a large image must not look idle already).
+        self.vision_last_used = Some(Instant::now());
         Ok((prepared_images, prepared_videos))
     }
 
@@ -1413,6 +1454,7 @@ mod tests {
             model_dir: dir.to_path_buf(),
             defer_towers: true,
             vision_declared,
+            vision_last_used: None,
             image_token_id: id("image_token_id"),
             video_token_id: id("video_token_id"),
         })
@@ -1459,6 +1501,29 @@ mod tests {
             model.has_vision(),
             "a loaded tower still reports vision after the load"
         );
+
+        // The idle unload (`--unload-idle`, `0` here so the fresh stamp
+        // expires) drops the deferred tower; it is pending again and the next
+        // media request reloads it.
+        assert!(model.unload_idle_vision(std::time::Duration::ZERO));
+        assert!(model.vision.is_none());
+        assert!(model.towers_pending());
+        assert!(model.has_vision(), "a deferred tower still accepts media");
+        model.ensure_vision().unwrap();
+        assert!(model.vision.is_some());
+        assert!(!model.towers_pending());
+        // The reloaded tower can be dropped again; the eager path below is what
+        // must never unload.
+        assert!(model.unload_idle_vision(std::time::Duration::ZERO));
+        model.ensure_vision().unwrap();
+
+        // An eager tower (`--no-defer-towers`) stays resident: only a deferred
+        // one is an idle-unload candidate.
+        let mut eager = deferred_model(dir, true).unwrap();
+        eager.ensure_vision().unwrap();
+        eager.defer_towers = false;
+        assert!(!eager.unload_idle_vision(std::time::Duration::ZERO));
+        assert!(eager.vision.is_some());
     }
 
     /// A text-only package has nothing to defer: `has_vision` stays `false` and a

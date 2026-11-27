@@ -577,6 +577,24 @@ impl VisionTowers {
         bytes += b;
         (weights, bytes)
     }
+
+    /// Release the resident NPU weights a `--npu` pack installed for this half
+    /// (the module is about to be dropped by an idle unload). A no-op when the
+    /// half was not packed.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn release_npu_weights(&mut self) {
+        let mut fused = Vec::new();
+        self.vision_tower.take_npu_weights(&mut fused);
+        for id in fused {
+            burn_rocket::release_weight(id);
+        }
+        crate::gemma::layers::release_module_npu_weights(&self.vision_tower);
+        crate::gemma::layers::release_module_npu_weights(&self.embed_vision);
+    }
+
+    /// CPU builds pack no weights: dropping the module is the whole unload.
+    #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
+    pub fn release_npu_weights(&mut self) {}
 }
 
 /// The audio half of the multimodal set (`audio_tower.*`, `embed_audio.*`): the
@@ -643,6 +661,26 @@ impl Emb2Model {
 
     pub fn set_audio_towers(&mut self, towers: AudioTowers) {
         self.audio_towers = Some(towers);
+    }
+
+    /// Drop the loaded tower halves `which` names and return what was dropped.
+    ///
+    /// The server's idle unload (`--unload-idle`) uses this: a deferred half
+    /// that has not been used for the timeout is dropped (its resident NPU
+    /// weights are released first), and the next media request loads it again
+    /// through `load_towers`. Halves that are not loaded are skipped.
+    pub fn unload_towers(&mut self, which: crate::gemma::TowerSet) -> crate::gemma::TowerSet {
+        let mut dropped = crate::gemma::TowerSet::NONE;
+        if which.vision
+            && let Some(mut part) = self.vision_towers.take()
+        {
+            part.release_npu_weights();
+            dropped.vision = true;
+        }
+        if which.audio && self.audio_towers.take().is_some() {
+            dropped.audio = true;
+        }
+        dropped
     }
 
     pub fn vision_towers(&self) -> &VisionTowers {

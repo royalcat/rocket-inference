@@ -1086,6 +1086,21 @@ impl GenRoot {
         self.model.audio_towers = Some(towers);
     }
 
+    /// Drop the loaded tower halves `which` names and return what was dropped
+    /// (the server's idle unload, `--unload-idle`). This family's towers stay
+    /// CPU-resident, so dropping the module releases everything; the next media
+    /// request loads the half again through `load_towers`.
+    pub fn unload_towers(&mut self, which: crate::gemma::TowerSet) -> crate::gemma::TowerSet {
+        let mut dropped = crate::gemma::TowerSet::NONE;
+        if which.vision && self.model.vision_towers.take().is_some() {
+            dropped.vision = true;
+        }
+        if which.audio && self.model.audio_towers.take().is_some() {
+            dropped.audio = true;
+        }
+        dropped
+    }
+
     pub fn vision_towers(&self) -> &VisionTowers {
         self.model
             .vision_towers

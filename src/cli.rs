@@ -105,6 +105,12 @@ server:
                                cold pass; bounds expert output memory). The
                                batcher groups by --batch-max records; the model's
                                cache-aware chunker enforces this row cap
+  --unload-idle <secs>         drop a deferred (lazily loaded) tower after this
+                               long without a request that uses it; the next
+                               request of that modality loads it again (default
+                               300, 0 = keep it resident; also ROCKET_UNLOAD_IDLE).
+                               Applies to embeddinggemma, gemma4, decision and
+                               clef (the families with lazy tower halves)
 
 placement:
   --device / --text-device / --text-attn-device / --vision-device /

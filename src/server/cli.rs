@@ -2,6 +2,7 @@
 //! endpoint compatible with it.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokenizers::Tokenizer;
@@ -39,6 +40,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
         batch_window_ms,
         batch_max,
         batch_max_tokens,
+        idle_unload,
     } = args;
     let load = resolve(load)?;
     validate(
@@ -162,6 +164,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                     video_fps: video_fps.unwrap_or(1.0),
                     video_max_frames: video_max_frames.unwrap_or(32),
                     prompts: inputs::task_prompts(&model_dir),
+                    tower_use: Default::default(),
                 })),
                 Capabilities {
                     embeddings: true,
@@ -259,6 +262,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                     attn_chunk: load.attn_chunk,
                     image_soft_tokens,
                     video_soft_tokens,
+                    tower_use: Default::default(),
                 })),
                 Capabilities {
                     embeddings: false,
@@ -348,6 +352,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
         max_new_tokens,
         temperature,
         batch,
+        idle_unload: Duration::from_secs(idle_unload),
     };
     super::serve(
         &format!("0.0.0.0:{}", port.unwrap_or(8383)),
@@ -385,6 +390,8 @@ struct Args {
     batch_window_ms: Option<u64>,
     batch_max: Option<usize>,
     batch_max_tokens: Option<usize>,
+    /// `--unload-idle` seconds (`0` = keep deferred towers resident).
+    idle_unload: u64,
 }
 
 impl Args {
@@ -433,6 +440,11 @@ impl Args {
             }
             args.batch_max_tokens = Some(v);
         }
+        // Deferred (lazily loaded) towers idle longer than this are dropped;
+        // the next request of that modality loads the half again. `0` keeps
+        // them resident (the pre-unload behaviour).
+        let env = std::env::var("ROCKET_UNLOAD_IDLE").ok();
+        args.idle_unload = unload_idle_secs(f.take_parsed::<u64>("--unload-idle")?, env.as_deref());
         f.finish("serve")?;
         Ok(args)
     }
@@ -473,4 +485,29 @@ fn validate(
         bail!("--delta-chunk only applies to the intent model");
     }
     Ok(())
+}
+
+/// Deferred-tower idle timeout in seconds: the flag, else `ROCKET_UNLOAD_IDLE`,
+/// else 5 minutes. A `0` from either source disables the unload.
+fn unload_idle_secs(flag: Option<u64>, env: Option<&str>) -> u64 {
+    flag.or_else(|| env.and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(300)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unload_idle_secs;
+
+    #[test]
+    fn the_idle_unload_defaults_to_five_minutes_and_zero_disables_it() {
+        assert_eq!(unload_idle_secs(None, None), 300);
+        assert_eq!(unload_idle_secs(Some(7), None), 7);
+        assert_eq!(unload_idle_secs(Some(0), None), 0);
+        // The env fallback only applies when the flag is absent; an explicit
+        // flag wins, and a malformed value falls back to the default.
+        assert_eq!(unload_idle_secs(None, Some("42")), 42);
+        assert_eq!(unload_idle_secs(Some(7), Some("42")), 7);
+        assert_eq!(unload_idle_secs(None, Some("nope")), 300);
+        assert_eq!(unload_idle_secs(None, Some("0")), 0);
+    }
 }

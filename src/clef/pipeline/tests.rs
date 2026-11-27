@@ -690,3 +690,28 @@ fn the_kv_cache_fingerprint_tracks_config_index_and_shard_sizes() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_lazy_tower_slot_drops_only_after_the_timeout_and_refreshes_on_use() {
+    let mut slot: LazySlot<u8> = LazySlot::default();
+    assert!(
+        slot.get().is_none(),
+        "an unopened slot is never idle-dropped"
+    );
+    slot.install(Arc::new(7));
+    assert_eq!(*slot.get().unwrap(), 7);
+
+    // A zero timeout expires a slot that has been installed/used; the next
+    // request opens it again (the tests exercise the slot, not a real tower).
+    assert!(slot.take_if_idle(Duration::ZERO).is_some());
+    assert!(slot.get().is_none());
+    assert!(slot.take_if_idle(Duration::ZERO).is_none());
+
+    // A long timeout keeps it, and the explicit release (the
+    // ROCKET_CLEF_TOWER_RELEASE path) still takes it.
+    slot.install(Arc::new(9));
+    assert!(slot.take_if_idle(Duration::from_secs(3600)).is_none());
+    assert_eq!(*slot.get().unwrap(), 9);
+    assert!(slot.take().is_some());
+    assert!(slot.get().is_none());
+}

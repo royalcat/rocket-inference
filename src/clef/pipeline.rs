@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
 /// The thinker engine actually built (`ROCKET_CLEF_EMU=1` turns any placement into `Emu`).
@@ -36,6 +37,56 @@ pub enum ClefDevice {
     Npu,
 }
 
+/// A lazily opened tower with the stamp of its last use (`--unload-idle`).
+struct LazySlot<T> {
+    tower: Option<Arc<T>>,
+    last_used: Option<Instant>,
+}
+
+impl<T> Default for LazySlot<T> {
+    fn default() -> Self {
+        Self {
+            tower: None,
+            last_used: None,
+        }
+    }
+}
+
+impl<T> LazySlot<T> {
+    /// The resident tower, refreshing its last-use stamp.
+    fn get(&mut self) -> Option<Arc<T>> {
+        let tower = self.tower.as_ref()?;
+        self.last_used = Some(Instant::now());
+        Some(tower.clone())
+    }
+
+    /// Install a freshly opened tower (the caller's load counts as a use).
+    fn install(&mut self, tower: Arc<T>) {
+        self.tower = Some(tower);
+        self.last_used = Some(Instant::now());
+    }
+
+    /// Refresh the stamp after a long request actually used the tower (the
+    /// idle window counts from the end of the use, not its start).
+    fn touch(&mut self) {
+        if self.tower.is_some() {
+            self.last_used = Some(Instant::now());
+        }
+    }
+
+    /// Drop the tower regardless of idleness (`ROCKET_CLEF_TOWER_RELEASE`).
+    fn take(&mut self) -> Option<Arc<T>> {
+        self.last_used = None;
+        self.tower.take()
+    }
+
+    /// Drop the tower when it has been idle for at least `timeout`.
+    fn take_if_idle(&mut self, timeout: Duration) -> Option<Arc<T>> {
+        let idle = self.tower.is_some() && self.last_used.is_some_and(|t| t.elapsed() >= timeout);
+        if idle { self.take() } else { None }
+    }
+}
+
 pub struct ClefModel {
     pub backbone: Backbone,
     pub head: ClefHead,
@@ -47,12 +98,12 @@ pub struct ClefModel {
     dir: PathBuf,
     tower_device: TowerDevice,
     /// The vision tower, opened by the first request with images.
-    vision: Mutex<Option<Arc<VisionTower>>>,
+    vision: Mutex<LazySlot<VisionTower>>,
     /// The directory holds `thinker.visual.*` tensors (a clef-pack does not).
     images_supported: bool,
     /// The audio tower, opened by the first request with audio (or a soundtrack in use);
     /// lazy and independent of the vision tower.
-    audio: Mutex<Option<Arc<AudioTower>>>,
+    audio: Mutex<LazySlot<AudioTower>>,
     /// The directory holds `thinker.audio_tower.*` tensors (a clef-pack does not).
     audio_supported: bool,
     /// `ROCKET_CLEF_TOWER_RELEASE=1`: drop a tower's resident NPU weights (BOs) after
@@ -233,9 +284,9 @@ impl ClefModel {
             pool,
             dir: dir.to_path_buf(),
             tower_device,
-            vision: Mutex::new(None),
+            vision: Mutex::new(LazySlot::default()),
             images_supported: VisionTower::available(dir),
-            audio: Mutex::new(None),
+            audio: Mutex::new(LazySlot::default()),
             audio_supported: AudioTower::available(dir),
             tower_release: tower_release_from_env(),
             engine_kind: kind,
@@ -348,12 +399,43 @@ impl ClefModel {
         }
     }
 
+    /// Drop the towers that have not been used for `timeout` (`--unload-idle`),
+    /// returning whether anything was dropped. The next request of a dropped
+    /// modality reopens it, exactly like [`ClefModel::release_towers`].
+    pub fn unload_idle_towers(&self, timeout: Duration) -> bool {
+        let vision = self
+            .vision
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if_idle(timeout);
+        let audio = self
+            .audio
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if_idle(timeout);
+        if vision.is_none() && audio.is_none() {
+            return false;
+        }
+        crate::util::mem::trim_heap();
+        tracing::info!(
+            vision = vision.is_some(),
+            audio = audio.is_some(),
+            "clef towers unloaded (idle)"
+        );
+        eprintln!(
+            "clef: unloaded tower weights after idle (vision={}, audio={}; the next request reopens them)",
+            vision.is_some(),
+            audio.is_some()
+        );
+        true
+    }
+
     /// The audio tower, opened on first use (shards indexed, and on the NPU every linear
     /// packed as a resident fp16 weight: ~1.2 GiB of BOs).
     fn audio_tower(&self) -> Result<Arc<AudioTower>> {
         let mut slot = self.audio.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = &*slot {
-            return Ok(t.clone());
+        if let Some(t) = slot.get() {
+            return Ok(t);
         }
         anyhow::ensure!(
             self.audio_supported,
@@ -376,7 +458,7 @@ impl ClefModel {
             "clef tower loaded (lazy, first use)"
         );
         let tower = Arc::new(tower);
-        *slot = Some(tower.clone());
+        slot.install(tower.clone());
         Ok(tower)
     }
 
@@ -384,8 +466,8 @@ impl ClefModel {
     /// packed as a resident fp16 weight: ~1 GiB of BOs).
     fn vision_tower(&self) -> Result<Arc<VisionTower>> {
         let mut slot = self.vision.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = &*slot {
-            return Ok(t.clone());
+        if let Some(t) = slot.get() {
+            return Ok(t);
         }
         anyhow::ensure!(
             self.images_supported,
@@ -408,7 +490,7 @@ impl ClefModel {
             "clef tower loaded (lazy, first use)"
         );
         let tower = Arc::new(tower);
-        *slot = Some(tower.clone());
+        slot.install(tower.clone());
         Ok(tower)
     }
 
@@ -464,6 +546,12 @@ impl ClefModel {
                 }
             }
             tower.trim(crate::util::mem::keep_scratch_mib() * 1024 * 1024);
+            // The idle window starts when the tower's work ended, not when it
+            // was opened: a 30 s tower forward must not look idle already.
+            self.vision
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .touch();
         }
         if let Some(mel) = &media.audio {
             let tower = self.audio_tower()?;
@@ -491,6 +579,7 @@ impl ClefModel {
                 }
             }
             tower.trim(crate::util::mem::keep_scratch_mib() * 1024 * 1024);
+            self.audio.lock().unwrap_or_else(|p| p.into_inner()).touch();
         }
         let positions = rope_index(&enc.input_ids, &media.layout)?;
         MediaFeatures::assemble(

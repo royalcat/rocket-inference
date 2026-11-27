@@ -2,6 +2,7 @@
 //! points the HTTP handlers call (one resident model per process).
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::http::StatusCode;
@@ -163,6 +164,66 @@ pub struct EmbedResult {
     pub cache_write_mib: f64,
 }
 
+/// When each deferred multimodal tower half was last loaded or used.
+///
+/// `--unload-idle` drops a half that has been idle for the timeout; a text-only
+/// request never refreshes it. Eager halves (`--no-defer-towers`) are never
+/// recorded here, so they stay resident.
+#[derive(Debug, Default)]
+pub(crate) struct TowerUse {
+    vision: Option<Instant>,
+    audio: Option<Instant>,
+}
+
+impl TowerUse {
+    fn mark(&mut self, which: crate::gemma::TowerSet) {
+        let now = Instant::now();
+        if which.vision {
+            self.vision = Some(now);
+        }
+        if which.audio {
+            self.audio = Some(now);
+        }
+    }
+
+    /// The halves idle for at least `timeout`.
+    fn idle(&self, timeout: Duration) -> crate::gemma::TowerSet {
+        let expired =
+            |stamp: Option<Instant>| stamp.is_some_and(|stamp| stamp.elapsed() >= timeout);
+        crate::gemma::TowerSet {
+            vision: expired(self.vision),
+            audio: expired(self.audio),
+        }
+    }
+}
+
+/// One idle-unload log line (the server mirrors the tower load lines).
+fn log_tower_unload(prefix: &str, dropped: crate::gemma::TowerSet, weights_before: usize) {
+    let freed = weights_before.saturating_sub(crate::util::mem::npu_weight_bytes());
+    let mut halves = Vec::new();
+    if dropped.vision {
+        halves.push("vision");
+    }
+    if dropped.audio {
+        halves.push("audio");
+    }
+    let npu = if freed > 0 {
+        format!(
+            ", {:.0} MiB NPU weights freed",
+            freed as f64 / (1u64 << 20) as f64
+        )
+    } else {
+        String::new()
+    };
+    let line = format!(
+        "{prefix}: unloaded {} after idle{npu} (resident {:.0} MiB anon)",
+        halves.join("+"),
+        crate::util::rss_mib()
+    );
+    eprintln!("{line}");
+    tracing::info!("{line}");
+}
+
 /// The loaded model and its runtime state.
 #[derive(Debug)]
 pub enum Engine {
@@ -172,6 +233,60 @@ pub enum Engine {
     Gemma4(Box<Gemma4Engine>),
     Decision(Box<DecisionEngine>),
     Clef(Box<ClefEngine>),
+}
+
+impl Engine {
+    /// Drop deferred towers idle for at least `timeout` (`--unload-idle`).
+    ///
+    /// The server's idle-unload thread holds the model lock while it calls this,
+    /// and a running request holds the same lock, so no half is dropped while a
+    /// request is using it. Returns whether anything was dropped; the caller
+    /// then trims the scratch and logs the NPU footprint.
+    pub fn unload_idle(&mut self, timeout: Duration) -> bool {
+        match self {
+            Engine::Emb2(e) => {
+                let which = e.tower_use.idle(timeout);
+                if which.is_empty() {
+                    return false;
+                }
+                let before = crate::util::mem::npu_weight_bytes();
+                let dropped = e.model.unload_towers(which);
+                if dropped.vision {
+                    e.tower_use.vision = None;
+                }
+                if dropped.audio {
+                    e.tower_use.audio = None;
+                }
+                if dropped.is_empty() {
+                    return false;
+                }
+                log_tower_unload("towers", dropped, before);
+                true
+            }
+            Engine::Gemma4(e) => {
+                let which = e.tower_use.idle(timeout);
+                if which.is_empty() {
+                    return false;
+                }
+                let before = crate::util::mem::npu_weight_bytes();
+                let dropped = e.model.unload_towers(which);
+                if dropped.vision {
+                    e.tower_use.vision = None;
+                }
+                if dropped.audio {
+                    e.tower_use.audio = None;
+                }
+                if dropped.is_empty() {
+                    return false;
+                }
+                log_tower_unload("towers", dropped, before);
+                true
+            }
+            Engine::Decision(e) => e.model.unload_idle_vision(timeout),
+            Engine::Clef(e) => e.model.unload_idle_towers(timeout),
+            Engine::Qwen3(_) | Engine::Intent(_) => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -212,6 +327,8 @@ pub struct Emb2Engine {
     pub video_fps: f64,
     pub video_max_frames: usize,
     pub prompts: std::collections::HashMap<String, String>,
+    /// Last load/use of each deferred tower half (`--unload-idle`).
+    pub(crate) tower_use: TowerUse,
 }
 
 #[derive(Debug)]
@@ -238,6 +355,8 @@ pub struct Gemma4Engine {
     pub attn_chunk: usize,
     pub image_soft_tokens: usize,
     pub video_soft_tokens: usize,
+    /// Last load/use of each deferred tower half (`--unload-idle`).
+    pub(crate) tower_use: TowerUse,
 }
 
 /// A loaded d3 decision model (`/v1/systemone`).
@@ -617,6 +736,8 @@ impl Emb2Engine {
                 &self.device,
             )
             .map_err(|e| ApiError::internal(format!("load towers: {e:#}")))?;
+            // Track a half that just loaded even if the forward below fails.
+            self.tower_use.mark(need);
         }
         let mut vectors = Vec::with_capacity(items.len());
         let mut tokens = 0;
@@ -638,6 +759,11 @@ impl Emb2Engine {
             };
             tokens += n;
             vectors.push(vector);
+        }
+        // The idle window counts from the end of the tower use (a long video
+        // forward must not look idle already).
+        if !need.is_empty() {
+            self.tower_use.mark(need);
         }
         Ok(EmbedResult {
             vectors,
@@ -667,6 +793,8 @@ impl Emb2Engine {
                 &self.device,
             )
             .map_err(|e| ApiError::internal(format!("load towers: {e:#}")))?;
+            // Track a half that just loaded even if the forward below fails.
+            self.tower_use.mark(need);
         }
         let (vector, tokens) = self.embed_one(
             req.text,
@@ -676,6 +804,9 @@ impl Emb2Engine {
             &prefix,
             req.dim,
         )?;
+        if !need.is_empty() {
+            self.tower_use.mark(need);
+        }
         Ok(EmbedResult {
             vectors: vec![vector],
             tokens,
@@ -1095,16 +1226,14 @@ impl Gemma4Engine {
         }
         // Deferred towers (`--defer-towers`) load on the first media request,
         // only the half this input uses.
-        load_towers(
-            &mut self.model,
-            &self.model_dir,
-            &self.device,
-            crate::gemma::TowerSet {
-                vision: image.is_some(),
-                audio: audio.is_some(),
-            },
-        )
-        .map_err(|e| ApiError::internal(format!("load towers: {e:#}")))?;
+        let need = crate::gemma::TowerSet {
+            vision: image.is_some(),
+            audio: audio.is_some(),
+        };
+        load_towers(&mut self.model, &self.model_dir, &self.device, need)
+            .map_err(|e| ApiError::internal(format!("load towers: {e:#}")))?;
+        // Track a half that just loaded even if the prepare below fails.
+        self.tower_use.mark(need);
         let req = MediaInputs {
             text: Some(rendered),
             images: image.into_iter().collect(),
@@ -1123,6 +1252,8 @@ impl Gemma4Engine {
         };
         let prepared = inputs::prepare(&self.model, &self.tokenizer, &req, &DebugPaths::default())
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        // The tower work is done; a long prefill/decode must not count as idle.
+        self.tower_use.mark(need);
         Ok((prepared.ids, prepared.soft))
     }
 }
@@ -1237,5 +1368,28 @@ mod tests {
             Some("{\"a\": {\"b\": 1}}".to_string())
         );
         assert_eq!(extract_json("no object"), None);
+    }
+
+    #[test]
+    fn tower_use_expires_each_half_independently() {
+        use std::time::Duration;
+        let mut used = TowerUse::default();
+        // A half that was never loaded is never "idle".
+        assert!(!used.idle(Duration::ZERO).vision);
+        assert!(!used.idle(Duration::ZERO).audio);
+
+        used.mark(crate::gemma::TowerSet {
+            vision: true,
+            audio: false,
+        });
+        assert!(!used.idle(Duration::from_secs(3600)).vision);
+        assert!(!used.idle(Duration::ZERO).audio);
+
+        used.mark(crate::gemma::TowerSet {
+            vision: false,
+            audio: true,
+        });
+        let expired = used.idle(Duration::ZERO);
+        assert!(expired.vision && expired.audio);
     }
 }

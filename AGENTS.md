@@ -83,7 +83,8 @@ is the CPU path; `--device npu` includes decode. Other load flags:
 (CPU-resident weights only), `--defer-towers`, `--attn-kernel`,
 `--vision-attn-kernel`, `--chunk`/`--key-block`, `--attn-chunk`.
 `serve` adds `--port` (default 8383), `--model-name`, `--max-tokens`,
-`--max-new-tokens`, `--temperature`, `--video-fps`, `--video-max-frames`. A flag
+`--max-new-tokens`, `--temperature`, `--video-fps`, `--video-max-frames`,
+`--unload-idle` (default 300 s). A flag
 that does not apply to the detected model is rejected, and every run prints the
 resolved `placement:` line before loading.
 
@@ -426,6 +427,32 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   bit-identical to the pre-split binary (emb2 vectors and Gemma 4 ids), including
   the `mmproj-*.gguf` path; the QAT SRQ pass registers per half (112 vision + 120
   audio of the 232 tower linears).
+- **Idle unload of deferred towers** (2026-11-27, log-gemma §26): `serve --unload-idle <secs>`
+  (default **300**, `0` keeps them resident; env `ROCKET_UNLOAD_IDLE`) drops a
+  lazily loaded part after that long without a request that uses it, and the next
+  request of that modality loads it again. Applies to the EmbeddingGemma 2 and
+  Gemma 4 tower halves, the d3 deferred vision tower and the Clef vision/audio
+  towers; qwen3/intent have no lazy parts (the flag is a no-op) and an eager
+  (`--no-defer-towers`) tower is never unloaded. Implementation: per-half
+  `last_used` stamps (`server::engine::TowerUse`, Clef's `LazySlot`), a dedicated
+  `idle-unload` thread in `serve` that **try-locks** the model (a running request
+  holds the lock, so the tick is skipped instead of queued) and calls
+  `Engine::unload_idle` -> `Emb2Model::unload_towers` /
+  `GenRoot::unload_towers` / `DecisionModel::unload_idle_vision` /
+  `ClefModel::unload_idle_towers`, then `trim_after_request`. The emb2 vision
+  half's resident NPU weights are really released: new
+  `burn_rocket::release_weight(WeightId)` (the id is invalid afterwards; call it
+  only after the owner was dropped) plus
+  `gemma::layers::release_module_npu_weights` (walks the module's `ParamId`s and
+  removes the `NPU_WEIGHTS` registry entries) and
+  `VisionTower::take_npu_weights` for the fused `pack2`/`pack3` handles. The
+  other families drop host modules only (Clef's tower owns a `RocketCtx`, whose
+  drop frees its BOs). Logs `towers: unloaded vision+audio after idle (...)` /
+  `clef: unloaded tower weights after idle ...`, then the usual
+  `towers: loaded ...` on the reload (which costs the normal tower load). Tests:
+  `TowerUse` expiry, the d3 load -> unload -> pending -> reload fixture and the
+  `--unload-idle`/env resolver; dev-host emb2/clef reloads must be
+  bit-identical.
 - **Scratch-memory round** (2026-10-21, log-gemma §15): the 8k footprint is now
   one request's working set. Emb2's **full layers use the chunked attention path**
   (query chunks against all keys, `MaskMode::NoneBlock`; no `[s, s]` materialization),
@@ -1568,6 +1595,11 @@ suppresses it because it loads no model), e.g.
   attention width (emb2/gemma4).
 - `--defer-towers` (emb2/gemma4): each tower half loads on the first request of
   its modality.
+- `--unload-idle <secs>` (`serve`, default 300, `0` = never; env
+  `ROCKET_UNLOAD_IDLE`): a deferred tower half (emb2/gemma4, the d3 vision
+  tower, the Clef towers) idle for that long is dropped — releasing its resident
+  NPU weights on the emb2 `--npu` path — and reloaded by the next request of
+  that modality.
 
 ### Board measurement round (2026-10-31, EmbeddingGemma 2)
 

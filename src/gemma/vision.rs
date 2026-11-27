@@ -570,6 +570,15 @@ impl VisionAttention {
         }
         (weights, bytes)
     }
+
+    /// Take the fused q|k|v handle (the per-linear packs are found through the
+    /// `ParamId` registry, a `pack3` handle is not a `Param`).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+        if let Some(id) = self.qkv_fused.take() {
+            out.push(id);
+        }
+    }
 }
 
 /// NPU attention (`--vision-attn-device npu`): bidirectional, no mask, whole patch
@@ -747,6 +756,14 @@ impl VisionMlp {
         }
         (weights, bytes)
     }
+
+    /// Take the fused gate|up handle (a `pack2` weight is not a `Param`).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+        if let Some(id) = self.gateup_fused.take() {
+            out.push(id);
+        }
+    }
 }
 
 #[derive(Module, Debug)]
@@ -760,6 +777,14 @@ pub struct VisionLayer {
 }
 
 impl VisionLayer {
+    /// Take this layer's fused group handles (see
+    /// [`VisionTower::take_npu_weights`]).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+        self.self_attn.take_npu_weights(out);
+        self.mlp.take_npu_weights(out);
+    }
+
     fn new(
         cfg: &VisionConfig,
         spec: &VisionSpec,
@@ -918,6 +943,16 @@ impl VisionTower {
             bytes += b;
         }
         (weights, bytes)
+    }
+
+    /// Take every fused `pack2`/`pack3` handle a `--npu` pack left on the
+    /// layers, so the caller can release them before dropping the tower: those
+    /// ids are not registered by `ParamId`, unlike the per-projection packs.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+        for layer in &mut self.encoder.layers {
+            layer.take_npu_weights(out);
+        }
     }
 
     /// Position embeddings for a prepared image (host-side lookup: the table is

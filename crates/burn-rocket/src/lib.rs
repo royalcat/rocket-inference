@@ -35,8 +35,8 @@ pub mod ext;
 pub use ext::{
     Stats, WeightId, attention, attention_causal_block, attention_causal_block_window,
     attention_causal_window, attention_window, attention_window_block, bf16_stream_mode, gelu_mul,
-    init, matmul, pack, pack_i8, pack_qat, pack2, pack3, rms_norm, rms_norm_noscale, rope_apply,
-    silu_mul, stats, stats_reset,
+    init, matmul, pack, pack_i8, pack_qat, pack2, pack3, release_weight, rms_norm,
+    rms_norm_noscale, rope_apply, silu_mul, stats, stats_reset,
 };
 #[cfg(feature = "npu")]
 pub use ext::{clear_scratch, mem_stats, trim_scratch, trim_scratch_to};
