@@ -38,7 +38,8 @@ plus `--no-default-features` and `flex`) and `-p rocket-inference` (default `cpu
 `--no-default-features`), aarch64
 cross-builds of the example (`--features npu`) and of `--example probe`, plus a tokenize +
 q8 embed smoke run. The git remotes changed on 2026-10-07: `origin` is GitHub
-`royalcat/burn-rocket.git` and is the push target; the old Gitea remote is kept as
+`royalcat/rocket-inference.git` (renamed from `royalcat/burn-rocket.git` on
+2026-11-27) and is the push target; the old Gitea remote is kept as
 `self-hosted` (`git.kmsign.org/royalcat/embeddings-fast.git`, stale). `main`
 tracks `origin/main` now (it tracked the stale `self-hosted/main` until
 2026-10-24, so older notes say to push explicitly). Board
