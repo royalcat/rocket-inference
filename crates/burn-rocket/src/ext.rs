@@ -28,7 +28,8 @@ use burn::tensor::{DType, Tensor, TensorData};
 use half::{bf16, f16};
 use rocket_npu::plan::exec::{gelu_mul_values, rms_norm_values, rope_values, silu_mul_values};
 use rocket_npu::plan::{
-    AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanRecord, Ple, Qkv, WeightSlot,
+    AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanRecord, Ple, Qkv, RopeSpec,
+    WeightSlot,
 };
 
 use crate::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
@@ -243,6 +244,38 @@ pub trait RocketOps: Backend {
         chunk: usize,
         plan: u64,
     ) -> FloatTensor<Self>;
+    /// Register an **EmbeddingGemma 2 vision-tower block** plan: the seven
+    /// resident projection weights, the six RMSNorm gammas, plus the block
+    /// geometry.
+    ///
+    /// `ids` is `[7]` f32 carrying raw [`WeightId`] values in the order
+    /// `qkv_fused, q, k, v, o, gate_up, down`; `0` marks an absent slot, so the
+    /// tower's fused q|k|v pack and its per-projection form both register.
+    /// `params` is `[4*hidden + 2*head_dim]` f32 in the order
+    /// `input_norm | post_attn_norm | pre_ffn_norm | post_ffn_norm | q_norm |
+    /// k_norm`. `rocket_vision_plan_run` replays `VisionLayer::forward` with the
+    /// same kernels (axial 2-D RoPE, unmasked attention at scale 1.0, a fused
+    /// gate|up GELU MLP), so a plan run is bit-identical to the per-op sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_vision_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        eps: f64,
+    ) -> u64;
+    /// Run one registered vision block over `x` `[1, P, hidden]` (f32) with its
+    /// axial RoPE tables `rope` `[4, P, head_dim/4]` (cos_x | sin_x | cos_y |
+    /// sin_y). The tower runs the whole patch sequence in one call (no chunks, no
+    /// mask, no prefix).
+    fn rocket_vision_plan_run(
+        x: FloatTensor<Self>,
+        rope: FloatTensor<Self>,
+        plan: u64,
+    ) -> FloatTensor<Self>;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +290,8 @@ static PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
 static PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
 static GEMMA_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
 static GEMMA_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
+static VISION_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
+static VISION_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
 
 /// Accumulated NPU wall times.
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +312,11 @@ pub struct Stats {
     pub gemma_plan_calls: u64,
     /// f32 activator elements the Gemma plan executor moved between its steps.
     pub gemma_plan_values: u64,
+    /// Number of `rocket_vision_plan_run` block calls (V1 plan seam,
+    /// EmbeddingGemma 2 / Gemma 4 vision tower).
+    pub vision_plan_calls: u64,
+    /// f32 activator elements the vision plan executor moved between its steps.
+    pub vision_plan_values: u64,
 }
 
 /// `(convert_s, npu_s, calls)` accumulated since the last reset.
@@ -289,6 +329,8 @@ pub fn stats() -> Stats {
         plan_values: PLAN_VALUES.load(Ordering::Relaxed),
         gemma_plan_calls: GEMMA_PLAN_CALLS.load(Ordering::Relaxed),
         gemma_plan_values: GEMMA_PLAN_VALUES.load(Ordering::Relaxed),
+        vision_plan_calls: VISION_PLAN_CALLS.load(Ordering::Relaxed),
+        vision_plan_values: VISION_PLAN_VALUES.load(Ordering::Relaxed),
     }
 }
 
@@ -301,6 +343,8 @@ pub fn stats_reset() {
     PLAN_VALUES.store(0, Ordering::Relaxed);
     GEMMA_PLAN_CALLS.store(0, Ordering::Relaxed);
     GEMMA_PLAN_VALUES.store(0, Ordering::Relaxed);
+    VISION_PLAN_CALLS.store(0, Ordering::Relaxed);
+    VISION_PLAN_VALUES.store(0, Ordering::Relaxed);
 }
 
 /// Live scratch held by the global engine, or `None` before [`init`].
@@ -654,9 +698,14 @@ struct Engine {
     /// [`RocketOps::rocket_gemma_plan_register`]); a separate id space from
     /// `plans`, so a qwen3 plan id can never be mistaken for a Gemma one.
     gemma_plans: HashMap<u64, BlockPlan>,
+    /// Registered EmbeddingGemma 2 vision-tower block plans (see
+    /// [`RocketOps::rocket_vision_plan_register`]); a third id space, so neither
+    /// a qwen3 nor a Gemma text plan id can be mistaken for a tower one.
+    vision_plans: HashMap<u64, BlockPlan>,
     next_id: u64,
     next_plan: u64,
     next_gemma_plan: u64,
+    next_vision_plan: u64,
 }
 
 // SAFETY: the legacy C contexts were not thread-safe and were deliberately not
@@ -701,9 +750,11 @@ pub fn init(threads: usize) -> Result<(), Error> {
         qat_weights: HashMap::new(),
         plans: HashMap::new(),
         gemma_plans: HashMap::new(),
+        vision_plans: HashMap::new(),
         next_id: 1,
         next_plan: 1,
         next_gemma_plan: 1,
+        next_vision_plan: 1,
     });
     Ok(())
 }
@@ -967,6 +1018,37 @@ impl RocketOps for Flex {
         plan: u64,
     ) -> FloatTensor<Self> {
         gemma_plan_run_impl(x, ple_i, cos, sin, chunk, plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_vision_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        eps: f64,
+    ) -> u64 {
+        vision_plan_register_impl(
+            ids,
+            params,
+            hidden,
+            n_head,
+            n_kv_heads,
+            head_dim,
+            intermediate,
+            eps,
+        )
+    }
+
+    fn rocket_vision_plan_run(
+        x: FloatTensor<Self>,
+        rope: FloatTensor<Self>,
+        plan: u64,
+    ) -> FloatTensor<Self> {
+        vision_plan_run_impl(x, rope, plan)
     }
 }
 
@@ -2440,6 +2522,53 @@ pub fn gemma_plan_run(
     ))
 }
 
+/// Register an **EmbeddingGemma 2 vision-tower block** plan and return its handle.
+///
+/// `ids` is `[7]` f32 carrying raw [`WeightId`] values in the order
+/// `qkv_fused, q, k, v, o, gate_up, down`; `0` marks an absent slot, so the
+/// tower's fused q|k|v pack and its per-projection form both register (exactly
+/// one of the two, with `o`, `gate_up` and `down` always present). `params` is
+/// `[4*hidden + 2*head_dim]` f32 in the order `input_norm | post_attn_norm |
+/// pre_ffn_norm | post_ffn_norm | q_norm | k_norm`. The plan replays
+/// `VisionLayer::forward` — no attention mask at scale 1.0, axial 2-D RoPE, a
+/// fused gate|up GELU MLP — so it is bit-identical to the per-op sequence. The
+/// tower plans live in their own id space (neither the qwen3 nor the Gemma text
+/// ids).
+#[allow(clippy::too_many_arguments)]
+pub fn vision_plan_register(
+    ids: Tensor<1>,
+    params: Tensor<1>,
+    hidden: usize,
+    n_head: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    intermediate: usize,
+    eps: f64,
+) -> u64 {
+    <Dispatch as RocketOps>::rocket_vision_plan_register(
+        ids.into_dispatch(),
+        params.into_dispatch(),
+        hidden,
+        n_head,
+        n_kv_heads,
+        head_dim,
+        intermediate,
+        eps,
+    )
+}
+
+/// Run one registered vision block over `x` `[1, P, hidden]` (f32) with its
+/// `[4, P, head_dim/4]` axial RoPE tables (cos_x | sin_x | cos_y | sin_y, the
+/// tower's `AxialRope` stack). The whole patch sequence is one attention call.
+/// Bit-identical to the per-op sequence.
+pub fn vision_plan_run(x: Tensor<3>, rope: Tensor<3>, plan: u64) -> Tensor<3> {
+    Tensor::from_dispatch(<Dispatch as RocketOps>::rocket_vision_plan_run(
+        x.into_dispatch(),
+        rope.into_dispatch(),
+        plan,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Conversions and layouts (rayon-parallel)
 // ---------------------------------------------------------------------------
@@ -2605,6 +2734,7 @@ fn plan_register_impl(
             post_ffn_norm: None,
             ple: None,
             layer_scalar: 1.0,
+            rope: RopeSpec::Slice,
         },
         "plan",
     );
@@ -2662,6 +2792,7 @@ fn plan_run_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor, id: u64) -> Fl
             PlanInputs {
                 x: &act,
                 ple_i: None,
+                axial: None,
                 records: &records,
                 pos0: 0,
                 prefix: None,
@@ -2817,6 +2948,7 @@ fn gemma_plan_register_impl(
                 post_norm: post_ple_norm,
             }),
             layer_scalar,
+            rope: RopeSpec::Slice,
         },
         "gemma plan",
     );
@@ -2881,6 +3013,7 @@ fn gemma_plan_run_impl(
             PlanInputs {
                 x: &act,
                 ple_i: Some(&ple),
+                axial: None,
                 records: &records,
                 pos0: 0,
                 prefix: None,
@@ -2895,6 +3028,233 @@ fn gemma_plan_run_impl(
     if std::env::var_os("ROCKET_PLAN_LOG").is_some() {
         eprintln!(
             "burn-rocket: gemma plan {id} run: s={s} chunk={chunk} moved={} values",
+            out.moved
+        );
+    }
+    floats_tensor(out.values, vec![1, s, d], DType::F32)
+}
+
+// ---------------------------------------------------------------------------
+// EmbeddingGemma 2 vision-tower plans (the V1 plan seam): one unmasked,
+// axial-RoPE, fused-MLP vision block, replayed by the driver's `BlockPlan` with
+// the same kernels the per-op path uses, so the output is bit-identical.
+// ---------------------------------------------------------------------------
+
+/// Read the `[7]` raw weight ids of a vision plan (`0` = absent slot).
+fn vision_plan_ids(ids: FlexTensor) -> [u64; 7] {
+    let dims: Vec<usize> = ids.shape().into();
+    assert_eq!(dims, vec![7], "vision plan ids must be [7]");
+    let values = read_floats_f32(ids, "vision plan ids");
+    let mut out = [0u64; 7];
+    for (i, &v) in values.iter().enumerate() {
+        assert!(
+            v.is_finite() && v >= 0.0 && v < (1u64 << 24) as f32 && v == v.round(),
+            "vision plan id {i} must be an exact non-negative integer below 2^24 (got {v})"
+        );
+        out[i] = v as u64;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vision_plan_register_impl(
+    ids: FlexTensor,
+    params: FlexTensor,
+    hidden: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    intermediate: usize,
+    eps: f64,
+) -> u64 {
+    assert!(hidden > 0 && head_dim > 0, "vision plan geometry");
+    assert!(
+        head_dim.is_multiple_of(4),
+        "vision plan: the head dim must be a multiple of 4 (axial RoPE)"
+    );
+    let ids = vision_plan_ids(ids);
+
+    let pdims: Vec<usize> = params.shape().into();
+    let want = 4 * hidden + 2 * head_dim;
+    assert_eq!(
+        pdims,
+        vec![want],
+        "vision plan params must be [4*hidden + 2*head_dim] = [{want}]"
+    );
+    let p = read_floats_f32(params, "vision plan params");
+    let mut off = 0;
+    let mut take = |n: usize| {
+        let s = p[off..off + n].to_vec();
+        off += n;
+        s
+    };
+    let input_norm = take(hidden);
+    let post_attn_norm = take(hidden);
+    let pre_ffn_norm = take(hidden);
+    let post_ffn_norm = take(hidden);
+    let q_norm = take(head_dim);
+    let k_norm = take(head_dim);
+    drop(take);
+    debug_assert_eq!(off, p.len());
+
+    let (qkv, q, k, v, o, gate_up, down) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
+    let (qw, kw) = (n_head * head_dim, n_kv * head_dim);
+    // Exactly one of the two attention forms: the tower's fused q|k|v pack, or
+    // three per-projection weights (clipped linears, `ROCKET_NPU_FUSED=0`).
+    let qkv = if qkv != 0 {
+        assert!(
+            q == 0 && k == 0 && v == 0,
+            "vision plan: a fused q|k|v weight excludes separate q/k/v ids"
+        );
+        with_engine(|e| {
+            assert_eq!(
+                plan_weight_shape(e, qkv, "vision plan q|k|v"),
+                (hidden, qw + 2 * kw),
+                "vision plan q|k|v weight shape (want K={hidden} N={})",
+                qw + 2 * kw
+            );
+        });
+        Qkv::Fused(WeightSlot(qkv))
+    } else {
+        assert!(
+            q != 0 && k != 0 && v != 0,
+            "vision plan: the attention needs one fused q|k|v weight or all three \
+             separate q/k/v ids"
+        );
+        with_engine(|e| {
+            for (id, what, kk, nn) in [
+                (q, "vision plan q", hidden, qw),
+                (k, "vision plan k", hidden, kw),
+                (v, "vision plan v", hidden, kw),
+            ] {
+                assert_eq!(
+                    plan_weight_shape(e, id, what),
+                    (kk, nn),
+                    "vision plan {what} weight shape (want K={kk} N={nn})"
+                );
+            }
+        });
+        Qkv::Separate {
+            q: WeightSlot(q),
+            k: WeightSlot(k),
+            v: WeightSlot(v),
+        }
+    };
+    assert!(
+        o != 0 && gate_up != 0 && down != 0,
+        "vision plan: o, gate|up and down weights are required"
+    );
+    with_engine(|e| {
+        for (id, what, kk, nn) in [
+            (o, "vision plan o", qw, hidden),
+            (gate_up, "vision plan gate|up", hidden, 2 * intermediate),
+            (down, "vision plan down", intermediate, hidden),
+        ] {
+            assert_eq!(
+                plan_weight_shape(e, id, what),
+                (kk, nn),
+                "vision plan {what} weight shape (want K={kk} N={nn})"
+            );
+        }
+    });
+
+    let block = plan_build(
+        DenseSpec {
+            hidden,
+            heads: n_head,
+            kv_heads: n_kv,
+            head_dim,
+            // The qk-norms set the score scale; the tower passes 1.0.
+            attn_scale: 1.0,
+            attn_mask: AttnMask::None,
+            eps: eps as f32,
+            input_norm,
+            q_norm,
+            k_norm,
+            v_norm: Some(Vec::new()),
+            qkv,
+            o: WeightSlot(o),
+            pre_ffn_norm: Some(pre_ffn_norm),
+            mlp: Mlp::GeluFused {
+                gate_up: WeightSlot(gate_up),
+                down: WeightSlot(down),
+            },
+            post_attn_norm: Some(post_attn_norm),
+            post_ffn_norm: Some(post_ffn_norm),
+            ple: None,
+            layer_scalar: 1.0,
+            rope: RopeSpec::Axial,
+        },
+        "vision plan",
+    );
+    with_engine(|e| {
+        let id = e.next_vision_plan;
+        e.next_vision_plan += 1;
+        e.vision_plans.insert(id, block);
+        id
+    })
+}
+
+fn vision_plan_run_impl(x: FlexTensor, rope: FlexTensor, id: u64) -> FlexTensor {
+    let plan = with_engine(|e| {
+        e.vision_plans
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| panic!("NPU vision plan id {id} is not registered"))
+    });
+    let spec = plan.spec();
+    let dims: Vec<usize> = x.shape().into();
+    assert_eq!(dims.len(), 3, "vision plan input must be [1, P, hidden]");
+    let (b, s, d) = (dims[0], dims[1], dims[2]);
+    assert_eq!(b, 1, "the vision plan supports batch size 1");
+    assert_eq!(d, spec.hidden, "vision plan input width");
+    assert_eq!(
+        x.dtype(),
+        DType::F32,
+        "vision plan activations are f32 (the f32 tower's NPU path)"
+    );
+    let quarter = spec.head_dim / 4;
+    let rdims: Vec<usize> = rope.shape().into();
+    assert_eq!(
+        rdims,
+        vec![4, s, quarter],
+        "vision plan rope must be [4, P, head_dim/4] = [4, {s}, {quarter}] \
+         (cos_x | sin_x | cos_y | sin_y)"
+    );
+    assert_eq!(rope.dtype(), DType::F32, "vision plan rope is f32");
+
+    let (_, act) = to_host_f32(x, "vision plan input");
+    let (_, axial) = to_host_f32(rope, "vision plan rope");
+
+    // One record over all patches, no prefix/capture, one whole-sequence
+    // attention call: exactly `VisionLayer::forward`.
+    let none: [f32; 0] = [];
+    let records = [PlanRecord {
+        rows: s,
+        cos: &none,
+        sin: &none,
+    }];
+    let out = plan
+        .run(
+            &mut EngineOps,
+            PlanInputs {
+                x: &act,
+                ple_i: None,
+                axial: Some(&axial),
+                records: &records,
+                pos0: 0,
+                prefix: None,
+                chunk: 0,
+                capture_rows: 0,
+            },
+        )
+        .unwrap_or_else(|err| panic!("NPU vision plan id {id} run failed: {err}"));
+
+    VISION_PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+    VISION_PLAN_VALUES.fetch_add(out.moved, Ordering::Relaxed);
+    if std::env::var_os("ROCKET_PLAN_LOG").is_some() {
+        eprintln!(
+            "burn-rocket: vision plan {id} run: p={s} moved={} values",
             out.moved
         );
     }
@@ -3059,5 +3419,34 @@ mod gemma_plan_tests {
             DType::F32,
         );
         let _ = gemma_plan_ids(ids);
+    }
+}
+
+#[cfg(test)]
+mod vision_plan_tests {
+    use super::{floats_tensor, vision_plan_ids};
+    use burn::tensor::DType;
+
+    /// The vision ids travel the same way, with `0` marking an absent slot (the
+    /// fused q|k|v form leaves q/k/v at 0).
+    #[test]
+    fn vision_plan_ids_are_exact_integers() {
+        let ids = floats_tensor(
+            vec![11.0, 0.0, 0.0, 0.0, 12.0, 13.0, 14.0],
+            vec![7],
+            DType::F32,
+        );
+        assert_eq!(vision_plan_ids(ids), [11, 0, 0, 0, 12, 13, 14]);
+    }
+
+    #[test]
+    #[should_panic(expected = "vision plan ids must be [7]")]
+    fn vision_plan_ids_refuse_the_wrong_arity() {
+        let ids = floats_tensor(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            vec![9],
+            DType::F32,
+        );
+        let _ = vision_plan_ids(ids);
     }
 }

@@ -24,7 +24,7 @@ missing"). Start there rather than re-deriving it.
 | `src/matmul/` | planner (`plan`), cube layout, BO scratch, `run`, resident `Context`, int8/int4/tf32 one-shots, bf16 stream and resident bf16 |
 | `src/attn/` | flash attention (per-head, chained, tiled long-context, row-major handoff) and the fast host softmax |
 | `src/ops/` | activation/elementwise, reduce/softmax, norms, FFN, encoder, conv, conv-transpose, pool, resize, SAM and SigLIP |
-| `src/plan/` | the driver's block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block: attention sub-block, `Mlp::{Silu,Gelu,None}`, PLE residual, layer scalar — its attention schedule `chunk_plan` and the two-primitive `Backend` trait a family implements), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer — moved from `burn-rocket`, unit tested here) and `exec` (the chunked values-level forms over plain slices) |
+| `src/plan/` | the driver's block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block: attention sub-block, `Mlp::{Silu,Gelu,GeluFused,None}`, `RopeSpec::{Slice,Axial}`, PLE residual, layer scalar — its attention schedule `chunk_plan` and the two-primitive `Backend` trait a family implements), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, axial 2-D RoPE row, group-wise int8 row quantizer — moved from `burn-rocket`, unit tested here) and `exec` (the chunked values-level forms over plain slices) |
 | `src/hw.rs`, `src/knobs.rs`, `src/error.rs` | hardware constants, `ROCKET_*` environment knobs, typed errors |
 | `src/bin/` | board self-tests and probes: `regcmd_dump`, `selftest`, `attn_selftest`, `int8/int4/int16/bf16/tf32_selftest`, `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`, `encoders_selftest`, `q8_bench`, `expert_bench` |
 | `tools/c-oracle/` | host C oracle + `parity.py` (plan/program byte-parity) and the board A/B scripts (`ab_board.c`, `ab_compare.py`); see its README |
@@ -50,7 +50,7 @@ One `BlockPlan` is a pre-norm dense decoder block replayed in the driver: pre-at
 RMSNorm, `Qkv::{Fused,Separate}`, the qk-(v-)norms, RoPE, the **attention schedule**
 (`chunk_plan`/`chunk_plan_at`: whole sequence at/below the chunk width, else query
 chunks with the causal / causal-window / band / full key range), the o projection with an
-optional post-norm before the residual (EmbeddingGemma 2), a dense `Mlp::{Silu,Gelu}` or
+optional post-norm before the residual (EmbeddingGemma 2), a dense `Mlp::{Silu,Gelu,GeluFused}` or
 `Mlp::None` (Clef stops after the attention residual and runs its own router + experts),
 the PLE residual, and `x * layer_scalar`. The two device primitives come from the
 caller's `Backend` (`matmul(WeightSlot, …)` + `attention(AttnCall)`, where an `AttnCall`
@@ -77,6 +77,15 @@ and `capture_rows <= records[0].rows`). The record keys are loop-local: a record
 are its own post-RoPE rows (preceded by the prefix) and chunk key ranges come from
 `chunk_plan_at` over the combined axis. `whole` is true only for one unprefixed record in
 one call.
+
+`DenseSpec::rope` selects the rotation (V1a): `RopeSpec::Slice` (the default; the record's
+`[rows, head_dim/2]` cos/sin rows through `Backend::rope`) or `RopeSpec::Axial` (the
+vision tower's 2-D form: `PlanInputs::axial` carries `4 * s * (head_dim/4)` values as
+`[cos_x | sin_x | cos_y | sin_y]`, each `[s, head_dim/4]`, and `Backend::axial_rope`'s
+default `plan::exec::axial_rope_values` — `plan::host::axial_rope_row` is the quarter-pair
+kernel; `head_dim % 4 == 0` is required and the records carry empty `cos`/`sin`).
+`Mlp::GeluFused` is the tower's fused `[gate | up]` GELU MLP (`pack2`); `Mlp::Gelu`,
+`Mlp::Silu` and `Mlp::None` are unchanged.
 
 `burn-rocket`'s plan ops register a `DenseSpec` and replay it through `EngineOps`
 (`ext.rs`), which locks the global engine per op — the engine mutex is not reentrant, so

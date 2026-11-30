@@ -19,5 +19,5 @@ pub mod host;
 
 pub use block::{
     AttnCall, AttnChunk, AttnMask, Backend, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanOutput,
-    PlanRecord, Ple, Prefix, Qkv, WeightSlot, chunk_plan, chunk_plan_at,
+    PlanRecord, Ple, Prefix, Qkv, RopeSpec, WeightSlot, chunk_plan, chunk_plan_at,
 };

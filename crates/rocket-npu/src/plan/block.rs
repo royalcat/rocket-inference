@@ -13,7 +13,9 @@
 //! expert streaming) therefore gets the block structure and the schedule from here
 //! instead of re-deriving them around its own weights.
 
-use super::exec::{gelu_mul_values, rms_norm_values, rope_values, silu_mul_values};
+use super::exec::{
+    axial_rope_values, gelu_mul_values, rms_norm_values, rope_values, silu_mul_values,
+};
 use crate::error::{Error, Result};
 
 /// A caller-owned resident weight.
@@ -46,15 +48,40 @@ pub enum Mlp {
         gate_up: WeightSlot,
         down: WeightSlot,
     },
-    /// Separate gate/up weights (EmbeddingGemma 2), GELU(tanh)-gated.
+    /// Separate gate/up weights (EmbeddingGemma 2 text), GELU(tanh)-gated.
     Gelu {
         gate: WeightSlot,
         up: WeightSlot,
         down: WeightSlot,
     },
+    /// One fused `[gate | up]` weight per row (EmbeddingGemma 2's vision
+    /// tower packs `gate_proj`/`up_proj` with `pack2`), GELU(tanh)-gated: one
+    /// matmul, a split along N, `gelu(gate) * up`, then the down projection.
+    GeluFused {
+        gate_up: WeightSlot,
+        down: WeightSlot,
+    },
     /// No dense MLP: the block ends at the attention residual, and the caller runs
     /// its own mix (Clef's router and experts). `pre_ffn_norm` is then unused.
     None,
+}
+
+/// How the block rotates q and k.
+///
+/// The two families the plan serves read their tables differently: the decoders
+/// use rotate-half RoPE with one `[rows, head_dim/2]` cos/sin pair per position,
+/// while EmbeddingGemma 2's vision tower uses the **axial 2-D** form (the head
+/// is an `[x | y]` split, each half rotated in quarter pairs against per-patch
+/// `[rows, head_dim/4]` tables).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RopeSpec {
+    /// Rotate-half over the head's two halves with each record's
+    /// `[rows, head_dim/2]` cos/sin rows (Qwen3, EmbeddingGemma 2 text, Clef).
+    #[default]
+    Slice,
+    /// Axial 2-D rotation ([`super::host::axial_rope_row`]): requires
+    /// [`PlanInputs::axial`] and a `head_dim` that is a multiple of 4.
+    Axial,
 }
 
 /// The per-layer-embedding residual sub-block (EmbeddingGemma 2 / Gemma 4).
@@ -77,7 +104,9 @@ pub struct Ple {
 /// Qwen3 fills `input_norm`/`pre_ffn_norm`, a [`Qkv::Fused`] projection and an
 /// [`Mlp::Silu`]; EmbeddingGemma 2 adds the qk- and v-norms, both post-norms, an
 /// [`Mlp::Gelu`] and the PLE sub-block; Clef keeps [`Mlp::None`] because its router
-/// and expert mix run in the caller.
+/// and expert mix run in the caller. The vision tower of Gemma 4 /
+/// EmbeddingGemma 2 is the same block with [`AttnMask::None`], scale `1.0`,
+/// [`RopeSpec::Axial`], a fused [`Mlp::GeluFused`] and no PLE/layer scalar.
 #[derive(Clone, Debug)]
 pub struct DenseSpec {
     /// Activations are `[s, hidden]` rows.
@@ -119,6 +148,8 @@ pub struct DenseSpec {
     /// `x * layer_scalar` at the end of the block; `1.0` for Qwen3 and Clef, and
     /// then skipped so the block stays bit-identical to the unscaled one.
     pub layer_scalar: f32,
+    /// The rotary embedding of the attention sub-block.
+    pub rope: RopeSpec,
 }
 
 /// The attention mask kind of a block.
@@ -191,6 +222,23 @@ pub trait Backend {
     ) {
         rope_values(x, cos, sin, rows, heads, head_dim);
     }
+    /// Axial 2-D RoPE over `x` `[rows, heads, head_dim]` in place with the
+    /// per-patch `[rows, head_dim/4]` quarter tables ([`RopeSpec::Axial`]). The
+    /// default is [`axial_rope_values`].
+    #[allow(clippy::too_many_arguments)]
+    fn axial_rope(
+        &mut self,
+        x: &mut [f32],
+        cos_x: &[f32],
+        sin_x: &[f32],
+        cos_y: &[f32],
+        sin_y: &[f32],
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+    ) {
+        axial_rope_values(x, cos_x, sin_x, cos_y, sin_y, rows, heads, head_dim);
+    }
 }
 
 /// One record's rows in a multi-record call.
@@ -228,6 +276,11 @@ pub struct PlanInputs<'a> {
     /// The per-layer embedding input `[s, ple_dim]` (EmbeddingGemma 2); ignored by
     /// a block without a PLE sub-block.
     pub ple_i: Option<&'a [f32]>,
+    /// The axial RoPE tables when the block's [`DenseSpec::rope`] is
+    /// [`RopeSpec::Axial`]: `4 * s * (head_dim/4)` values laid out as
+    /// `[cos_x | sin_x | cos_y | sin_y]`, each `[s, head_dim/4]` over all rows in
+    /// record order. Unused by a [`RopeSpec::Slice`] block.
+    pub axial: Option<&'a [f32]>,
     /// The records, in row order. Their `rows` must sum to `x`'s row count.
     pub records: &'a [PlanRecord<'a>],
     /// The absolute position of every record's first suffix row: `0` without a
@@ -351,6 +404,11 @@ impl BlockPlan {
         if !spec.head_dim.is_multiple_of(2) {
             return Err(bad("the head dim must be even (rotate-half RoPE)"));
         }
+        if spec.rope == RopeSpec::Axial && !spec.head_dim.is_multiple_of(4) {
+            return Err(bad(
+                "an axial RoPE block needs a head dim that is a multiple of 4",
+            ));
+        }
         if !spec.heads.is_multiple_of(spec.kv_heads) {
             return Err(bad(
                 "the query head count must be a multiple of the KV head count",
@@ -389,7 +447,11 @@ impl BlockPlan {
                 return Err(Error::shape("plan").with_detail(format!("{what} must be [hidden]")));
             }
         }
-        if matches!(spec.mlp, Mlp::Silu { .. } | Mlp::Gelu { .. }) && spec.pre_ffn_norm.is_none() {
+        if matches!(
+            spec.mlp,
+            Mlp::Silu { .. } | Mlp::Gelu { .. } | Mlp::GeluFused { .. }
+        ) && spec.pre_ffn_norm.is_none()
+        {
             return Err(bad("a dense MLP needs a pre-MLP norm"));
         }
         if let Some(ple) = &spec.ple
@@ -411,7 +473,8 @@ impl BlockPlan {
     /// The op order is the model's: pre-norm, q|k|v, qk-(v-)norm, RoPE, attention,
     /// o, residual, [pre-norm, MLP, residual], [PLE, residual], layer scalar.
     /// RoPE and attention are per record: every record rotates with its own tables
-    /// and sees only its own rows (preceded by the cached prefix, if any).
+    /// (its `cos`/`sin` rows, or its slice of the call's axial tables) and sees
+    /// only its own rows (preceded by the cached prefix, if any).
     pub fn run<B: Backend + ?Sized>(
         &self,
         backend: &mut B,
@@ -438,12 +501,32 @@ impl BlockPlan {
             if rec.rows == 0 {
                 return Err(Error::shape("plan").with_detail(format!("record {i} has no rows")));
             }
-            if rec.cos.len() != rec.rows * half || rec.sin.len() != rec.rows * half {
+            if spec.rope == RopeSpec::Slice
+                && (rec.cos.len() != rec.rows * half || rec.sin.len() != rec.rows * half)
+            {
                 return Err(Error::shape("plan").with_detail(format!(
                     "record {i}: cos/sin must be [rows, head_dim/2] rows"
                 )));
             }
         }
+        // The axial tables cover every row of the call in record order, one
+        // `[s, head_dim/4]` block per direction (`cos_x | sin_x | cos_y | sin_y`).
+        let quarter = dh / 4;
+        let axial = match spec.rope {
+            RopeSpec::Slice => None,
+            RopeSpec::Axial => {
+                let want = 4 * s * quarter;
+                let t = inp.axial.ok_or_else(|| {
+                    Error::shape("plan").with_detail("an axial RoPE block needs the axial tables")
+                })?;
+                if t.len() != want {
+                    return Err(Error::shape("plan").with_detail(format!(
+                        "the axial tables must be [4, s, head_dim/4] = {want} values"
+                    )));
+                }
+                Some(t)
+            }
+        };
         if let Some(p) = inp.prefix {
             if p.k.len() < p.rows * kw || p.v.len() < p.rows * kw {
                 return Err(Error::shape("plan")
@@ -487,22 +570,55 @@ impl BlockPlan {
         };
         let mut off = 0;
         for rec in inp.records {
-            backend.rope(
-                &mut q[off * qw..(off + rec.rows) * qw],
-                rec.cos,
-                rec.sin,
-                rec.rows,
-                h,
-                dh,
-            );
-            backend.rope(
-                &mut k[off * kw..(off + rec.rows) * kw],
-                rec.cos,
-                rec.sin,
-                rec.rows,
-                kv,
-                dh,
-            );
+            if let Some(t) = axial {
+                // The tables are `[s, quarter]` per direction over all rows; a
+                // record takes its own row slice.
+                let per = s * quarter;
+                let base = off * quarter;
+                let n = rec.rows * quarter;
+                let (cx, sx) = (&t[base..base + n], &t[per + base..per + base + n]);
+                let (cy, sy) = (
+                    &t[2 * per + base..2 * per + base + n],
+                    &t[3 * per + base..3 * per + base + n],
+                );
+                backend.axial_rope(
+                    &mut q[off * qw..(off + rec.rows) * qw],
+                    cx,
+                    sx,
+                    cy,
+                    sy,
+                    rec.rows,
+                    h,
+                    dh,
+                );
+                backend.axial_rope(
+                    &mut k[off * kw..(off + rec.rows) * kw],
+                    cx,
+                    sx,
+                    cy,
+                    sy,
+                    rec.rows,
+                    kv,
+                    dh,
+                );
+            } else {
+                backend.rope(
+                    &mut q[off * qw..(off + rec.rows) * qw],
+                    rec.cos,
+                    rec.sin,
+                    rec.rows,
+                    h,
+                    dh,
+                );
+                backend.rope(
+                    &mut k[off * kw..(off + rec.rows) * kw],
+                    rec.cos,
+                    rec.sin,
+                    rec.rows,
+                    kv,
+                    dh,
+                );
+            }
             off += rec.rows;
         }
         // A cold pass captures record 0's post-RoPE prefix rows before attention.
@@ -786,6 +902,26 @@ impl BlockPlan {
                 drop((g, u));
                 self.mm(backend, down, &actv, s, inter, moved)?
             }
+            Mlp::GeluFused { gate_up, down } => {
+                let gu = self.mm(backend, gate_up, &normed, s, hidden, moved)?;
+                if !gu.len().is_multiple_of(2 * s) {
+                    return Err(Error::shape("plan")
+                        .with_detail("the fused gate|up projection must produce [s, 2*inter]"));
+                }
+                let inter = gu.len() / (2 * s);
+                let mut gate = Vec::with_capacity(s * inter);
+                let mut up = Vec::with_capacity(s * inter);
+                for row in 0..s {
+                    let base = row * 2 * inter;
+                    gate.extend_from_slice(&gu[base..base + inter]);
+                    up.extend_from_slice(&gu[base + inter..base + 2 * inter]);
+                }
+                drop(gu);
+                let actv = gelu_mul_values(&gate, &up);
+                *moved += actv.len() as u64;
+                drop((gate, up));
+                self.mm(backend, down, &actv, s, inter, moved)?
+            }
             Mlp::None => unreachable!("an `Mlp::None` block never reaches the dense MLP"),
         };
         Ok(out)
@@ -857,8 +993,9 @@ mod tests {
     struct Mock {
         widths: Vec<(u64, usize)>,
         steps: Vec<Step>,
-        /// The `k`/`v` slices each attention call received, for the record and
-        /// prefix wiring checks.
+        /// The `q`/`k`/`v` slices each attention call received, for the record,
+        /// prefix and RoPE wiring checks.
+        qs: Vec<Vec<f32>>,
         ks: Vec<Vec<f32>>,
         vs: Vec<Vec<f32>>,
         /// The attention output width (`heads*head_dim`).
@@ -870,6 +1007,7 @@ mod tests {
             Self {
                 widths,
                 steps: Vec::new(),
+                qs: Vec::new(),
                 ks: Vec::new(),
                 vs: Vec::new(),
                 qw,
@@ -915,6 +1053,7 @@ mod tests {
                 whole: call.whole,
             });
             self.ks.push(call.k.to_vec());
+            self.qs.push(call.q.to_vec());
             self.vs.push(call.v.to_vec());
             Ok((0..n_q * self.qw)
                 .map(|i| (i % self.qw) as f32 * 0.5)
@@ -947,6 +1086,7 @@ mod tests {
             post_ffn_norm: None,
             ple: None,
             layer_scalar: 1.0,
+            rope: RopeSpec::Slice,
         }
     }
 
@@ -992,6 +1132,7 @@ mod tests {
                 post_norm: vec![1.0; 8],
             }),
             layer_scalar: 1.5,
+            rope: RopeSpec::Slice,
         }
     }
 
@@ -1018,6 +1159,50 @@ mod tests {
         (vec![1.0; rows * 2], vec![0.0; rows * 2])
     }
 
+    /// A vision-tower-shaped spec (Gemma 4 / EmbeddingGemma 2): fused q|k|v,
+    /// scale 1.0, no mask, axial RoPE, both post-norms, a fused gate|up GELU MLP,
+    /// no PLE and no layer scalar.
+    fn vision_spec() -> DenseSpec {
+        DenseSpec {
+            hidden: 8,
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 4,
+            attn_scale: 1.0,
+            attn_mask: AttnMask::None,
+            eps: 1e-6,
+            input_norm: vec![1.0; 8],
+            q_norm: vec![1.0; 4],
+            k_norm: vec![1.0; 4],
+            v_norm: Some(Vec::new()),
+            qkv: Qkv::Fused(WeightSlot(1)),
+            o: WeightSlot(2),
+            pre_ffn_norm: Some(vec![1.0; 8]),
+            mlp: Mlp::GeluFused {
+                gate_up: WeightSlot(3),
+                down: WeightSlot(4),
+            },
+            post_attn_norm: Some(vec![1.0; 8]),
+            post_ffn_norm: Some(vec![1.0; 8]),
+            ple: None,
+            layer_scalar: 1.0,
+            rope: RopeSpec::Axial,
+        }
+    }
+
+    /// q|k|v = 8 + 8 + 8 = 24, o = 8, gate|up = 2*12, down = 8.
+    fn vision_mock() -> Mock {
+        Mock::new(vec![(1, 24), (2, 8), (3, 24), (4, 8)], 8)
+    }
+
+    /// Identity axial tables for `rows` patches: `[4, rows, 1]` (quarter = 1).
+    fn identity_axial(rows: usize) -> Vec<f32> {
+        let mut t = vec![0f32; 4 * rows];
+        t[..rows].fill(1.0); // cos_x
+        t[2 * rows..3 * rows].fill(1.0); // cos_y
+        t
+    }
+
     /// One record over `x`'s rows, no prefix: the Burn wrappers' shape.
     fn plan_inputs<'a>(
         x: &'a [f32],
@@ -1027,6 +1212,7 @@ mod tests {
         PlanInputs {
             x,
             ple_i: None,
+            axial: None,
             records,
             pos0: 0,
             prefix: None,
@@ -1429,6 +1615,7 @@ mod tests {
                 PlanInputs {
                     x: &x,
                     ple_i: None,
+                    axial: None,
                     records: &recs,
                     pos0: p,
                     prefix: Some(prefix),
@@ -1471,6 +1658,7 @@ mod tests {
             PlanInputs {
                 x: &x,
                 ple_i: None,
+                axial: None,
                 records: &recs,
                 pos0: p,
                 prefix: Some(prefix),
@@ -1494,6 +1682,7 @@ mod tests {
         let inp = PlanInputs {
             x: &x,
             ple_i: None,
+            axial: None,
             records: &recs,
             pos0: p,
             prefix: Some(Prefix {
@@ -1540,6 +1729,7 @@ mod tests {
         let inp = |capture_rows: usize| PlanInputs {
             x: &x,
             ple_i: None,
+            axial: None,
             records: &recs,
             pos0: 0,
             prefix: None,
@@ -1580,6 +1770,7 @@ mod tests {
                 PlanInputs {
                     x: &x[..s0 * 8],
                     ple_i: None,
+                    axial: None,
                     records: &rec0,
                     pos0: 0,
                     prefix: None,
@@ -1682,6 +1873,7 @@ mod tests {
             PlanInputs {
                 x: &x,
                 ple_i: None,
+                axial: None,
                 records: &rec,
                 pos0: 3,
                 prefix: Some(Prefix {
@@ -1716,6 +1908,7 @@ mod tests {
                 PlanInputs {
                     x: &x,
                     ple_i: Some(&ple),
+                    axial: None,
                     records: &recs,
                     pos0: 0,
                     prefix: None,
@@ -1760,6 +1953,204 @@ mod tests {
                 whole: true,
             }
         );
+    }
+
+    /// The vision tower's block: pre-norm, fused q|k|v (one matmul), qk/v norms,
+    /// axial RoPE, unmasked attention, o, post-norm, residual, pre-FFN norm, one
+    /// fused gate|up matmul, `gelu(gate)*up`, down, post-norm, residual.
+    #[test]
+    fn a_vision_block_replays_its_op_order_and_fused_mlp() {
+        let plan = BlockPlan::new(vision_spec()).expect("the vision spec is valid");
+        let mut mock = vision_mock();
+        let s = 2;
+        let x: Vec<f32> = (0..s * 8).map(|i| 0.1 * i as f32 - 0.3).collect();
+        let none: [f32; 0] = [];
+        let tables = identity_axial(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &none,
+            sin: &none,
+        }];
+        let out = plan
+            .run(
+                &mut mock,
+                PlanInputs {
+                    x: &x,
+                    ple_i: None,
+                    axial: Some(&tables),
+                    records: &recs,
+                    pos0: 0,
+                    prefix: None,
+                    chunk: 0,
+                    capture_rows: 0,
+                },
+            )
+            .expect("the block runs");
+        assert_eq!(out.values.len(), s * 8);
+        let slots: Vec<Option<u64>> = mock
+            .steps
+            .iter()
+            .map(|s| match s {
+                Step::Matmul { slot, .. } => Some(*slot),
+                Step::Attn { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            slots,
+            vec![Some(1), None, Some(2), Some(3), Some(4)],
+            "one q|k|v matmul, the attention, o, one gate|up matmul, down"
+        );
+        assert_eq!(
+            mock.steps[1],
+            Step::Attn {
+                n_q: s,
+                n_kv: s,
+                q_start: 0,
+                kv_start: 0,
+                mask: AttnMask::None,
+                whole: true,
+            },
+            "the tower's whole-sequence, unmasked call"
+        );
+        // Identity tables leave q/k alone.
+        assert_eq!(mock.qs[0].len(), s * 8);
+        // `moved`: input + input norm + q|k|v + the row split + q/k/v norms + the
+        // attention q/k/v slices + its output + o + post-attn norm + pre-FFN norm
+        // + gate|up + gelu*up + down + post-FFN norm.
+        let want = (s * 8)          // input rows
+            + (s * 8)               // input norm
+            + (s * 24)              // q|k|v
+            + (s * 24)              // the row split
+            + (s * 8) + (s * 8) + (s * 8) // q, k, v norms
+            + (s * 8 + s * 8 + s * 8 + s * 8) // attention q/k/v + output
+            + (s * 8)               // o
+            + (s * 8)               // post-attention norm
+            + (s * 8)               // pre-FFN norm
+            + (s * 24)              // fused gate|up
+            + (s * 12)              // gelu*up
+            + (s * 8)               // down
+            + (s * 8); // post-FFN norm
+        assert_eq!(out.moved, want as u64);
+    }
+
+    /// The axial arm rotates q and k with the tower's quarter-pair formula: an
+    /// identity-table run yields the pre-RoPE rows bit for bit, and the axial run
+    /// is `host::axial_rope_row` of those rows.
+    #[test]
+    fn an_axial_block_rotates_q_and_k_with_the_quarter_pair_formula() {
+        let s = 3;
+        let x: Vec<f32> = (0..s * 8).map(|i| ((i % 5) as f32 - 2.0) * 0.15).collect();
+        let (cos, sin) = identity_rope(s);
+
+        // Pre-RoPE rows: the same block with slice RoPE and identity tables
+        // passes them through.
+        let mut slice = vision_spec();
+        slice.rope = RopeSpec::Slice;
+        let slice_plan = BlockPlan::new(slice).expect("valid spec");
+        let mut base = vision_mock();
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
+        slice_plan
+            .run(&mut base, plan_inputs(&x, &recs, 1024))
+            .expect("the identity-rope block runs");
+        let (q_pre, k_pre) = (base.qs[0].clone(), base.ks[0].clone());
+        assert_eq!((q_pre.len(), k_pre.len()), (s * 8, s * 8));
+
+        // The same rows through the axial arm (quarter = head_dim/4 = 1).
+        let plan = BlockPlan::new(vision_spec()).expect("valid spec");
+        let (cx, sx, cy, sy): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = (
+            (0..s).map(|p| (0.4 + p as f32).cos()).collect(),
+            (0..s).map(|p| (0.4 + p as f32).sin()).collect(),
+            (0..s).map(|p| (1.1 + p as f32).cos()).collect(),
+            (0..s).map(|p| (1.1 + p as f32).sin()).collect(),
+        );
+        let tables: Vec<f32> = [cx.clone(), sx.clone(), cy.clone(), sy.clone()].concat();
+        let none: [f32; 0] = [];
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &none,
+            sin: &none,
+        }];
+        let mut axial = vision_mock();
+        plan.run(
+            &mut axial,
+            PlanInputs {
+                x: &x,
+                ple_i: None,
+                axial: Some(&tables),
+                records: &recs,
+                pos0: 0,
+                prefix: None,
+                chunk: 0,
+                capture_rows: 0,
+            },
+        )
+        .expect("the axial block runs");
+
+        let rotate = |pre: &[f32], heads: usize| -> Vec<f32> {
+            let mut want = vec![0f32; pre.len()];
+            for row in 0..s {
+                for h in 0..heads {
+                    let o = (row * heads + h) * 4..(row * heads + h + 1) * 4;
+                    super::super::host::axial_rope_row(
+                        &pre[o.clone()],
+                        &[cx[row]],
+                        &[sx[row]],
+                        &[cy[row]],
+                        &[sy[row]],
+                        4,
+                        &mut want[o],
+                    );
+                }
+            }
+            want
+        };
+        assert_eq!(axial.qs[0], rotate(&q_pre, 2));
+        assert_eq!(axial.ks[0], rotate(&k_pre, 2));
+        assert_ne!(axial.ks[0], k_pre, "the axial tables must rotate k");
+    }
+
+    /// An axial block refuses a missing or mis-sized table, and an axial spec
+    /// needs a head dim that is a multiple of 4.
+    #[test]
+    fn an_axial_block_validates_its_tables() {
+        let plan = BlockPlan::new(vision_spec()).expect("valid spec");
+        let s = 2;
+        let x = vec![0.1f32; s * 8];
+        let none: [f32; 0] = [];
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &none,
+            sin: &none,
+        }];
+        let inp = |axial: Option<&'static [f32]>| PlanInputs {
+            x: &x,
+            ple_i: None,
+            axial,
+            records: &recs,
+            pos0: 0,
+            prefix: None,
+            chunk: 0,
+            capture_rows: 0,
+        };
+        let err = plan
+            .run(&mut vision_mock(), inp(None))
+            .expect_err("a missing table is refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
+
+        static SHORT: [f32; 3] = [1.0; 3];
+        let err = plan
+            .run(&mut vision_mock(), inp(Some(&SHORT)))
+            .expect_err("a short table is refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
+
+        let mut spec = vision_spec();
+        spec.head_dim = 6; // even, but not a multiple of 4
+        let err = BlockPlan::new(spec).expect_err("an axial head dim of 6 is refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
     }
 
     #[test]
@@ -1813,6 +2204,7 @@ mod tests {
         let inp = PlanInputs {
             x: &x,
             ple_i: Some(&ple),
+            axial: None,
             records: &recs,
             pos0: 0,
             prefix: None,

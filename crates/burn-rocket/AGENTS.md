@@ -79,7 +79,7 @@ Moved here verbatim from the old `README.md` on 2026-11-17 (headings demoted one
   routing. The `RocketCtx`/`RocketFaCtx` compatibility wrappers expose the old
   surface. See `examples/probe.rs` for a runnable smoke test.
 
-**Plan ops (P1/P2 plan seam)**: `plan_register` / `plan_run` run one qwen3 decoder
+**Plan ops (P1/P2/V1 plan seam)**: `plan_register` / `plan_run` run one qwen3 decoder
 block per extension call, and `gemma_plan_register` / `gemma_plan_run` do the same for
 one **EmbeddingGemma 2 text block** (`TextLayer::forward`: pre-norm bidirectional
 attention with qk-norms, the GELU-gated MLP, the PLE residual sub-block and
@@ -120,12 +120,31 @@ replays one `BlockPlan` per layer (`Mlp::None`, causal, `chunk: 0`) between its 
 router and expert stream (`--plan off`, or the `ROCKET_CLEF_PLAN=0` alias of it, keeps the
 legacy per-op path). `Backend`'s
 two kernels have defaults (the same `plan::exec` functions), so `EngineOps` is unchanged.
+
+**Vision plan ops (V1a)**: `vision_plan_register` / `vision_plan_run` do the same for one
+**vision-tower block** of Gemma 4 / EmbeddingGemma 2 (`VisionLayer::forward`). `ids` is
+`[7]` f32 (`qkv_fused, q, k, v, o, gate_up, down`, `0` = absent — exactly one of the
+fused q|k|v weight and the three per-projection ones, so both `--npu` pack forms
+register) and `params` is `[4*hidden + 2*head_dim]` (`input_norm | post_attn_norm |
+pre_ffn_norm | post_ffn_norm | q_norm | k_norm`); every present id and its `(K, N)` is
+validated against the fp16 registry at load. The plan is `attn_scale` 1.0,
+`AttnMask::None`, `v_norm = Some([])`, `RopeSpec::Axial`, `Mlp::GeluFused`, both
+post-norms, no PLE, `layer_scalar` 1.0; `vision_plan_run` takes `x` `[1, P, hidden]` and
+the tower's `[4, P, head_dim/4]` axial tables (`cos_x | sin_x | cos_y | sin_y`) and
+replays one whole-sequence attention call (`chunk: 0`). Vision plans are a third id
+space, and `stats()` reports `vision_plan_calls`/`vision_plan_values`. The mask kind
+needs no special case: `attention_window(…, -1)` is `MaskMode::None` and the plan's
+`whole` single record maps to the same program. **Not wired into `src/gemma/vision.rs`
+yet** (V1b).
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
 bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 13,312 and
 1,082,368 values (dense and chunked attention paths), EmbeddingGemma 2 geometry
 0 differing of 6,656 (s=13, dense) and 279,040 (s=545, chunk 512, ragged tail), sliding
-and full. `stats()` reports `plan_calls`/`plan_values` and
-`gemma_plan_calls`/`gemma_plan_values`; the crossing count now drops the in-place RoPE
+and full; `plan_selftest vision [p]` is the tower gate (768/12/12x64/3072, theta 10,000):
+0 differing of 9,984 at p=13 and 811,776 at p=1057, for the fused and the separate q|k|v
+form. `stats()` reports `plan_calls`/`plan_values`,
+`gemma_plan_calls`/`gemma_plan_values` and `vision_plan_calls`/`vision_plan_values`; the
+crossing count now drops the in-place RoPE
 bookkeeping (qwen3 13 tokens 452,608 -> 412,672) and adds the three normalized sub-block
 outputs the Gemma block adds before its residuals (identical 252,928 at s=13 for the
 selftest geometry, where the two terms cancel).

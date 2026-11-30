@@ -21,6 +21,13 @@
 //! the chunk width takes the whole-sequence attention call, above it the
 //! per-chunk `attention_window_block` schedule with a ragged tail; each run also
 //! covers the other schedule.
+//!
+//! Vision mode (`plan_selftest vision [patches]`) runs the EmbeddingGemma 2 /
+//! Gemma 4 **vision tower** block (`VisionLayer::forward`) at the tower geometry
+//! (hidden 768, 12/12 heads of 64, inter 3072, axial 2-D RoPE with theta 10,000,
+//! eps 1e-6): an unmasked whole-sequence attention call at scale 1.0, then the
+//! fused gate|up GELU MLP. Both attention forms register: the fused q|k|v pack
+//! (`--npu`'s default) and the three per-projection weights.
 
 use burn::prelude::*;
 use burn::tensor::Distribution;
@@ -480,14 +487,286 @@ fn arg(i: usize, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+// ---------------------------------------------------------------------------
+// EmbeddingGemma 2 / Gemma 4 vision tower
+// ---------------------------------------------------------------------------
+
+struct VisionGeom {
+    hidden: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    inter: usize,
+}
+
+struct VisionWeights {
+    /// The fused q|k|v pack (`pack3`), or the three separate projections.
+    qkv: Option<WeightId>,
+    q: Option<WeightId>,
+    k: Option<WeightId>,
+    v: Option<WeightId>,
+    o: WeightId,
+    gate_up: WeightId,
+    down: WeightId,
+    input_norm: Tensor<1>,
+    post_attn_norm: Tensor<1>,
+    pre_ffn_norm: Tensor<1>,
+    post_ffn_norm: Tensor<1>,
+    q_norm: Tensor<1>,
+    k_norm: Tensor<1>,
+    plan: u64,
+}
+
+fn build_vision(device: &Device, g: &VisionGeom, fused: bool) -> VisionWeights {
+    let qw = g.n_head * g.head_dim;
+    let kw = g.n_kv * g.head_dim;
+    let wq = rand2(qw, g.hidden, device);
+    let wk = rand2(kw, g.hidden, device);
+    let wv = rand2(kw, g.hidden, device);
+    let (qkv, q, k, v) = if fused {
+        (Some(burn_rocket::pack3(wq, wk, wv)), None, None, None)
+    } else {
+        (
+            None,
+            Some(burn_rocket::pack(wq)),
+            Some(burn_rocket::pack(wk)),
+            Some(burn_rocket::pack(wv)),
+        )
+    };
+    let o = burn_rocket::pack(rand2(g.hidden, qw, device));
+    let gate_up = burn_rocket::pack2(
+        rand2(g.inter, g.hidden, device),
+        rand2(g.inter, g.hidden, device),
+    );
+    let down = burn_rocket::pack(rand2(g.hidden, g.inter, device));
+
+    let input_norm = rand1(g.hidden, device);
+    let post_attn_norm = rand1(g.hidden, device);
+    let pre_ffn_norm = rand1(g.hidden, device);
+    let post_ffn_norm = rand1(g.hidden, device);
+    let q_norm = rand1(g.head_dim, device);
+    let k_norm = rand1(g.head_dim, device);
+
+    let ids: Vec<f32> = [qkv, q, k, v, Some(o), Some(gate_up), Some(down)]
+        .iter()
+        .map(|w| w.map_or(0.0, |w| w.id() as f32))
+        .collect();
+    let mut params: Vec<f32> = Vec::with_capacity(4 * g.hidden + 2 * g.head_dim);
+    for gamma in [
+        input_norm.clone(),
+        post_attn_norm.clone(),
+        pre_ffn_norm.clone(),
+        post_ffn_norm.clone(),
+        q_norm.clone(),
+        k_norm.clone(),
+    ] {
+        params.extend(gamma.into_data().try_to_vec::<f32>().unwrap());
+    }
+    let plan = burn_rocket::vision_plan_register(
+        Tensor::<1>::from_data(TensorData::new(ids, [7]), device),
+        Tensor::<1>::from_data(
+            TensorData::new(params, [4 * g.hidden + 2 * g.head_dim]),
+            device,
+        ),
+        g.hidden,
+        g.n_head,
+        g.n_kv,
+        g.head_dim,
+        g.inter,
+        1e-6,
+    );
+    VisionWeights {
+        qkv,
+        q,
+        k,
+        v,
+        o,
+        gate_up,
+        down,
+        input_norm,
+        post_attn_norm,
+        pre_ffn_norm,
+        post_ffn_norm,
+        q_norm,
+        k_norm,
+        plan,
+    }
+}
+
+/// The tower's axial 2-D RoPE over q/k `[1, p, heads, head_dim]`: the exact
+/// slice/mul/sub/cat composition of `AxialRope::apply` (physical `H-H-W-W`
+/// layout, `quarter = head_dim/4`), independent of the driver's host kernel.
+fn axial_rope_reference(x: Tensor<4>, rope: Tensor<3>, p: usize) -> Tensor<4> {
+    let [_b, _p, _h, d] = x.dims();
+    let half = d / 2;
+    let quarter = half / 2;
+    let axes = |i: usize| {
+        rope.clone()
+            .slice(s![i..i + 1, .., ..])
+            .reshape([1, p, 1, quarter])
+    };
+    let (cx, sx, cy, sy) = (axes(0), axes(1), axes(2), axes(3));
+    let xa = x.clone().slice(s![.., .., .., 0..quarter]);
+    let xb = x.clone().slice(s![.., .., .., quarter..half]);
+    let xc = x.clone().slice(s![.., .., .., half..half + quarter]);
+    let xd = x.slice(s![.., .., .., half + quarter..d]);
+    let y0 = xa.clone() * cx.clone() - xb.clone() * sx.clone();
+    let y1 = xb * cx + xa * sx;
+    let y2 = xc.clone() * cy.clone() - xd.clone() * sy.clone();
+    let y3 = xd * cy + xc * sy;
+    Tensor::cat(vec![y0, y1, y2, y3], 3)
+}
+
+/// The per-op composition of one vision block, written the way
+/// `VisionLayer::forward` writes it: pre-norm, q|k|v, qk-/v-norms, axial RoPE,
+/// unmasked whole-sequence attention at scale 1.0, o, post-norm, residual, the
+/// fused gate|up GELU MLP, post-norm, residual.
+#[allow(clippy::too_many_arguments)]
+fn vision_reference(x: Tensor<3>, rope: Tensor<3>, w: &VisionWeights, g: &VisionGeom) -> Tensor<3> {
+    let [_, p, _] = x.dims();
+    let qw = g.n_head * g.head_dim;
+    let kw = g.n_kv * g.head_dim;
+
+    let h = burn_rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
+    let (q, k, v) = if let Some(id) = &w.qkv {
+        let qkv = burn_rocket::matmul(h, id);
+        let q = qkv
+            .clone()
+            .slice(s![.., .., 0..qw])
+            .reshape([1, p, g.n_head, g.head_dim]);
+        let k = qkv
+            .clone()
+            .slice(s![.., .., qw..qw + kw])
+            .reshape([1, p, g.n_kv, g.head_dim]);
+        let v = qkv
+            .slice(s![.., .., qw + kw..qw + 2 * kw])
+            .reshape([1, p, g.n_kv, g.head_dim]);
+        (q, k, v)
+    } else {
+        (
+            burn_rocket::matmul(h.clone(), w.q.as_ref().expect("separate q"))
+                .reshape([1, p, g.n_head, g.head_dim]),
+            burn_rocket::matmul(h.clone(), w.k.as_ref().expect("separate k"))
+                .reshape([1, p, g.n_kv, g.head_dim]),
+            burn_rocket::matmul(h, w.v.as_ref().expect("separate v"))
+                .reshape([1, p, g.n_kv, g.head_dim]),
+        )
+    };
+    let q = burn_rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
+    let k = burn_rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
+    let v = burn_rocket::rms_norm_noscale(v, 1e-6);
+    let q = axial_rope_reference(q, rope.clone(), p);
+    let k = axial_rope_reference(k, rope, p);
+
+    let o = burn_rocket::attention_window(
+        q.reshape([1, p, qw]),
+        k.reshape([1, p, kw]),
+        v.reshape([1, p, kw]),
+        g.n_head,
+        g.n_kv,
+        g.head_dim,
+        1.0,
+        None,
+        -1,
+    );
+    let o = burn_rocket::matmul(o, &w.o);
+    let post = burn_rocket::rms_norm(o, w.post_attn_norm.clone(), 1e-6);
+    let x = x + post;
+
+    let h = burn_rocket::rms_norm(x.clone(), w.pre_ffn_norm.clone(), 1e-6);
+    let gu = burn_rocket::matmul(h, &w.gate_up);
+    let gate = gu.clone().slice(s![.., .., 0..g.inter]);
+    let up = gu.slice(s![.., .., g.inter..2 * g.inter]);
+    let d = burn_rocket::matmul(burn_rocket::gelu_mul(gate, up), &w.down);
+    let d = burn_rocket::rms_norm(d, w.post_ffn_norm.clone(), 1e-6);
+    x + d
+}
+
+/// The tower's axial tables for `p` patches on a `width`-column grid at theta
+/// 10,000: `[4, p, head_dim/4]` as `cos_x | sin_x | cos_y | sin_y`.
+fn axial_tables(g: &VisionGeom, p: usize, width: usize) -> Tensor<3> {
+    let spatial = g.head_dim / 2;
+    let n = spatial / 2;
+    let theta = 10_000f64;
+    let inv_freq: Vec<f32> = (0..n)
+        .map(|i| (1.0 / theta.powf((2.0 * i as f64) / spatial as f64)) as f32)
+        .collect();
+    let mut blocks: [Vec<f32>; 4] = [
+        Vec::with_capacity(p * n),
+        Vec::with_capacity(p * n),
+        Vec::with_capacity(p * n),
+        Vec::with_capacity(p * n),
+    ];
+    for i in 0..p {
+        let (x, y) = ((i % width) as f32, (i / width) as f32);
+        for f in &inv_freq {
+            let (ax, ay) = (x * *f, y * *f);
+            blocks[0].push(ax.cos());
+            blocks[1].push(ax.sin());
+            blocks[2].push(ay.cos());
+            blocks[3].push(ay.sin());
+        }
+    }
+    Tensor::<3>::from_data(
+        TensorData::new(blocks.concat(), [4, p, n]),
+        &Device::default(),
+    )
+}
+
+fn vision_case(device: &Device, g: &VisionGeom, p: usize, fused: bool) -> bool {
+    let w = build_vision(device, g, fused);
+    let x = Tensor::<3>::random([1, p, g.hidden], Distribution::Uniform(-1.0, 1.0), device);
+    let rope = axial_tables(g, p, 32);
+
+    let want = vec(vision_reference(x.clone(), rope.clone(), &w, g));
+    let got = vec(burn_rocket::vision_plan_run(x, rope, w.plan));
+
+    let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+    let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    eprintln!(
+        "plan_selftest vision: hidden={} heads={}/{} d={} inter={} p={p} \
+         qkv={} values={} differing={differing} peak={peak:.4e}",
+        g.hidden,
+        g.n_head,
+        g.n_kv,
+        g.head_dim,
+        g.inter,
+        if fused { "fused" } else { "separate" },
+        want.len()
+    );
+    if differing > 0 {
+        let first = want.iter().zip(&got).position(|(a, b)| a != b).unwrap();
+        eprintln!(
+            "  first difference at {first}: ref={} plan={}",
+            want[first], got[first]
+        );
+    }
+    differing == 0
+}
+
 fn main() {
     let device = Device::default();
     burn_rocket::init(3).expect("NPU context");
     burn_rocket::stats_reset();
 
-    let gemma = std::env::args().nth(1).as_deref() == Some("gemma");
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let gemma = mode == "gemma";
     let mut ok = true;
-    if gemma {
+    if mode == "vision" {
+        let p = arg(2, 13);
+        // The EmbeddingGemma 2 / Gemma 4 tower geometry (checkpoint config).
+        let g = VisionGeom {
+            hidden: 768,
+            n_head: 12,
+            n_kv: 12,
+            head_dim: 64,
+            inter: 3072,
+        };
+        // Both registrations: the fused q|k|v pack (the `--npu` default) and the
+        // per-projection form (`ROCKET_NPU_FUSED=0` / clipped linears).
+        ok &= vision_case(&device, &g, p, true);
+        ok &= vision_case(&device, &g, p, false);
+    } else if gemma {
         let s = arg(2, 13);
         let chunk = arg(3, 512);
         let sliding = arg(4, 0) != 0;
@@ -531,11 +810,14 @@ fn main() {
     let st = burn_rocket::stats();
     eprintln!(
         "plan_selftest: plan_calls={} plan_values={} gemma_plan_calls={} \
-         gemma_plan_values={} npu_calls={} convert={:.3}s npu={:.3}s",
+         gemma_plan_values={} vision_plan_calls={} vision_plan_values={} npu_calls={} \
+         convert={:.3}s npu={:.3}s",
         st.plan_calls,
         st.plan_values,
         st.gemma_plan_calls,
         st.gemma_plan_values,
+        st.vision_plan_calls,
+        st.vision_plan_values,
         st.calls,
         st.convert_s,
         st.npu_s

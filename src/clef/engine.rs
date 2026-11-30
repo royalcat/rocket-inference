@@ -1288,6 +1288,7 @@ fn plan_attention_hid(
         PlanInputs {
             x,
             ple_i: None,
+            axial: None,
             records: &records,
             pos0,
             prefix: prefix.map(|p| Prefix {

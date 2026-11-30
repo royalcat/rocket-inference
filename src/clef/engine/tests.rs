@@ -606,7 +606,7 @@ fn the_engine_layer_matches_the_legacy_layer() {
 #[test]
 fn the_plan_replay_matches_the_legacy_engine_layer() {
     use crate::clef::model::{ExpertSource, ExpertWeights, Rope};
-    use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, WeightSlot};
+    use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, RopeSpec, WeightSlot};
 
     let c = cfg();
     let (h, d) = (c.hidden, c.head_dim);
@@ -738,6 +738,7 @@ fn the_plan_replay_matches_the_legacy_engine_layer() {
         post_ffn_norm: None,
         ple: None,
         layer_scalar: 1.0,
+        rope: RopeSpec::Slice,
     })
     .expect("the Clef block spec is valid");
     let small: LayerSmall = w.clone().into();

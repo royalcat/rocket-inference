@@ -29,7 +29,7 @@ use super::st::{SafeFile, TensorInfo};
 use crate::util::plan::PlanSwitch;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, WeightSlot};
+use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, RopeSpec, WeightSlot};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -927,6 +927,7 @@ impl Backbone {
                     post_ffn_norm: None,
                     ple: None,
                     layer_scalar: 1.0,
+                    rope: RopeSpec::Slice,
                 },
                 Err(e) => {
                     eprintln!("clef: plan seam: layer {l} keeps the legacy path ({e:#})");

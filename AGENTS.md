@@ -2807,6 +2807,46 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   1,082,368. Housekeeping: `plan_from_env()` and its `ROCKET_CLEF_PLAN` read are deleted;
   the docs' older `ROCKET_CLEF_PLAN=0|1` commands still work through the alias.
   Details: `docs/experiments/clef-omni.md` "Plan switch (R5)".
+- **Plan seam (V1a, 2026-11-30, `plan-layer`): the vision-tower block primitives and the
+  two tower plan ops.** The last two pieces the EmbeddingGemma 2 **vision** block needs
+  are in the driver and the extension; **no model wiring yet** (`src/gemma/vision.rs` is
+  untouched, so serving is unchanged in this phase).
+  `rocket_npu::plan::block` gained `RopeSpec::{Slice (default), Axial}` on `DenseSpec`,
+  `Mlp::GeluFused { gate_up, down }` (one matmul over the fused `[gate | up]` weight, a
+  row split, `gelu*up`, down — the `pack2` form the tower's `--npu` pack produces),
+  `PlanInputs::axial: Option<&[f32]>` and `Backend::axial_rope` (default
+  `plan::exec::axial_rope_values`). An axial block requires `head_dim % 4 == 0` and
+  `4 * s * (head_dim/4)` table values laid out `[cos_x | sin_x | cos_y | sin_y]`, each
+  `[s, head_dim/4]` (the tower's `AxialRope`: `spatial = head_dim/2`, `n = spatial/2 =
+  head_dim/4`); its records carry empty `cos`/`sin` and skip the slice width check. The
+  math is `plan::host::axial_rope_row`: the head is `[x | y]` halves, each rotated in
+  quarter pairs (`out[j] = x[j]*c - x[j+q]*s`, `out[j+q] = x[j+q]*c + x[j]*s`), the same
+  three-rounding-step form `AxialRope::apply`'s tensor composition uses. Axial RoPE is
+  in-place, so `moved` is unchanged.
+  Burn side: `rocket_vision_plan_register(ids [7], params [4*hidden + 2*head_dim], …)` /
+  `rocket_vision_plan_run(x [1,P,hidden], rope [4,P,head_dim/4], plan)` (public
+  `burn_rocket::vision_plan_register`/`vision_plan_run`, `stats()` gained
+  `vision_plan_calls`/`vision_plan_values`, a third plan id space). `ids` is
+  `qkv_fused, q, k, v, o, gate_up, down` with `0` = absent: **exactly one** of the fused
+  q|k|v weight and the three separate ones, with `o`/`gate_up`/`down` required; every
+  present id and its `(K, N)` is validated against the fp16 resident registry at load,
+  like the text/decoder registrations. The block is `attn_scale` 1.0, `AttnMask::None`,
+  `v_norm = Some([])`, `RopeSpec::Axial`, `Mlp::GeluFused`, both post-norms, no PLE,
+  `layer_scalar` 1.0, and the run is one record, `pos0 = 0`, no prefix/capture,
+  `chunk = 0`.
+  **Mask-mode finding**: no switch was needed. `attention_window(…, -1)` (the tower's op)
+  maps to `MaskMode::None`, and the plan's single unprefixed record with every row in one
+  chunk sets `whole = true`, which `EngineOps` maps to `MaskMode::None` as well — the two
+  are the same program (the `NoneBlock` form only appears for a chunked/blocked call).
+  Gate: `plan_selftest vision [p]` (synthetic weights at the tower geometry: hidden 768,
+  12/12 heads of 64, inter 3072, theta 10,000, eps 1e-6) compares the plan against
+  `VisionLayer::forward`'s public-op composition (`burn_rocket::{rms_norm,
+  rms_norm_noscale, matmul, gelu_mul, attention_window}` plus `AxialRope::apply`'s
+  slice/mul/sub/cat rope written in the bin, **not** the driver helper), **both**
+  attention forms; board (`/root/rocket-v1a/`, services running, `taskset -c 0-3`):
+  `vision 13` 0 differing of 9,984 values per form, `vision 1057` 0 differing of 811,776
+  (whole-sequence attention), and `plan_selftest 1024 13` / `gemma 13 512 0|1` still
+  PASS with 0 differing of 13,312 / 1,082,368 and 6,656 / 279,040.
 
 ## Vulkan GPU probe (closed, negative; log §13)
 

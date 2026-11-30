@@ -37,7 +37,7 @@ pub use ext::{
     attention_causal_window, attention_window, attention_window_block, bf16_stream_mode, gelu_mul,
     gemma_plan_register, gemma_plan_run, init, matmul, pack, pack_i8, pack_qat, pack2, pack3,
     plan_register, plan_run, release_weight, rms_norm, rms_norm_noscale, rope_apply, silu_mul,
-    stats, stats_reset,
+    stats, stats_reset, vision_plan_register, vision_plan_run,
 };
 #[cfg(feature = "npu")]
 pub use ext::{clear_scratch, mem_stats, trim_scratch, trim_scratch_to};
