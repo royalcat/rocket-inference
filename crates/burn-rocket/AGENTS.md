@@ -99,12 +99,28 @@ residual -> PLE gate/gelu/projection/norm -> residual -> layer scalar`, with
 (scale-free for `v`) and `attention_values`. Activations are f32 (the f32 NPU body); a
 plan lives for the process lifetime, like the weights, and the two families have
 separate id spaces.
+The block itself is **not** in this crate: both registrations build a
+`rocket_npu::plan::DenseSpec` and store the driver's `BlockPlan`, and `*_run_impl`
+replays it through `EngineOps`, a zero-sized `rocket_npu::plan::Backend` that maps
+`WeightSlot` -> the resident fp16 ids and `AttnCall` -> `matmul_values` /
+`attention_values` with the `MaskMode` mapping (`Causal`/`CausalBlock`,
+`CausalWindow`/`CausalBlock{window}`, `Window`/`WindowBlock`, `None`/`NoneBlock`; the
+non-block variants apply when the call's `whole` flag is set). `EngineOps` locks the
+global engine per op because the values-level helpers lock it themselves and
+`std::sync::Mutex` is not reentrant. The registration validates the weight slots'
+`(K, N)` against the resident registry, so a mismatched pack fails at load; the qwen3
+op keeps its `causal_chunk` beside the block (`rocket_plan_run` carries no chunk width),
+the Gemma op takes the chunk per run (`chunk.max(1)`, the model's schedule) and its
+`--plan`/`ROCKET_PLAN` plumbing is unchanged.
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
-bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 1,792 and
-270,592 values (dense and chunked attention paths), EmbeddingGemma 2 geometry
+bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 13,312 and
+1,082,368 values (dense and chunked attention paths), EmbeddingGemma 2 geometry
 0 differing of 6,656 (s=13, dense) and 279,040 (s=545, chunk 512, ragged tail), sliding
 and full. `stats()` reports `plan_calls`/`plan_values` and
-`gemma_plan_calls`/`gemma_plan_values`.
+`gemma_plan_calls`/`gemma_plan_values`; the crossing count now drops the in-place RoPE
+bookkeeping (qwen3 13 tokens 452,608 -> 412,672) and adds the three normalized sub-block
+outputs the Gemma block adds before its residuals (identical 252,928 at s=13 for the
+selftest geometry, where the two terms cancel).
 
 The ops are **inference-only**: the extension macro generates no autodiff and calling
 them with an autodiff context panics inside Burn. The driver contexts are not

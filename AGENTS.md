@@ -2062,7 +2062,7 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 | `crates/burn-rocket/src/ext.rs` | the `RocketOps` Burn backend extension, the global NPU engine (`init`, `WeightId`, `burn_rocket::stats`) and the `Tensor`-level helpers (`pack`/`matmul`/`attention`, `attention_window`/`_block`, `attention_causal_window`, `attention_causal_block`/`_window`) |
 | `crates/burn-rocket/src/masks.rs` | host-built additive attention masks (causal, bidirectional band, causal sliding window, query-chunk band, query-chunk causal and causal-window) with unit tests |
 | `crates/burn-rocket/src/host.rs` | thin delegation to the driver's fused host kernels (`rocket_npu::plan::host`); the math and its tests live in `crates/rocket-npu/src/plan/host.rs` |
-| `crates/rocket-npu/src/plan/` | host glue for a driver-level block plan: `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer, with unit tests) and `exec` (their chunked values-level forms over plain `&[f32]` slices, the rayon `CHUNK = 8192` fan-outs a plan replay uses) |
+| `crates/rocket-npu/src/plan/` | the driver-owned block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block with its attention schedule (`chunk_plan`) and the `Backend` trait for the matmul + attention primitives; the Burn plan ops and Clef's engine are backends of it), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer, with unit tests) and `exec` (their chunked values-level forms over plain `&[f32]` slices, the rayon `CHUNK = 8192` fan-outs a plan replay uses) |
 | `crates/rocket-npu/tools/c-oracle/` | host-side C oracle (planner + regcmd dump for every matmul dtype, the PPU pool program and the average reciprocal, the conv plan/direct/dw/act programs and the int8 direct/depthwise programs), the `parity.py` dtype+pool+conv+int8conv parity harness, the board A/B benches used to validate the port (`ab_board.c` + `ab_compare.py` for the reduce/softmax, norm/vision/FFN/encoder, conv/transpose, int8-conv/pool/resize and – M9 – `sam|sam_ref|siglip|siglip_ref` raw-file A/B), and `build.sh` for the oracle itself |
 | `crates/rocket-npu/src/bin/` | `regcmd_dump` (planner/emitter parity, including `recip`/`emit-pool`, `conv`/`emit-conv`/`emit-conv-act` and `emit-conv-int8`/`emit-conv-dw-int8`), `selftest` (fp16 matmul), `attn_selftest` (attention: the chained A/B by default, `--oneshot` for the stateless entries vs the f64 ref, `--mha` for the encoder pair, `--host-sm 0|1` for the softmax placement, `--sm-ab` for the host-vs-on-NPU arm report, `--rowmajor-ab` for the row-handoff-vs-cube bit-identity gate, `--sat` for the planted score-saturation refusal, and an `--io flash|mha` raw-file mode for the C A/B), `int8_selftest` (`--dense`/`--prepacked-dense`/`--gw-one-shot`/`--prepacked-gw`), `int4_selftest` (`--dense`/`--prepacked`/`--gw-one-shot G`/`--prepacked-gw G`, plus `--kt-cap`), `int16_selftest`, `bf16_selftest` (the streaming engine vs the resident-weight extension and an f64 reference over an `M = 4/64/256/512` ladder, `--stream`/`--canon`/`--resident`/`--f16`/`--no-ref`/`--threads`/`--reps`, plus `[M K N]` for one shape), `tf32_selftest` (no args = the built-in shape list, vs a tf32-rounded f64 reference), `activation_selftest`, `reduce_selftest` (`--pool`/`--feature`/`--cumsum`/`--softmax`/`--shape C H W`/`--reps`, plus the `--io` raw-file mode), `ops_selftest` (`--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, per-family `--*-shape`, `--reps`, plus its own `--io` raw-file mode), `conv_selftest` (`--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`/`--all`, `--shape`/`--dw-shape`/`--conv1d-shape`/`--transpose-shape`, `--reps`, plus its own `--io` raw-file mode covering `conv_int8`, `conv_dw_int8`, the three pools and the two upscales), `encoders_selftest` (`--write-blob DIR`, `sam`/`siglip` with `--ref`/`--npu`/`--ctx N`/`--reps`/`--out`/`--hidden`/`--ref-in`/`--ref-out`, plus the `--io` mode covering `sam_ref`/`sam_npu`/`sam_ctx`/`siglip_ref`/`siglip_npu`/`siglip_ctx`), `q8_bench` (Q8_0-native projection probe: resident f16 `Context` vs group-wise `I8Context` at qwen3's shapes, `--reps`/`--threads`/`--groups 32,128,512`/`--rows`/`--only`, log §20) |
 | `crates/burn-rocket/examples/probe.rs` | low-level driver probe (open device, pack, matmul, verify vs CPU) |
@@ -2643,6 +2643,30 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   `ROCKET_PLAN=0` skip registration and match; `serve` (ports 8399/8390) returns 200 and
   logs the `plan:`/seam lines. Details: log §24; recipes `docs/recipes/qwen3.md`,
   `docs/recipes/embeddinggemma2.md`.
+- **Plan seam (R1, 2026-11-30, `plan-layer`): the driver owns the block plan.** The
+  block math moved out of `ext.rs` into `crates/rocket-npu/src/plan/block.rs`:
+  `BlockPlan`/`DenseSpec` (pre-norm attention with `Qkv::{Fused,Separate}`, qk-(v-)norms,
+  RoPE, the o projection with an optional post-norm, `Mlp::{Silu,Gelu,None}`, the PLE
+  residual, the layer scalar), `chunk_plan` (the whole-sequence vs query-chunk schedule
+  and each mask's key range — previously `plan_chunks`/`gemma_chunks`) and the
+  two-primitive `Backend` trait (`matmul(WeightSlot, ..)` + `attention(AttnCall)`, where
+  `WeightSlot` is an opaque caller-owned id and `AttnCall.whole` marks the dense call).
+  `burn-rocket` keeps its ABI, registries, wrappers and `stats()`: the two register ops
+  build a `DenseSpec` (and now validate the weight slots' `(K, N)` against the resident
+  fp16 registry, so a mismatched pack fails at load, not mid-run) and the run ops replay
+  the stored `BlockPlan` through `EngineOps`, a zero-sized `Backend` that locks the
+  global engine per op (the values-level helpers lock it themselves and the mutex is not
+  reentrant). `PlanOutput.moved` counts what crosses a step boundary — kernel/matmul/
+  attention outputs, the input rows and each attention call's q/k/v slices; in-place
+  transforms add nothing, so the in-place RoPE term is gone (qwen3 s=13 452,608 ->
+  412,672 per block) while the Gemma block's three normalized sub-block outputs are now
+  counted. Gates (host): fmt, clippy clean on `rocket-npu`/`burn-rocket`/the app,
+  `rocket-npu` 286 tests, `burn-rocket` 16, app 388 (26 ignored), release cross-builds.
+  Board (`/root/rocket-plan/`, services left running): `plan_selftest` qwen3 13 tokens
+  0 differing of 13,312 / chunked 1,082,368 and gemma 6,656 / 279,040 (sliding and full)
+  PASS; qwen3 `--device npu --dtype f32` default vs `ROCKET_PLAN=0` and emb2
+  `--attn-chunk 512` ditto are `cmp`-identical at 13/2,777 and 14/2,587 tokens. Details:
+  log §25. Next: R2, a Clef backend over the same `BlockPlan` with `Mlp::None`.
 
 ## Vulkan GPU probe (closed, negative; log §13)
 

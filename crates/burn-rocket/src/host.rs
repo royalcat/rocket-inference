@@ -7,7 +7,12 @@
 //!
 //! The chunked one-shot forms the plan executor uses are `rocket_npu::plan::exec`.
 
+// The per-op tensor routines use the chunked `exec` forms for the gated products;
+// these slice kernels stay re-exported as the crate's delegation layer (the
+// extension's `host` module is public-in-crate, and the tests pin them to the
+// driver's).
 #[cfg(feature = "npu")]
+#[allow(unused_imports)]
 pub(crate) use rocket_npu::plan::host::{gelu_mul, quantize_row_groups};
 
 #[cfg(all(test, feature = "npu"))]

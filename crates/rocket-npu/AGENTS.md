@@ -24,7 +24,7 @@ missing"). Start there rather than re-deriving it.
 | `src/matmul/` | planner (`plan`), cube layout, BO scratch, `run`, resident `Context`, int8/int4/tf32 one-shots, bf16 stream and resident bf16 |
 | `src/attn/` | flash attention (per-head, chained, tiled long-context, row-major handoff) and the fast host softmax |
 | `src/ops/` | activation/elementwise, reduce/softmax, norms, FFN, encoder, conv, conv-transpose, pool, resize, SAM and SigLIP |
-| `src/plan/` | host glue for a driver-level block plan: `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer — moved from `burn-rocket`, unit tested here) and `exec` (the chunked values-level forms over plain slices) |
+| `src/plan/` | the driver's block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block: attention sub-block, `Mlp::{Silu,Gelu,None}`, PLE residual, layer scalar — its attention schedule `chunk_plan` and the two-primitive `Backend` trait a family implements), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer — moved from `burn-rocket`, unit tested here) and `exec` (the chunked values-level forms over plain slices) |
 | `src/hw.rs`, `src/knobs.rs`, `src/error.rs` | hardware constants, `ROCKET_*` environment knobs, typed errors |
 | `src/bin/` | board self-tests and probes: `regcmd_dump`, `selftest`, `attn_selftest`, `int8/int4/int16/bf16/tf32_selftest`, `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`, `encoders_selftest`, `q8_bench`, `expert_bench` |
 | `tools/c-oracle/` | host C oracle + `parity.py` (plan/program byte-parity) and the board A/B scripts (`ab_board.c`, `ab_compare.py`); see its README |
@@ -32,7 +32,7 @@ missing"). Start there rather than re-deriving it.
 ## Commands
 
 ```sh
-cargo test -p rocket-npu                         # 276 host tests: planner, emitters, layout, refs, plan glue
+cargo test -p rocket-npu                         # 286 host tests: planner, emitters, layout, refs, plan glue
 cargo build -p rocket-npu --bin regcmd_dump
 python3 crates/rocket-npu/tools/c-oracle/parity.py                          # must print RESULT: PASS
 python3 crates/rocket-npu/tools/c-oracle/parity.py --env ROCKET_MM_STREAM=0 # legacy matrix
@@ -43,6 +43,29 @@ The parity oracle needs a host build of the C library pinned at `88cae6d`; see
 `tools/c-oracle/README.md`. Board self-tests are cross-built
 (`--target aarch64-unknown-linux-gnu --bin <name>`), copied to the board and run with
 `taskset -c 0-3`; the exact invocations are in the root AGENTS.md "Verification commands".
+
+## The block plan (`src/plan/block.rs`)
+
+One `BlockPlan` is a pre-norm dense decoder block replayed in the driver: pre-attention
+RMSNorm, `Qkv::{Fused,Separate}`, the qk-(v-)norms, RoPE, the **attention schedule**
+(`chunk_plan`: whole sequence at/below the chunk width, else query chunks with the
+causal / causal-window / band / full key range), the o projection with an optional
+post-norm before the residual (EmbeddingGemma 2), a dense `Mlp::{Silu,Gelu}` or
+`Mlp::None` (Clef stops after the attention residual and runs its own router + experts),
+the PLE residual, and `x * layer_scalar`. The two device primitives come from the
+caller's `Backend` (`matmul(WeightSlot, …)` + `attention(AttnCall)`, where an `AttnCall`
+is one query chunk with its absolute `q_start`/`kv_start`, the mask kind and a `whole`
+flag for the dense mask variants) — `WeightSlot` is an opaque caller-owned id, so the
+driver never touches a registry. `PlanOutput.moved` is the documented crossing count
+(every value a norm/activation/matmul/attention call wrote, plus the input rows and each
+attention call's q/k/v slices; in-place transforms add nothing).
+
+`burn-rocket`'s plan ops register a `DenseSpec` and replay it through `EngineOps`
+(`ext.rs`), which locks the global engine per op — the engine mutex is not reentrant, so
+a block run is a sequence of short critical sections, one per op, exactly like the per-op
+path. The unit tests here pin the schedule (`chunk_plan` vs the app's
+`causal_chunk_plan` and `TextAttention::forward`) and the op order/offsets with a
+counting mock backend.
 
 ## Known issues
 

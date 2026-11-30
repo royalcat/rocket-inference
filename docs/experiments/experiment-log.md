@@ -1421,3 +1421,69 @@ same 6/6 byte-identical outputs; emb2 is **1.12x** on its own `forward` timer (m
 `ple` residual projection, so those counters only describe the per-op path — expected,
 not a regression. P1's parity-era qwen3 samples (84.8 vs 70.8 s, busier board) were
 noise; on this quiet window the seam's saved host traffic is the visible 1.39x.
+
+## 25. Plan seam, R1: the driver owns the block plan (2026-11-30, branch `plan-layer`)
+
+R0 moved the seam's host kernels into `rocket-npu`; R1 moves the **block itself** there,
+so a non-Burn engine can replay the same math with its own weights. New
+`crates/rocket-npu/src/plan/block.rs`:
+
+* `BlockPlan::new(DenseSpec)` / `run(&mut impl Backend, PlanInputs)` — one pre-norm
+  decoder block: pre-attention norm, `Qkv::{Fused,Separate}`, qk-(v-)norms, RoPE,
+  attention, o, residual (optionally through emb2's post-norm), a dense
+  `Mlp::{Silu,Gelu}` or `Mlp::None`, the PLE residual and `x * layer_scalar`.
+* `chunk_plan(s, chunk, mask)` — the whole-sequence vs query-chunk schedule with the
+  key range per mask: causal `[0, q1)`, causal-window `[q0-(w-1), q1)`, band
+  `[q0-w, q1+w)`, full axis. Moved from `ext.rs`'s `plan_chunks`/`gemma_chunks`; the
+  tests now pin it against the app's `causal_chunk_plan` and `TextAttention::forward`.
+* `Backend::{matmul, attention}` — `WeightSlot(u64)` is an opaque caller-owned id, and
+  an `AttnCall` is one query chunk with its absolute `q_start`/`kv_start`, the mask kind
+  and a `whole` flag (set for the dense schedule) so a backend picks its dense mask
+  variant exactly where the pre-refactor code did.
+* `PlanOutput.moved` — the crossing count. The rule is "every value a norm, activation,
+  matmul or attention call wrote, plus the input rows and each attention call's q/k/v
+  slices; in-place transforms add nothing", so the in-place RoPE bookkeeping the old
+  executors carried is gone: qwen3 s=13 452,608 -> **412,672** values per block. The
+  Gemma block's three normalized sub-block outputs (post-attn, post-ffn, post-PLE) are
+  now counted (+3*hidden); at the selftest geometry that cancels the dropped rope term,
+  so its 252,928 at s=13 is unchanged.
+
+`burn-rocket` keeps its ABI, registries and wrappers: `rocket_plan_register` /
+`rocket_gemma_plan_register` build the `DenseSpec` (and now validate the four / nine
+weight slots' `(K, N)` against the resident fp16 registry, so a mismatched pack fails at
+load instead of mid-run), and the run ops replay the stored `BlockPlan` through
+`EngineOps`, a zero-sized `rocket_npu::plan::Backend`. `EngineOps` locks the global
+engine per op — the values-level helpers lock it themselves and the mutex is not
+reentrant — so a block run is a sequence of short critical sections, exactly the per-op
+path's pattern. `plan_attention`, `gemma_plan_attention`, `plan_chunks`, `gemma_chunks`
+and the two duplicated executor bodies are deleted; `gelu_mul_impl` now reuses
+`exec::gelu_mul_values`.
+
+Gates (host): `cargo fmt --all -- --check`; clippy clean on `rocket-npu --all-targets`
+(host + aarch64), `burn-rocket --all-targets` (host + aarch64) and
+`rocket-inference --no-default-features`; `cargo test -p rocket-npu` **286** pass
+(+10 block tests: the two schedules, the qwen3 and Gemma op order/offsets with a
+counting mock, the `Mlp::None` stop, the layer scalar, the `moved` accounting and the
+geometry/run-input refusals); `cargo test -p burn-rocket` 16 pass;
+`cargo test -p rocket-inference --no-default-features` 388 pass (26 ignored); release
+cross-builds of `rocket-inference` (aarch64 + `npu`) and `plan_selftest`.
+
+Board (`/root/rocket-plan/`, both live services left running, load ~4-5, cores 4-7 for
+the model runs):
+
+| gate | result |
+|---|---|
+| `plan_selftest 1024 13` | PASS, 0 differing of 13,312 (dense) and 1,082,368 (chunked) |
+| `plan_selftest gemma 13 512 0` | PASS, 0 differing of 6,656 and 279,040 |
+| `plan_selftest gemma 13 512 1` | PASS, 0 differing of 6,656 and 279,040 |
+| qwen3 `--device npu --dtype f32`, 13 tokens, default vs `ROCKET_PLAN=0` | `cmp`-identical |
+| qwen3 same, 2,777 tokens (`data/one_long.txt`) | `cmp`-identical (36.5 s vs 44.1 s, one sample each, contended board) |
+| emb2 `--device npu --dtype f32 --attn-chunk 512`, 14 tokens | `cmp`-identical |
+| emb2 same, 2,587 tokens | `cmp`-identical (`forward` 11.89 s vs 13.03 s, one sample each) |
+
+The walls are single contended samples, not a claim (P3's three-sample idle-board A/B
+stands at 1.39x / 1.12x).
+
+Left for R2: a Clef backend (`I8Context` projections + the host blocked attention)
+driving the same `BlockPlan` with `Mlp::None`, its router/expert mix running between
+blocks.
