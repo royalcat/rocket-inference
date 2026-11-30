@@ -318,6 +318,9 @@ pub struct Emb2Engine {
     /// Whether deferred towers pack their vision projections into resident NPU
     /// memory (`--npu`; `ROCKET_NPU_TOWERS=0` still disables the pack).
     pub npu_pack: bool,
+    /// The resolved `--plan` seam switch: a deferred vision tower registers its
+    /// block plans when it loads, like an eager one.
+    pub plan: crate::util::plan::PlanSwitch,
     pub max_tokens: usize,
     pub attn_chunk: usize,
     /// `--vision-attn`: the EmbeddingGemma 2 vision tower's attention kernel.
@@ -743,6 +746,7 @@ impl Emb2Engine {
                 self.dtype,
                 self.quant_q8,
                 self.npu_pack,
+                Some(self.plan),
                 need,
                 &self.device,
             )
@@ -800,6 +804,7 @@ impl Emb2Engine {
                 self.dtype,
                 self.quant_q8,
                 self.npu_pack,
+                Some(self.plan),
                 need,
                 &self.device,
             )

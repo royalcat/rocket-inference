@@ -563,4 +563,15 @@ impl ClippableLinear {
     pub fn drop_weight(&mut self, device: &Device) {
         drop_linear_weight(&mut self.linear, device);
     }
+
+    /// The resident NPU weight registered for this linear, if any.
+    ///
+    /// `lin` resolves the same handle by `ParamId` internally; the plan seam
+    /// registers a block once, so it must name every projection explicitly.
+    /// `None` for a linear that was never packed (a clipped one, a
+    /// `ROCKET_NPU_FUSED=0` group that stayed on the CPU, a CPU placement).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn npu_id(&self) -> Option<burn_rocket::WeightId> {
+        npu_lookup(&self.linear.weight)
+    }
 }

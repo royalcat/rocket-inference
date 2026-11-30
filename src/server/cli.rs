@@ -158,6 +158,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                     model_dir: model_dir.clone(),
                     quant_q8: load.quant_q8,
                     npu_pack: load.placement.vision,
+                    plan: load.plan,
                     max_tokens,
                     attn_chunk: load.attn_chunk,
                     vision_attn: load.placement.vision_attn(load.vision_attn_kernel),

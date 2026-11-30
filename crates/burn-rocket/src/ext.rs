@@ -1711,6 +1711,19 @@ pub fn release_weight(id: WeightId) {
     }
 }
 
+/// Release a registered vision block plan (its gammas and weight slots).
+///
+/// The handle becomes invalid afterwards. The idle unload of a deferred vision
+/// tower is the caller: a reload registers a fresh plan per layer, so without
+/// this the engine's plan map would grow by 16 blocks (~205 KiB) per reload. The
+/// weights the plan named are released separately with [`release_weight`].
+pub fn release_vision_plan(plan: u64) {
+    let mut guard = engine();
+    if let Some(e) = guard.as_mut() {
+        let _ = e.vision_plans.remove(&plan);
+    }
+}
+
 fn matmul_f16_values(m: usize, k: usize, id: u64, a16: &[f16]) -> (Vec<f32>, usize) {
     with_engine(|e| {
         let r = e

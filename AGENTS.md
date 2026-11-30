@@ -545,7 +545,9 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
 - **Vision tower round** (2026-10-24, log-gemma §18): the tower now has phase
   timers (`vision_stats`, `encode=` in `gemma embed|bench`, `encode_s` +
   `vision_attn` in serve; `ROCKET_VISION_LOG=1` prints one line per forward and,
-  on NPU builds, the NPU split of that forward). `--vision-attn npu|fused|blocked`
+  on NPU builds, the NPU split of that forward; under the plan seam (`--plan`,
+  V1b) the whole block is one call, so `attn` covers it and `kernel`/`mlp` read 0).
+  `--vision-attn npu|fused|blocked`
   (emb2 and serve; `npu` is the default under `--npu` since S2 §20, `fused` the
   CPU default since §18.3 and the explicit fallback, Gemma 4 keeps `blocked`)
   and `--npu` packs the tower's linears: `ClippableLinear::pack_npu` /
@@ -2847,6 +2849,66 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   `vision 13` 0 differing of 9,984 values per form, `vision 1057` 0 differing of 811,776
   (whole-sequence attention), and `plan_selftest 1024 13` / `gemma 13 512 0|1` still
   PASS with 0 differing of 13,312 / 1,082,368 and 6,656 / 279,040.
+
+- **Plan seam (V1b, 2026-11-30, `plan-layer`): the EmbeddingGemma 2 vision tower on the
+  seam.** `VisionLayer` gained `#[module(skip)] plan: Option<u64>` and
+  `register_plan(&VisionSpec)`: it registers when the layer's seven resident projections
+  are all present — exactly one of the fused q|k|v weight (`pack3`) or the three
+  per-projection ones, `o`, the **fused gate|up** (`pack2`; the plan's MLP is
+  `Mlp::GeluFused` only, so `ROCKET_NPU_FUSED=0` skips the layer) and `down` — plus the six
+  norm gammas, which stay on the CPU. `ClippableLinear::npu_id()` is the `ParamId`
+  registry lookup (`npu_weight_id`'s sibling for the tower's `..._proj.linear.weight`
+  naming), and `AxialRope::tables()` stacks `cos_x | sin_x | cos_y | sin_y` into the
+  `[4, p, head_dim/4]` f32 tensor the run op takes. `VisionTower::register_plans ->
+  (planned, total)` / `VisionTowers::register_plans` forward it; `VisionLayer::forward`
+  takes the plan when `attn == VisionAttn::Npu`, the activations are f32 and the glue is
+  on, and returns `(out, LayerTiming { attn: whole block, kernel: 0, mlp: 0 })`, so under
+  the plan `ROCKET_VISION_LOG`'s `attn` covers the entire block and `kernel`/`mlp` read 0.
+  New public op `burn_rocket::release_vision_plan(plan)` (the engine drops the block's
+  gammas/slots); `VisionTower::take_npu_weights` calls it on an idle unload, so a reload
+  does not grow the plan map (16 blocks ≈ 205 KiB per cycle).
+  `pack_vision_npu` takes `Option<PlanSwitch>` and prints one line after the
+  `towers: loaded vision` line: `vision: plan seam on N/16 layers (<reason>)`, or
+  `vision: plan seam skipped (<reason>, …)` for `ROCKET_NPU_TOWERS=0` / a non-f32 tower /
+  `ROCKET_GLUE=0`; nothing prints with the switch off (`--plan off`, or no `--npu` vision
+  stage). The switch travels from `ResolvedLoad.plan` through `load_towers` /
+  `load_towers_mmproj` (`Option<PlanSwitch>`: `None` on the CPU-only load path) and
+  `Emb2Engine.plan` (deferred tower loads) — no env read in the loader.
+  **Necessary companion change**: the vision block's five norm calls now go through
+  `gemma::layers::{rms_norm, rms_norm_noscale}` (the glue wrappers the text layer already
+  uses) instead of calling the `RmsNorm` module directly, because the plan executor is
+  `rms_norm_row` (`x * (mean(x²)+eps)^-0.5 * gamma`) while flex's `RmsNorm` computes
+  `(x / sqrt(..)) * gamma` — measured 317,739 of 393,216 f32 values differ between the
+  two, so without the wrapper the A/B could not be byte-identical. Under `--npu` (glue
+  on) the tower therefore shifts versus pre-V1b binaries: the same image embedding reads
+  cosine **0.9999943**, max|d| 4.5e-4, rms|d| 1.2e-4 (768-d normalized vector, no value
+  identical) against the V1a binary — inside the model's own f32-vs-HF band; CPU modes are
+  unchanged (the wrappers call `norm.forward`). `set_npu_glue(true)` moved to the top of
+  `load_model`'s NPU branch (before the eager tower pack) so an eager tower registers with
+  the same kernels a deferred one would.
+  Gates (host): fmt, clippy host + aarch64 `npu` (app, `rocket-npu`, `burn-rocket`),
+  `cargo test -p rocket-inference` 394, `-p rocket-npu` 295, `-p burn-rocket` 18, aarch64
+  release cross-build (`sha256 1c85176d…`). Board (`/root/rocket-v1b/`,
+  `/root/models/embeddinggemma-2`, services running, `taskset -c 0-3`, load 4.8-7.1):
+  image `data/cat.jpeg` (2394 patches)
+  3 interleaved samples per arm **`--plan off` 18.92/19.00/18.99 s vs `--plan on`
+  14.22/16.76/14.01 s** tower wall (medians 19.00 → 14.22, **1.34x**; `attn` 7.1 vs
+  13.6-16.3 s covering the whole block, `kernel`/`mlp` 0), the device work identical
+  (`npu 80 calls` both arms), all six outputs **`cmp`-identical**
+  (`sha256 dd8b7b81…`); 4-frame `data/test.mp4` one sample per arm (four tower lines
+  each) 7.91/7.93/6.89/7.35 s vs 6.87/5.75/5.89/6.24 s (30.08 → 24.75 s, **1.21x**,
+  per-frame axial tables), outputs `cmp`-identical (`a79821af…`); `plan_selftest vision
+  13` still PASS (0 of 9,984 per form) and `--plan auto` prints `vision: plan seam on
+  16/16 layers (--plan auto)` while `--plan off` prints no vision line; `ROCKET_NPU_TOWERS=0
+  --plan on` prints the skipped line and serves the CPU tower; `serve` (port 8399,
+  `--defer-towers`) loads the vision half, registers 16/16 and answers `/embed` 200
+  (`encode_s=20.84`, `vision_attn="npu"`); `serve --unload-idle 2` drops the half after
+  idle (`299 MiB NPU weights freed`), reloads it on the next image, registers 16/16
+  again and answers with the same vector. Pre-existing, unrelated: `--dtype bf16
+  --device npu` fails in the text load with an f32 `[1,1]` stub vs BF16 declared-tensor
+  mismatch (reproduced on the V1a binary); a bf16 tower on an NPU *vision* placement with
+  CPU text does load and prints `vision: plan seam skipped (--plan on, needs --dtype f32
+  + fused glue)`. Details: log-gemma §27.
 
 ## Vulkan GPU probe (closed, negative; log §13)
 

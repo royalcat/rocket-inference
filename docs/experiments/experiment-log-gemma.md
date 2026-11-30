@@ -2708,3 +2708,148 @@ board**: the NPU release path (the 65 resident vision weights, 0.28 GiB) is
 compile-checked on the aarch64 `npu` target; verify it there with
 `ROCKET_MEM_LOG=1` (the `weights` bytes must drop on unload and come back on the
 reload).
+
+## 27. The vision tower on the plan seam (V1b, 2026-11-30)
+
+The EmbeddingGemma 2 vision block now runs through
+`burn_rocket::{vision_plan_register, vision_plan_run}` (V1a) under `--plan`, the
+same switch qwen3, the emb2 text backbone and Clef already use. One extension
+call per block replaces the per-op sequence (pre-norm, q|k|v, qk-/v-norms, axial
+2-D RoPE, unmasked attention at scale 1.0, o, post-norm + residual, the fused
+gate|up GELU MLP, post-norm + residual) with the same kernels, so the output is
+**bit-identical**; `--plan off` (or `ROCKET_PLAN=0`) keeps the per-op path.
+
+Wiring: `VisionLayer` carries `#[module(skip)] plan: Option<u64>`;
+`register_plan` needs the seven resident projections (exactly one of the fused
+q|k|v weight or the three per-projection ones, `o`, the fused gate|up and
+`down`) and the six norm gammas (params `[4*hidden + 2*head_dim]`, the gammas
+stay host-side). Registration runs in `pack_vision_npu`, after
+`towers.pack_npu`, when the resolved switch is on **and** the model is f32 with
+the fused glue active; the line prints right after `towers: loaded vision`:
+
+```
+towers: loaded vision (F32, f32 for the NPU pack, 211 tensors) in 18.29s (resident 322 MiB anon), +65 weights packed (0.28 GiB NPU in 9.17s)
+vision: plan seam on 16/16 layers (--plan auto)
+```
+
+A skipped seam says why (`ROCKET_NPU_TOWERS=0 keeps the tower on the CPU`,
+`needs --dtype f32 + fused glue`); with the switch off no vision line prints.
+
+**The RMSNorm kernel had to move.** The plan executor's norm is
+`rms_norm_row` (`x * (mean(x²) + eps)^-0.5 * gamma`, one fused host pass), while
+`VisionLayer::forward` called the `RmsNorm` module directly and flex computes
+`(x / sqrt(mean(x²) + eps)) * gamma`. The two are not the same f32 function:
+on the dev host, 64 rows of 768 values, **317,739 of 393,216 values differ**
+(±1 ULP) between them. The block's five norm calls now go through
+`gemma::layers::{rms_norm, rms_norm_noscale}`, the glue wrappers the text
+backbone has used since P2, so under `--npu` the per-op tower and the plan run
+the same norm kernel; in CPU modes the wrappers call `norm.forward` and nothing
+changes. Consequence: under `--npu` (glue on) the tower moves relative to pre-V1b
+binaries — the same 2394-patch image reads cosine **0.9999943**, max|d| 4.5e-4,
+rms|d| 1.2e-4 (768-d normalized embedding, 0 of 768 values identical) against the
+V1a binary, i.e. inside the model's f32-vs-HF band (0.99998-0.999999) but not
+byte-identical. `--plan off` therefore matches *this* tree's per-op arm, not an
+older binary. `set_npu_glue(true)` moved to the top of `load_model`'s NPU
+branch so an eager tower registers before the pack (a deferred one already saw
+it set).
+
+### 27.1 Board A/B (2026-11-30)
+
+`/root/rocket-v1b/`, model `/root/models/embeddinggemma-2`, services running
+(the embed service shares the NPU), `taskset -c 0-3`, load average 4.8-7.1. Each
+sample is a fresh process:
+`embed --device npu --dtype f32 --defer-towers --image data/cat.jpeg --plan
+<arm>` with `ROCKET_VISION_LOG=1`.
+
+| arm | tower wall | `patch` | `attn` | `kernel` | `mlp` | `pool` | npu calls / convert / npu |
+|---|---|---|---|---|---|---|---|
+| off #1 | 18.92 s | 0.40 | 7.05 | 3.58 | 11.47 | 0.01 | 80 / 3.96 / 5.90 |
+| off #2 | 19.00 s | 0.40 | 7.13 | 3.45 | 11.46 | 0.01 | 80 / 3.85 / 6.13 |
+| off #3 | 18.99 s | 0.39 | 7.07 | 3.61 | 11.52 | 0.01 | 80 / 3.89 / 6.14 |
+| on #1 | **14.22 s** | 0.38 | 13.82 | 0 | 0 | 0.01 | 80 / 3.35 / 6.24 |
+| on #2 | 16.76 s | 0.44 | 16.30 | 0 | 0 | 0.01 | 80 / 4.31 / 6.56 |
+| on #3 | **14.01 s** | 0.41 | 13.59 | 0 | 0 | 0.01 | 80 / 3.28 / 6.04 |
+
+The table ran with the tree before the unload hook (`sha256 b9d64637…`); the
+final binary (`1c85176d…`, `release_vision_plan` added) reproduces the pair at
+20.23 s (off) vs 14.38 s (on) with the same `cmp`-identical vector.
+
+Medians 19.00 → 14.22 s, **1.34x** on the 2394-patch image (the on #2 sample
+landed in a load spike at 7.14). Under the plan `attn` is the whole block and
+`kernel`/`mlp` read 0, as designed. The device work is unchanged (`npu 80 calls`,
+~6.1 s of NPU wait in every arm) — the win is the host side: the per-op path pays
+8 device crossings per block plus flex's single-threaded scalar glue, while the
+plan replays the block over plain f32 slices with the rayon host kernels. The
+executor still moves **58,834,944 values per block** (x, every intermediate, the
+attention q/k/v slices, both residual outputs; `ROCKET_PLAN_LOG=1`), i.e. 3.76 GB
+of f32 traffic per image over 16 blocks.
+
+4-frame `data/test.mp4` (four tower forwards per run, 1170 patches each, one
+sample per arm):
+
+| arm | frame 1 | frame 2 | frame 3 | frame 4 | sum |
+|---|---|---|---|---|---|
+| off | 7.91 s | 7.93 s | 6.89 s | 7.35 s | 30.08 s |
+| on | 6.87 s | 5.75 s | 5.89 s | 6.24 s | **24.75 s** (1.21x) |
+
+`cmp` is silent in every pair: the six image runs all wrote
+`sha256 dd8b7b81e63cc5504486facba4eb43984696aa31bc3f9d24a692127e5d3c74c0`
+and both video runs `a79821af4d234e588f62dfe48de700e9afdfa7b53f04ceba5e87a1d8f6f83f98`.
+
+### 27.2 Line and switch checks
+
+| run | switch lines |
+|---|---|
+| `--plan auto` (default) | `plan: auto (on)`, `text: plan seam on 24/24 layers (--plan auto)`, `vision: plan seam on 16/16 layers (--plan auto)` |
+| `--plan off` | `plan: off`, no `vision:` plan line (the tower line shows the per-op phases) |
+| `ROCKET_NPU_TOWERS=0 --plan on` | `vision: plan seam skipped (--plan on, ROCKET_NPU_TOWERS=0 keeps the tower on the CPU)`, tower served from the CPU (901 MiB anon, 7.65 s load) |
+| `--dtype bf16`, CPU text + NPU vision, `--plan on` | `vision: plan seam skipped (--plan on, needs --dtype f32 + fused glue)`, per-op tower |
+
+`serve --defer-towers --port 8399` (port 8399, `--device npu --dtype f32`): the
+first image request loaded the half, printed `vision: plan seam on 16/16 layers
+(--plan auto)` and answered `/embed` 200 (`encode_s=20.84`,
+`vision_attn="npu"`, 768 values). `plan_selftest vision 13` (the Burn side) still
+prints `RESULT: PASS` with 0 differing of 9,984 values per attention form.
+
+**Unload/reload**: a plan is a fixed id in the extension's third id space, and a
+reload after an idle unload registers a fresh plan per layer, so the old blocks
+would accumulate (16 × ≈12.8 KiB of gammas ≈ 205 KiB per cycle). New op
+`burn_rocket::release_vision_plan(plan)` drops one;
+`VisionTower::take_npu_weights` (already the unload hook for the fused
+`pack2`/`pack3` handles) now also releases each layer's plan. `serve
+--unload-idle 2` on the final binary: first image loads the half and registers
+16/16, the reaper logs `towers: unloaded vision after idle, 299 MiB NPU weights
+freed`, the second image reloads it, prints `vision: plan seam on 16/16 layers
+(--plan auto)` again and returns the **same 768 values** (200 on both requests).
+
+**Pre-existing, found on the way**: `--dtype bf16 --device npu` fails in the
+text load — `language_model.*` projections are stubbed as f32 `[1, 1]`
+parameters while the checkpoint declares BF16, and the store rejects the dtype
+mismatch (`provider produced F32 Shape { dims: [1, 1] }, but the tensor declared
+BF16 ...`). Reproduced on the V1a board binary (`/root/rocket-plan/`), so it
+predates this round and is not caused by the tower work.
+
+### 27.3 Reproduce
+
+```sh
+# host gates
+cargo fmt --all -- --check
+cargo clippy -p rocket-inference --no-default-features
+cargo clippy -p rocket-inference --target aarch64-unknown-linux-gnu --no-default-features --features npu
+cargo test -p rocket-inference --no-default-features    # 393
+cargo test -p rocket-npu                                # 295
+cargo test -p burn-rocket                               # 18
+cargo build --release -p rocket-inference --target aarch64-unknown-linux-gnu \
+    --no-default-features --features npu
+
+# board (cores 0-3; the live services share the NPU, so read the samples)
+ROCKET_VISION_LOG=1 taskset -c 0-3 ./rocket-inference embed \
+    --model-dir /root/models/embeddinggemma-2 --device npu --dtype f32 \
+    --defer-towers --image data/cat.jpeg --plan off --out /tmp/v_off.json
+ROCKET_VISION_LOG=1 taskset -c 0-3 ./rocket-inference embed \
+    --model-dir /root/models/embeddinggemma-2 --device npu --dtype f32 \
+    --defer-towers --image data/cat.jpeg --plan on --out /tmp/v_on.json
+cmp /tmp/v_off.json /tmp/v_on.json        # silent
+# ... and --video data/test.mp4, --plan auto|off, ROCKET_PLAN=0, ROCKET_NPU_TOWERS=0
+taskset -c 0-3 ./plan_selftest vision 13  # RESULT: PASS
+```

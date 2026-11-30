@@ -690,6 +690,13 @@ impl VisionTowers {
         (weights, bytes)
     }
 
+    /// Register the vision tower's block plans (the plan seam, `--plan`).
+    /// Returns `(planned, total)`; see [`VisionTower::register_plans`].
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn register_plans(&mut self) -> (usize, usize) {
+        self.vision_tower.register_plans()
+    }
+
     /// Release the resident NPU weights a `--npu` pack installed for this half
     /// (the module is about to be dropped by an idle unload). A no-op when the
     /// half was not packed.

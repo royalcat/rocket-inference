@@ -152,8 +152,8 @@ impl Family {
     }
 
     /// A block-plan executor (`--plan`): qwen3's decoder block,
-    /// EmbeddingGemma 2's text layer and Clef-Omni's attention sub-block each
-    /// run per extension call.
+    /// EmbeddingGemma 2's text layer and vision-tower block, and Clef-Omni's
+    /// attention sub-block each run per extension call.
     pub fn supports_plan(self) -> bool {
         matches!(self, Self::Qwen3Embed | Self::Emb2 | Self::Clef)
     }

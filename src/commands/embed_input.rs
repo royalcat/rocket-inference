@@ -227,6 +227,7 @@ pub fn maybe_load_towers(
             load.dtype,
             load.quant_q8 && load.npu_dtype != NpuDtype::Int8,
             load.placement.vision,
+            Some(load.plan),
             need,
             device,
         )?;

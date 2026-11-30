@@ -134,8 +134,15 @@ the tower's `[4, P, head_dim/4]` axial tables (`cos_x | sin_x | cos_y | sin_y`) 
 replays one whole-sequence attention call (`chunk: 0`). Vision plans are a third id
 space, and `stats()` reports `vision_plan_calls`/`vision_plan_values`. The mask kind
 needs no special case: `attention_window(…, -1)` is `MaskMode::None` and the plan's
-`whole` single record maps to the same program. **Not wired into `src/gemma/vision.rs`
-yet** (V1b).
+`whole` single record maps to the same program. `release_vision_plan(plan)` drops a
+registered vision block (its gammas and slots) — the idle unload of a deferred tower is
+the caller, since a reload registers a fresh plan per layer. The tower wiring (V1b):
+`src/gemma/vision.rs` `VisionLayer::register_plan` (called from `pack_vision_npu` after
+`pack_npu` under `--plan`) and the plan branch of `VisionLayer::forward` (NPU attention,
+f32 activations, glue on); the block's norms go through
+`gemma::layers::{rms_norm, rms_norm_noscale}` so the per-op path runs the same fused
+kernel the executor does — without that the two arms are not bit-identical (flex's
+`RmsNorm` divides by `sqrt(..)` instead of multiplying by the reciprocal).
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
 bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 13,312 and
 1,082,368 values (dense and chunked attention paths), EmbeddingGemma 2 geometry
