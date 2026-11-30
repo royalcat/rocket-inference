@@ -4,7 +4,7 @@
 //! Every decoder layer rotates q and k after their QK-norm. The app has two CPU
 //! forms and this probe measures both against a possible NPU form:
 //!
-//! * `host-fused` — `burn_rocket::rope_apply`, the deployed one-pass rayon kernel
+//! * `host-fused` — `rocket_inference::rocket::rope_apply`, the deployed one-pass rayon kernel
 //!   (`src/host.rs::rope_row`): read both halves, two multiplies, one add, write.
 //! * `host-composite` — `RopeCache::apply`, the flex tensor-op form used when the
 //!   fused glue is off: 15 tensor ops per call (2 tables sliced/reshaped/cast,
@@ -35,9 +35,9 @@ use std::time::Instant;
 
 use burn::prelude::*;
 use burn::tensor::{DType, TensorData};
-use burn_rocket::half::{bf16, f16};
-use burn_rocket::npu::Device as NpuDevice;
-use burn_rocket::npu::ops::activation;
+use rocket_inference::rocket::half::{bf16, f16};
+use rocket_npu::Device as NpuDevice;
+use rocket_npu::ops::activation;
 
 #[path = "../util/rope.rs"]
 mod rope;
@@ -341,8 +341,16 @@ fn run_arm(
             let mut k = k0.clone();
             for _ in 0..layers {
                 // A fresh projection per layer: the same work, one rotation per input.
-                q = burn_rocket::rope_apply(q0.clone(), cache.cos_rows(0, m), cache.sin_rows(0, m));
-                k = burn_rocket::rope_apply(k0.clone(), cache.cos_rows(0, m), cache.sin_rows(0, m));
+                q = rocket_inference::rocket::rope_apply(
+                    q0.clone(),
+                    cache.cos_rows(0, m),
+                    cache.sin_rows(0, m),
+                );
+                k = rocket_inference::rocket::rope_apply(
+                    k0.clone(),
+                    cache.cos_rows(0, m),
+                    cache.sin_rows(0, m),
+                );
             }
             ArmOut { q, k, split }
         }

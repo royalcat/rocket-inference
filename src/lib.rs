@@ -23,6 +23,8 @@ mod family;
 mod gemma;
 mod qwen35_intent;
 mod qwen3_embedding;
+#[cfg(feature = "npu")]
+pub mod rocket;
 mod server;
 mod util;
 

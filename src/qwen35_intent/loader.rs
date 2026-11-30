@@ -328,15 +328,15 @@ fn npu_pack(
     device: &Device,
     opts: &IntentLoadOptions,
     packed: &mut Packed,
-) -> Result<burn_rocket::WeightId> {
+) -> Result<crate::rocket::WeightId> {
     let w = read2_at(ckpt, key, opts.text_dtype(), device)?.cast(DType::F32);
     let [n, k] = w.shape().dims::<2>();
     let id = match opts.npu_int8 {
         Some(group) => {
             check_int8_pack(key, n, k, group)?;
-            burn_rocket::pack_i8(w, group)
+            crate::rocket::pack_i8(w, group)
         }
-        None => burn_rocket::pack(w),
+        None => crate::rocket::pack(w),
     };
     packed.add(n, k, opts.npu_int8);
     Ok(id)
@@ -352,7 +352,7 @@ fn npu_pack2(
     device: &Device,
     opts: &IntentLoadOptions,
     packed: &mut Packed,
-) -> Result<burn_rocket::WeightId> {
+) -> Result<crate::rocket::WeightId> {
     let wa = read2_at(ckpt, a, opts.text_dtype(), device)?.cast(DType::F32);
     let wb = read2_at(ckpt, b, opts.text_dtype(), device)?.cast(DType::F32);
     let [na, k] = wa.shape().dims::<2>();
@@ -364,9 +364,9 @@ fn npu_pack2(
     let id = match opts.npu_int8 {
         Some(group) => {
             check_int8_pack(&format!("{a} + {b}"), n, k, group)?;
-            burn_rocket::pack_i8(cat_group(vec![wa, wb]), group)
+            crate::rocket::pack_i8(cat_group(vec![wa, wb]), group)
         }
-        None => burn_rocket::pack2(wa, wb),
+        None => crate::rocket::pack2(wa, wb),
     };
     packed.add(n, k, opts.npu_int8);
     Ok(id)
@@ -383,7 +383,7 @@ fn npu_pack3(
     device: &Device,
     opts: &IntentLoadOptions,
     packed: &mut Packed,
-) -> Result<burn_rocket::WeightId> {
+) -> Result<crate::rocket::WeightId> {
     let wa = read2_at(ckpt, a, opts.text_dtype(), device)?.cast(DType::F32);
     let wb = read2_at(ckpt, b, opts.text_dtype(), device)?.cast(DType::F32);
     let wc = read2_at(ckpt, c, opts.text_dtype(), device)?.cast(DType::F32);
@@ -397,9 +397,9 @@ fn npu_pack3(
     let id = match opts.npu_int8 {
         Some(group) => {
             check_int8_pack(&format!("{a} + {b} + {c}"), n, k, group)?;
-            burn_rocket::pack_i8(cat_group(vec![wa, wb, wc]), group)
+            crate::rocket::pack_i8(cat_group(vec![wa, wb, wc]), group)
         }
-        None => burn_rocket::pack3(wa, wb, wc),
+        None => crate::rocket::pack3(wa, wb, wc),
     };
     packed.add(n, k, opts.npu_int8);
     Ok(id)
@@ -430,7 +430,7 @@ pub fn load_intent_model(
 
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if opts.npu {
-        burn_rocket::init(opts.npu_threads)
+        crate::rocket::init(opts.npu_threads)
             .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
     }
     #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]

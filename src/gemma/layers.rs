@@ -83,7 +83,7 @@ pub(crate) fn lin<const D: usize>(l: &Linear, x: Tensor<D>) -> Tensor<D> {
     if let Some(id) = npu_lookup(&l.weight)
         && id.is_qat()
     {
-        return burn_rocket::matmul(x, &id);
+        return crate::rocket::matmul(x, &id);
     }
     let srq = srq_lookup(&l.weight);
     let x = match srq {
@@ -103,7 +103,7 @@ fn linear_body<const D: usize>(l: &Linear, x: Tensor<D>) -> Tensor<D> {
         // Generation packs weights for prefill only: decode keeps the CPU
         // copies (NPU matmuls pad M to 256, so M=1 would be wasted work).
         if !npu_prefill_only() || prefill_mode() {
-            return burn_rocket::matmul(x, &id);
+            return crate::rocket::matmul(x, &id);
         }
     }
     if is_quantized() {
@@ -156,7 +156,7 @@ pub fn npu_glue() -> bool {
 pub(crate) fn gelu_mul<const D: usize>(gate: Tensor<D>, up: Tensor<D>) -> Tensor<D> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu_glue() {
-        return burn_rocket::gelu_mul(gate, up);
+        return crate::rocket::gelu_mul(gate, up);
     }
     gelu_approximate(gate) * up
 }
@@ -165,7 +165,7 @@ pub(crate) fn gelu_mul<const D: usize>(gate: Tensor<D>, up: Tensor<D>) -> Tensor
 pub(crate) fn rms_norm<const D: usize>(norm: &RmsNorm, x: Tensor<D>) -> Tensor<D> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu_glue() {
-        return burn_rocket::rms_norm(x, norm.gamma.val(), norm.epsilon);
+        return crate::rocket::rms_norm(x, norm.gamma.val(), norm.epsilon);
     }
     norm.forward(x)
 }
@@ -174,7 +174,7 @@ pub(crate) fn rms_norm<const D: usize>(norm: &RmsNorm, x: Tensor<D>) -> Tensor<D
 pub(crate) fn rms_norm_noscale<const D: usize>(x: Tensor<D>, eps: f64) -> Tensor<D> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu_glue() {
-        return burn_rocket::rms_norm_noscale(x, eps);
+        return crate::rocket::rms_norm_noscale(x, eps);
     }
     crate::gemma::rms_norm_noscale(x, eps)
 }
@@ -184,7 +184,7 @@ pub(crate) fn rms_norm_noscale<const D: usize>(x: Tensor<D>, eps: f64) -> Tensor
 pub(crate) fn rope_apply(x: Tensor<4>, cos: Tensor<2>, sin: Tensor<2>) -> Tensor<4> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu_glue() {
-        return burn_rocket::rope_apply(x, cos, sin);
+        return crate::rocket::rope_apply(x, cos, sin);
     }
     let [_, s, _, d] = x.dims();
     let half = d / 2;
@@ -248,12 +248,12 @@ pub(crate) fn apply_srq<const D: usize>(x: Tensor<D>, scale: f32) -> Tensor<D> {
 /// Packed NPU weights by `ParamId` value.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 static NPU_WEIGHTS: std::sync::Mutex<
-    Option<std::collections::HashMap<u64, burn_rocket::WeightId>>,
+    Option<std::collections::HashMap<u64, crate::rocket::WeightId>>,
 > = std::sync::Mutex::new(None);
 
 /// Register a packed weight for `param` (the caller drops the CPU copy).
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn register_npu_weight(param: &Param<Tensor<2>>, id: burn_rocket::WeightId) {
+pub fn register_npu_weight(param: &Param<Tensor<2>>, id: crate::rocket::WeightId) {
     let mut guard = NPU_WEIGHTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -265,7 +265,7 @@ pub fn register_npu_weight(param: &Param<Tensor<2>>, id: burn_rocket::WeightId) 
 /// Register a packed weight by raw `ParamId` (the QAT per-channel int8 path
 /// packs inside the checkpoint adapter, before the params can be named).
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn register_npu_weight_id(param: burn::module::ParamId, id: burn_rocket::WeightId) {
+pub fn register_npu_weight_id(param: burn::module::ParamId, id: crate::rocket::WeightId) {
     let mut guard = NPU_WEIGHTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -305,7 +305,7 @@ pub fn release_module_npu_weights<M: burn::module::Module>(module: &M) -> usize 
         }
     }
     for id in &releases {
-        burn_rocket::release_weight(*id);
+        crate::rocket::release_weight(*id);
     }
     releases.len()
 }
@@ -314,15 +314,15 @@ pub fn release_module_npu_weights<M: burn::module::Module>(module: &M) -> usize 
 /// checkpoints under `--npu-dtype int8`); `logits` uses it instead of the dense
 /// head tensor.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-static NPU_HEAD: std::sync::OnceLock<burn_rocket::WeightId> = std::sync::OnceLock::new();
+static NPU_HEAD: std::sync::OnceLock<crate::rocket::WeightId> = std::sync::OnceLock::new();
 
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn set_npu_head(id: burn_rocket::WeightId) {
+pub fn set_npu_head(id: crate::rocket::WeightId) {
     let _ = NPU_HEAD.set(id);
 }
 
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn npu_head() -> Option<burn_rocket::WeightId> {
+pub fn npu_head() -> Option<crate::rocket::WeightId> {
     NPU_HEAD.get().copied()
 }
 
@@ -330,11 +330,11 @@ pub fn npu_head() -> Option<burn_rocket::WeightId> {
 /// `take_qat_packed` hands them to the loader to bind to their `ParamId`s.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 static QAT_PACKED: std::sync::Mutex<
-    Option<std::collections::HashMap<String, burn_rocket::WeightId>>,
+    Option<std::collections::HashMap<String, crate::rocket::WeightId>>,
 > = std::sync::Mutex::new(None);
 
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn stash_qat_packed(path: String, id: burn_rocket::WeightId) {
+pub fn stash_qat_packed(path: String, id: crate::rocket::WeightId) {
     QAT_PACKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -343,7 +343,7 @@ pub fn stash_qat_packed(path: String, id: burn_rocket::WeightId) {
 }
 
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn take_qat_packed() -> std::collections::HashMap<String, burn_rocket::WeightId> {
+pub fn take_qat_packed() -> std::collections::HashMap<String, crate::rocket::WeightId> {
     QAT_PACKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -352,7 +352,7 @@ pub fn take_qat_packed() -> std::collections::HashMap<String, burn_rocket::Weigh
 }
 
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-fn npu_lookup(param: &Param<Tensor<2>>) -> Option<burn_rocket::WeightId> {
+fn npu_lookup(param: &Param<Tensor<2>>) -> Option<crate::rocket::WeightId> {
     let guard = NPU_WEIGHTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -365,7 +365,7 @@ fn npu_lookup(param: &Param<Tensor<2>>) -> Option<burn_rocket::WeightId> {
 /// handles themselves: `lin` resolves them by `ParamId` internally, but the
 /// block plan is registered once at load and must name every projection.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn npu_weight_id(param: &Param<Tensor<2>>) -> Option<burn_rocket::WeightId> {
+pub fn npu_weight_id(param: &Param<Tensor<2>>) -> Option<crate::rocket::WeightId> {
     npu_lookup(param)
 }
 
@@ -467,7 +467,7 @@ pub fn drop_linear_weight(lin: &mut Linear, device: &Device) {
 pub fn pack_linear_into_npu(lin: &mut Linear, device: &Device, keep_cpu: bool) -> (usize, usize) {
     let tensor = weight_nk(lin, device);
     let [n, k] = tensor.shape().dims::<2>();
-    let id = burn_rocket::pack(tensor);
+    let id = crate::rocket::pack(tensor);
     register_npu_weight(&lin.weight, id);
     if !keep_cpu {
         drop_linear_weight(lin, device);
@@ -571,7 +571,7 @@ impl ClippableLinear {
     /// `None` for a linear that was never packed (a clipped one, a
     /// `ROCKET_NPU_FUSED=0` group that stayed on the CPU, a CPU placement).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub(crate) fn npu_id(&self) -> Option<burn_rocket::WeightId> {
+    pub(crate) fn npu_id(&self) -> Option<crate::rocket::WeightId> {
         npu_lookup(&self.linear.weight)
     }
 }

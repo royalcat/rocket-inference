@@ -2,11 +2,11 @@
 //! masked op and the f64 host oracle.
 //!
 //! The chunked path is what makes long causal prompts fit on the board: per
-//! chunk, `burn_rocket::attention_causal_block` runs a query chunk against only
+//! chunk, `rocket_inference::rocket::attention_causal_block` runs a query chunk against only
 //! its key prefix, so the additive mask and the score matrix stay `[C, q1]`
 //! instead of the model's `[n, n]`. This binary pins the numerics:
 //!
-//! * `dense` — `burn_rocket::attention(.., is_causal = true)` or
+//! * `dense` — `rocket_inference::rocket::attention(.., is_causal = true)` or
 //!   `attention_causal_window(.., window)` over the whole sequence;
 //! * `chunk-N` — the app helper (`src/util/causal.rs`,
 //!   compiled from the same source file) with a chunk width of `N`;
@@ -30,20 +30,48 @@
 //! (its `[n, n]` mask is what a 30k run cannot afford) and the oracle, so the
 //! chunked path's footprint can be measured at lengths where the dense one dies.
 
+// The probe drives the device; a host build with `--features npu` compiles the
+// file (the package's host compile check) but only `main`'s aarch64 arm uses the
+// helpers, so the rest is dead there.
+#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code, unused_imports))]
+
+// The probe only calls `causal_attention`; the rest of the included module is dead
+// here, so the allow sits on this side of the gate (the module carries its own
+// `dead_code` allow on non-aarch64 builds, and two copies of it warn).
 #[path = "../util/causal.rs"]
-#[allow(dead_code)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 mod causal;
+
+/// `src/util/causal.rs` names the app's extension ops as `crate::rocket::…`; inside
+/// the library crate that is the module itself, and in this bin it is this alias.
+#[cfg(target_arch = "aarch64")]
+mod rocket {
+    pub use rocket_inference::rocket::*;
+}
 
 use std::time::Instant;
 
 use burn::prelude::*;
-use burn_rocket::half::f16;
+use rocket_inference::rocket::half::f16;
 
 /// qwen3-embedding-0.6b's attention geometry.
 const HEADS: usize = 16;
 const KV_HEADS: usize = 8;
 const HEAD_DIM: usize = 128;
 
+/// The app helper this probe pins is the NPU device path, which exists on aarch64
+/// (`src/util/causal.rs`'s `causal_attention` gate); the package still compiles on
+/// a host with `--features npu`, so the entry point is gated instead of the file.
+#[cfg(not(target_arch = "aarch64"))]
+fn main() {
+    eprintln!(
+        "causal_attn_bench drives the NPU: build it for aarch64 \
+         (--target aarch64-unknown-linux-gnu --features npu)"
+    );
+    std::process::exit(2);
+}
+
+#[cfg(target_arch = "aarch64")]
 fn main() {
     let mut n = 1024usize;
     let mut chunks = vec![256usize, 1024];
@@ -101,7 +129,7 @@ fn main() {
     let device = Device::flex();
     // The app's NPU path: 5 worker threads (the engine serializes them; the
     // attention op fans heads out over this many device contexts).
-    burn_rocket::init(5).expect("rocket init");
+    rocket_inference::rocket::init(5).expect("rocket init");
     println!(
         "causal block attention: n {n}, keys {kn}, heads {h} (kv heads {kv}), head_dim {d}, \
          window {window:?}, chunks {chunks:?}, reps {reps}"
@@ -131,7 +159,7 @@ fn main() {
 
     let run_dense = || {
         if let Some(w) = window {
-            burn_rocket::attention_causal_window(
+            rocket_inference::rocket::attention_causal_window(
                 qf.clone(),
                 kf.clone(),
                 vf.clone(),
@@ -143,7 +171,7 @@ fn main() {
                 w as i64,
             )
         } else {
-            burn_rocket::attention(
+            rocket_inference::rocket::attention(
                 qf.clone(),
                 kf.clone(),
                 vf.clone(),
@@ -248,7 +276,7 @@ fn main() {
         }
     }
 
-    let st = burn_rocket::stats();
+    let st = rocket_inference::rocket::stats();
     println!(
         "npu stats: {:.1} ms convert, {:.1} ms device, {} calls; RssAnon {} MiB",
         st.convert_s * 1e3,
@@ -324,7 +352,7 @@ fn oracle(
         }
     }
     let mut oh = vec![f16::ZERO; h * n * d];
-    burn_rocket::npu::attn::flash_attn_ref(
+    rocket_npu::attn::flash_attn_ref(
         n,
         n,
         d,
@@ -353,7 +381,7 @@ fn oracle(
 
 /// The engine's live attention BO+host bytes (MiB), for the footprint claim.
 fn attn_mib() -> u64 {
-    burn_rocket::mem_stats()
+    rocket_inference::rocket::mem_stats()
         .map(|m| ((m.attention_bo_bytes + m.attention_host_bytes) / (1024 * 1024)) as u64)
         .unwrap_or(0)
 }

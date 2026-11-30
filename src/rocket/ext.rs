@@ -8,9 +8,9 @@
 //! [`attention`]) so model code only sees ordinary `Tensor`s:
 //!
 //! ```ignore
-//! burn_rocket::init(5)?;
-//! let w = burn_rocket::pack(weight); // pack-and-drop
-//! let y = burn_rocket::matmul(x, &w);
+//! rocket::init(5)?;
+//! let w = rocket::pack(weight); // pack-and-drop
+//! let y = rocket::matmul(x, &w);
 //! ```
 //!
 //! Weights stay resident for the process lifetime. The ops are inference-only:
@@ -32,8 +32,8 @@ use rocket_npu::plan::{
     WeightSlot,
 };
 
-use crate::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
-use crate::{
+use super::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
+use super::{
     AttnMem, Error, MemStats, OpFailure, RocketBf16Stream, RocketCtx, RocketFaCtx, RocketI8Ctx,
     RocketI8Weight, RocketWeight, SlotMem, pad_rows,
 };
@@ -723,9 +723,7 @@ fn engine() -> MutexGuard<'static, Option<Engine>> {
 
 fn with_engine<R>(f: impl FnOnce(&mut Engine) -> R) -> R {
     let mut guard = engine();
-    let e = guard
-        .as_mut()
-        .expect("burn_rocket::init() has not been called");
+    let e = guard.as_mut().expect("rocket::init() has not been called");
     f(e)
 }
 
@@ -1304,7 +1302,7 @@ fn quantize_i8_weight(values: &[f32], n: usize, k: usize, group: usize) -> (Vec<
     q.par_chunks_mut(k)
         .zip(scales.par_chunks_mut(n_groups))
         .zip(values.par_chunks(k))
-        .for_each(|((qrow, srow), xrow)| crate::host::quantize_row_groups(xrow, qrow, srow, group));
+        .for_each(|((qrow, srow), xrow)| super::host::quantize_row_groups(xrow, qrow, srow, group));
     (q, scales)
 }
 
@@ -1321,7 +1319,7 @@ fn quantize_i8_rows(values: &[f32], m: usize, k: usize, group: usize) -> (Vec<i8
     q.par_chunks_mut(k)
         .zip(scales.par_chunks_mut(n_groups))
         .zip(values.par_chunks(k))
-        .for_each(|((qrow, srow), xrow)| crate::host::quantize_row_groups(xrow, qrow, srow, group));
+        .for_each(|((qrow, srow), xrow)| super::host::quantize_row_groups(xrow, qrow, srow, group));
     (q, scales)
 }
 
@@ -1747,7 +1745,7 @@ fn matmul_f16_values(m: usize, k: usize, id: u64, a16: &[f16]) -> (Vec<f32>, usi
             // matmul'd at their exact size (bounded NPU scratch). With the
             // canonical tiling the resident weight serves any M, so only the
             // M % 4 alignment pad remains; the legacy tiling needs the floor.
-            let padded_m = if crate::canonical_tiling() {
+            let padded_m = if super::canonical_tiling() {
                 (rows.div_ceil(4) * 4).max(4)
             } else {
                 (rows.div_ceil(4) * 4).max(MIN_M)
@@ -2077,7 +2075,7 @@ fn attention_values(
             // offset changes (first / interior / last chunk).
             let key = (n, n_k, window, q0 - k0);
             if st.wb != Some(key) {
-                st.wb_mask = crate::masks::build_window_mask_block(n, n_k, q0, k0, window);
+                st.wb_mask = super::masks::build_window_mask_block(n, n_k, q0, k0, window);
                 st.wb = Some(key);
             }
         }
@@ -2088,7 +2086,7 @@ fn attention_values(
             // chunks of a layer anyway.
             let key = (n, n_k, window, q0 as isize - k0 as isize);
             if st.cb != Some(key) {
-                st.cb_mask = crate::masks::build_causal_window_mask_block(n, n_k, q0, k0, window);
+                st.cb_mask = super::masks::build_causal_window_mask_block(n, n_k, q0, k0, window);
                 st.cb = Some(key);
             }
         }

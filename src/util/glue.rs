@@ -1,5 +1,5 @@
 //! Process-wide gate for the fused CPU glue kernels in NPU builds
-//! (`burn_rocket::{gelu_mul, silu_mul, rms_norm, rms_norm_noscale, rope_apply}`).
+//! (`crate::rocket::{gelu_mul, silu_mul, rms_norm, rms_norm_noscale, rope_apply}`).
 //!
 //! The NPU loaders set it; `ROCKET_GLUE=0` restores the composite ops (the A/B
 //! that validates the kernels against them) and `ROCKET_GLUE=1` forces the

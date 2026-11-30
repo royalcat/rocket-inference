@@ -30,7 +30,7 @@ use crate::server::telemetry;
 
 /// How the tower computes its bidirectional self-attention.
 ///
-/// * [`VisionAttn::Npu`] — `burn_rocket::attention_window` (no mask, whole patch
+/// * [`VisionAttn::Npu`] — `crate::rocket::attention_window` (no mask, whole patch
 ///   sequence) on the RK3588. Since the S1 fast host softmax (log-gemma §19) it
 ///   is 1.99× the fused CPU kernel at the image size and 1.07× at the video-frame
 ///   size, so it is the default for `--npu` on an aarch64 `npu` build (S2).
@@ -398,7 +398,7 @@ impl AxialRope {
 
     /// The four tables as one `[4, patches, head_dim/4]` f32 tensor —
     /// `cos_x | sin_x | cos_y | sin_y`, the layout the plan op takes
-    /// (`burn_rocket::vision_plan_run`).
+    /// (`crate::rocket::vision_plan_run`).
     ///
     /// Built for every image/video frame of a plan run; the stack is one `cat`
     /// of four `[p, head_dim/4]` f32 slices.
@@ -435,7 +435,7 @@ pub struct VisionAttention {
     /// `ROCKET_NPU_FUSED=0`, non-NPU builds).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    qkv_fused: Option<burn_rocket::WeightId>,
+    qkv_fused: Option<crate::rocket::WeightId>,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
 }
@@ -488,7 +488,7 @@ impl VisionAttention {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if let Some(id) = &self.qkv_fused {
             let (qw, kw) = (h * d, kv * d);
-            let qkv = burn_rocket::matmul(x, id);
+            let qkv = crate::rocket::matmul(x, id);
             let q = qkv.clone().slice(s![.., 0..qw]).reshape([p, h, d]);
             let k = qkv.clone().slice(s![.., qw..qw + kw]).reshape([p, kv, d]);
             let v = qkv.slice(s![.., qw + kw..qw + 2 * kw]).reshape([p, kv, d]);
@@ -515,7 +515,7 @@ impl VisionAttention {
 
         // The same glue wrappers the text backbone and the block plan use, so a
         // `--npu` plan run (`--plan`) sees exactly the per-op path's values:
-        // `burn_rocket::rms_norm` is `x * (mean(x^2) + eps)^-0.5 * gamma`, which
+        // `crate::rocket::rms_norm` is `x * (mean(x^2) + eps)^-0.5 * gamma`, which
         // rounds differently from flex's `(x / sqrt(..)) * gamma` on ~80 % of the
         // elements, and the plan executor is the fused kernel's.
         let q = rope.apply(layers::rms_norm(&self.q_norm, q));
@@ -576,7 +576,7 @@ impl VisionAttention {
                 assert_eq!(kk, k.shape().dims::<2>()[1], "q|k|v must share K");
                 assert_eq!(kk, v.shape().dims::<2>()[1], "q|k|v must share K");
                 bytes += (nq + nk + nv) * kk * 2;
-                self.qkv_fused = Some(burn_rocket::pack3(q, k, v));
+                self.qkv_fused = Some(crate::rocket::pack3(q, k, v));
                 weights += 1;
                 self.q_proj.drop_weight(device);
                 self.k_proj.drop_weight(device);
@@ -601,7 +601,7 @@ impl VisionAttention {
     /// Take the fused q|k|v handle (the per-linear packs are found through the
     /// `ParamId` registry, a `pack3` handle is not a `Param`).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         if let Some(id) = self.qkv_fused.take() {
             out.push(id);
         }
@@ -609,7 +609,7 @@ impl VisionAttention {
 }
 
 /// NPU attention (`--vision-attn-device npu`): bidirectional, no mask, whole patch
-/// sequence through `burn_rocket::attention_window` (the S1 fast host softmax,
+/// sequence through `crate::rocket::attention_window` (the S1 fast host softmax,
 /// log-gemma §19).
 ///
 /// `q`/`k`/`v` arrive as `[patches, heads, head_dim]` / `[patches, kv_heads,
@@ -622,7 +622,7 @@ impl VisionAttention {
 fn npu_attention(q: Tensor<3>, k: Tensor<3>, v: Tensor<3>, spec: &VisionSpec) -> Tensor<2> {
     let p = q.dims()[0];
     let (h, kv, d) = (spec.heads, spec.kv_heads, spec.head_dim);
-    let o = burn_rocket::attention_window(
+    let o = crate::rocket::attention_window(
         q.reshape([1, p, h * d]),
         k.reshape([1, p, kv * d]),
         v.reshape([1, p, kv * d]),
@@ -687,7 +687,7 @@ pub struct VisionMlp {
     /// split along N), or `None` for the per-projection path.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    gateup_fused: Option<burn_rocket::WeightId>,
+    gateup_fused: Option<crate::rocket::WeightId>,
     /// `gate`/`up` output width (the fused output's column half).
     inter: usize,
 }
@@ -733,7 +733,7 @@ impl VisionMlp {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if let Some(id) = &self.gateup_fused {
             // One matmul for gate|up (concatenated along N), split back apart.
-            let gateup = burn_rocket::matmul(x, id);
+            let gateup = crate::rocket::matmul(x, id);
             let gate = gateup.clone().slice(s![.., 0..self.inter]);
             let up = gateup.slice(s![.., self.inter..2 * self.inter]);
             return self.down_proj.forward(gelu_mul(gate, up));
@@ -763,7 +763,7 @@ impl VisionMlp {
                 let [nu, ku] = up.shape().dims::<2>();
                 assert_eq!((ng, kg), (nu, ku), "gate|up must share [N, K]");
                 bytes += 2 * ng * kg * 2;
-                self.gateup_fused = Some(burn_rocket::pack2(gate, up));
+                self.gateup_fused = Some(crate::rocket::pack2(gate, up));
                 weights += 1;
                 self.gate_proj.drop_weight(device);
                 self.up_proj.drop_weight(device);
@@ -786,7 +786,7 @@ impl VisionMlp {
 
     /// Take the fused gate|up handle (a `pack2` weight is not a `Param`).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         if let Some(id) = self.gateup_fused.take() {
             out.push(id);
         }
@@ -811,7 +811,7 @@ impl VisionLayer {
     /// Take this layer's fused group handles (see
     /// [`VisionTower::take_npu_weights`]).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         self.self_attn.take_npu_weights(out);
         self.mlp.take_npu_weights(out);
     }
@@ -873,7 +873,7 @@ impl VisionLayer {
         .iter()
         .map(|id| id.map_or(0.0, |id| id as f32))
         .collect();
-        let plan = burn_rocket::vision_plan_register(
+        let plan = crate::rocket::vision_plan_register(
             Tensor::<1>::from_data(TensorData::new(ids, [7]), &device),
             Tensor::<1>::from_data(
                 TensorData::new(params, [4 * spec.hidden + 2 * spec.head_dim]),
@@ -967,7 +967,7 @@ impl VisionLayer {
         {
             let p = x.dims()[0];
             let out =
-                burn_rocket::vision_plan_run(x.reshape([1, p, spec.hidden]), rope.tables(), plan);
+                crate::rocket::vision_plan_run(x.reshape([1, p, spec.hidden]), rope.tables(), plan);
             return (
                 out.reshape([p, spec.hidden]),
                 LayerTiming {
@@ -1086,11 +1086,11 @@ impl VisionTower {
     /// reload after an idle unload registers a fresh plan per layer, and the
     /// engine's plan map would otherwise keep the old blocks forever.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    pub fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         for layer in &mut self.encoder.layers {
             layer.take_npu_weights(out);
             if let Some(plan) = layer.plan.take() {
-                burn_rocket::release_vision_plan(plan);
+                crate::rocket::release_vision_plan(plan);
             }
         }
     }
@@ -1203,7 +1203,7 @@ impl VisionTower {
 
         let rope = AxialRope::new(img, spec.head_dim, spec.rope_theta, dtype, &device);
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-        let npu_before = burn_rocket::stats();
+        let npu_before = crate::rocket::stats();
         let (mut attn_s, mut kernel_s, mut mlp) = (
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
@@ -1220,7 +1220,7 @@ impl VisionTower {
         }
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         let npu = {
-            let after = burn_rocket::stats();
+            let after = crate::rocket::stats();
             (
                 after.calls - npu_before.calls,
                 after.convert_s - npu_before.convert_s,

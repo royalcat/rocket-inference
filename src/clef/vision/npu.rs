@@ -22,9 +22,9 @@ use super::super::engine_npu::NpuFailure;
 use super::super::model::Shards;
 use super::compute::{Exec, Fp16Range, pad_heads, pad_heads_transposed, unpack_padded};
 use super::{Lin, widen_par};
+use crate::rocket::half::f16;
+use crate::rocket::{RocketCtx, RocketFaCtx, RocketWeight};
 use anyhow::{Context, Result};
-use burn_rocket::half::f16;
-use burn_rocket::{RocketCtx, RocketFaCtx, RocketWeight};
 use rayon::prelude::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +48,7 @@ fn up(v: usize, to: usize) -> usize {
     v.div_ceil(to) * to
 }
 
-fn failure(e: burn_rocket::Error, m: usize, k: usize, n: usize) -> anyhow::Error {
+fn failure(e: crate::rocket::Error, m: usize, k: usize, n: usize) -> anyhow::Error {
     if e.rc == E_RANGE {
         return anyhow::Error::new(Fp16Range(format!("{} (m={m} k={k} n={n})", e.op)));
     }

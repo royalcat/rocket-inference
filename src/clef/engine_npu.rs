@@ -14,7 +14,7 @@ use super::int8::{f16_scales_to_f32, m_chunks, quantize_rows};
 use super::model::{TextConfig, silu};
 use super::pack::format::{Dims, ExpertRecord};
 use anyhow::Result;
-use burn_rocket::npu::matmul::{I8Context, I8Weight};
+use rocket_npu::matmul::{I8Context, I8Weight};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -48,8 +48,8 @@ impl std::error::Error for NpuFailure {}
 impl NpuFailure {
     pub fn raise(&self) -> ! {
         eprintln!("clef: NPU op {self}");
-        std::panic::panic_any(burn_rocket::OpFailure {
-            error: burn_rocket::Error {
+        std::panic::panic_any(crate::rocket::OpFailure {
+            error: crate::rocket::Error {
                 op: self.op,
                 rc: self.rc,
             },
@@ -60,7 +60,7 @@ impl NpuFailure {
     }
 }
 
-fn fail(e: burn_rocket::npu::Error, m: usize, k: usize, n: usize) -> anyhow::Error {
+fn fail(e: rocket_npu::Error, m: usize, k: usize, n: usize) -> anyhow::Error {
     anyhow::Error::new(NpuFailure {
         op: e.op(),
         rc: e.status().code(),

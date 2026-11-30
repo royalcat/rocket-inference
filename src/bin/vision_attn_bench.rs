@@ -10,7 +10,7 @@
 //! * `fused-f16` / `fused-bf16` — the same call with 16-bit operands, i.e. the
 //!   question of whether feeding the kernel the model dtype is faster (flex
 //!   dispatches by dtype but casts f16/bf16 to f32 for the computation);
-//! * `npu` — `burn_rocket::attention_window` (`window = -1`, no mask) on
+//! * `npu` — `rocket_inference::rocket::attention_window` (`window = -1`, no mask) on
 //!   `[1, p, 768]`, including its host conversion/layout work;
 //! * `npu-chunk-N` — the same through `attention_window_block` over query chunks
 //!   of `N` (keys start at 0, `window = -1`), i.e. the bounded-scratch variant.
@@ -31,7 +31,7 @@
 //! `softmax [kn] [reps] [tp]` times the host softmax alone (S1 spike: the host
 //! score pass was the §18.4 blocker, log-gemma §19): a synthetic f16 `[tp, kn]`
 //! score matrix (padded like the driver: `tp` to 4, `kn` to 32) through
-//! `burn_rocket::npu::attn::Softmax`, exact vs fast, with and without a causal
+//! `rocket_npu::attn::Softmax`, exact vs fast, with and without a causal
 //! mask, plus the fast path's deviation from exact.
 //!
 //! Build (aarch64, NPU; the bin is gated on the `npu` feature):
@@ -50,8 +50,8 @@ use burn::prelude::*;
 use burn::tensor::DType;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
-use burn_rocket::half::f16;
-use burn_rocket::npu::attn::{Softmax, SoftmaxMode};
+use rocket_inference::rocket::half::f16;
+use rocket_npu::attn::{Softmax, SoftmaxMode};
 
 const HEADS: usize = 12;
 const HEAD_DIM: usize = 64;
@@ -189,7 +189,7 @@ fn attention_arms(args: &[String]) {
     let fused_out = fused_f32;
 
     // ---- NPU attention ----------------------------------------------------
-    burn_rocket::init(4).expect("rocket init");
+    rocket_inference::rocket::init(4).expect("rocket init");
     let mut npu_out: Vec<f32> = Vec::new();
     for chunk in std::iter::once(0usize).chain(chunks.iter().copied()) {
         let name = if chunk == 0 {
@@ -200,10 +200,10 @@ fn attention_arms(args: &[String]) {
         let mut total_s = 0.0f64;
         let (mut conv, mut npu_s, mut calls) = (0.0, 0.0, 0);
         for rep in 0..=reps {
-            burn_rocket::stats_reset();
+            rocket_inference::rocket::stats_reset();
             let t0 = Instant::now();
             let o = if chunk == 0 {
-                burn_rocket::attention_window(
+                rocket_inference::rocket::attention_window(
                     qf.clone(),
                     kf.clone(),
                     vf.clone(),
@@ -219,7 +219,7 @@ fn attention_arms(args: &[String]) {
                 let mut q0 = 0;
                 while q0 < p {
                     let q1 = (q0 + chunk).min(p);
-                    outs.push(burn_rocket::attention_window_block(
+                    outs.push(rocket_inference::rocket::attention_window_block(
                         qf.clone().slice(s![.., q0..q1, ..]),
                         kf.clone(),
                         vf.clone(),
@@ -237,7 +237,7 @@ fn attention_arms(args: &[String]) {
                 Tensor::cat(outs, 1)
             };
             let dt = t0.elapsed().as_secs_f64();
-            let st = burn_rocket::stats();
+            let st = rocket_inference::rocket::stats();
             if rep > 0 {
                 total_s += dt;
                 conv += st.convert_s;
@@ -259,7 +259,7 @@ fn attention_arms(args: &[String]) {
         );
     }
 
-    if let Some(m) = burn_rocket::mem_stats() {
+    if let Some(m) = rocket_inference::rocket::mem_stats() {
         println!(
             "npu scratch: attention BO {} MiB + host {} MiB, matmul BO {} MiB",
             m.attention_bo_bytes as f64 / 1048576.0,
@@ -286,7 +286,7 @@ fn attention_arms(args: &[String]) {
 /// the per-call overhead.
 fn matmul_scale(reps: usize) {
     let device = Device::flex();
-    burn_rocket::init(4).expect("rocket init");
+    rocket_inference::rocket::init(4).expect("rocket init");
     println!(
         "vision tower projections on the NPU: hidden {HIDDEN}, mlp {INTER}, reps {reps} (1 warmup each)"
     );
@@ -294,15 +294,15 @@ fn matmul_scale(reps: usize) {
     let w = |n: usize, k: usize, seed: u64| {
         Tensor::<2>::from_data(TensorData::new(rnd_vec(n * k, seed), [n, k]), &device)
     };
-    let qkv = burn_rocket::pack3(
+    let qkv = rocket_inference::rocket::pack3(
         w(HIDDEN, HIDDEN, 1),
         w(HIDDEN, HIDDEN, 2),
         w(HIDDEN, HIDDEN, 3),
     );
-    let o = burn_rocket::pack(w(HIDDEN, HIDDEN, 4));
-    let gateup = burn_rocket::pack2(w(INTER, HIDDEN, 5), w(INTER, HIDDEN, 6));
-    let down = burn_rocket::pack(w(HIDDEN, INTER, 7));
-    let arms: [(&str, &burn_rocket::WeightId, usize, usize); 4] = [
+    let o = rocket_inference::rocket::pack(w(HIDDEN, HIDDEN, 4));
+    let gateup = rocket_inference::rocket::pack2(w(INTER, HIDDEN, 5), w(INTER, HIDDEN, 6));
+    let down = rocket_inference::rocket::pack(w(HIDDEN, INTER, 7));
+    let arms: [(&str, &rocket_inference::rocket::WeightId, usize, usize); 4] = [
         ("q|k|v", &qkv, 3 * HIDDEN, HIDDEN),
         ("o", &o, HIDDEN, HIDDEN),
         ("gate|up", &gateup, 2 * INTER, HIDDEN),
@@ -315,7 +315,7 @@ fn matmul_scale(reps: usize) {
             let mut total = 0.0;
             for rep in 0..=reps {
                 let t0 = Instant::now();
-                let y = burn_rocket::matmul(x.clone(), id);
+                let y = rocket_inference::rocket::matmul(x.clone(), id);
                 let _ = y.into_data();
                 if rep > 0 {
                     total += t0.elapsed().as_secs_f64();

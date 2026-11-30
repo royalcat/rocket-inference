@@ -1,8 +1,8 @@
 //! Additive f16 attention masks (pure host-side math, no FFI).
 //!
-//! Kept outside the `npu`-gated extension module so the semantics are unit
-//! tested on any host: `cargo test -p burn-rocket`.
-#![cfg_attr(not(feature = "npu"), allow(dead_code))]
+//! Kept outside the extension's `ext` module so the semantics are unit tested
+//! without going through the dispatch:
+//! `cargo test -p rocket-inference --no-default-features --features npu`.
 
 use half::f16;
 

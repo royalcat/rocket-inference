@@ -32,7 +32,7 @@
 use burn::prelude::*;
 use burn::tensor::Distribution;
 use burn::tensor::s;
-use burn_rocket::{WeightId, attention_causal_block_window, attention_causal_window};
+use rocket_inference::rocket::{WeightId, attention_causal_block_window, attention_causal_window};
 
 struct Geom {
     hidden: usize,
@@ -74,15 +74,15 @@ fn build(device: &Device, g: &Geom, chunk: usize) -> Weights {
     let wg = rand2(g.inter, g.hidden, device);
     let wu = rand2(g.inter, g.hidden, device);
     let wd = rand2(g.hidden, g.inter, device);
-    let qkv = burn_rocket::pack3(wq, wk, wv);
-    let o = burn_rocket::pack(wo);
-    let gate_up = burn_rocket::pack2(wg, wu);
-    let down = burn_rocket::pack(wd);
+    let qkv = rocket_inference::rocket::pack3(wq, wk, wv);
+    let o = rocket_inference::rocket::pack(wo);
+    let gate_up = rocket_inference::rocket::pack2(wg, wu);
+    let down = rocket_inference::rocket::pack(wd);
     let input_norm = rand1(g.hidden, device);
     let post_norm = rand1(g.hidden, device);
     let q_norm = rand1(g.head_dim, device);
     let k_norm = rand1(g.head_dim, device);
-    let plan = burn_rocket::plan_register(
+    let plan = rocket_inference::rocket::plan_register(
         input_norm.clone(),
         post_norm.clone(),
         q_norm.clone(),
@@ -128,8 +128,8 @@ fn block_reference(
     let kw = g.n_kv * g.head_dim;
     let scale = 1.0 / (g.head_dim as f64).sqrt();
 
-    let h = burn_rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
-    let qkv = burn_rocket::matmul(h, qkv);
+    let h = rocket_inference::rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
+    let qkv = rocket_inference::rocket::matmul(h, qkv);
     let q = qkv
         .clone()
         .slice(s![.., .., 0..qw])
@@ -141,10 +141,10 @@ fn block_reference(
     let v = qkv
         .slice(s![.., .., qw + kw..qw + 2 * kw])
         .reshape([1, s, g.n_kv, g.head_dim]);
-    let q = burn_rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
-    let k = burn_rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
-    let q = burn_rocket::rope_apply(q, cos.clone(), sin.clone());
-    let k = burn_rocket::rope_apply(k, cos, sin);
+    let q = rocket_inference::rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
+    let k = rocket_inference::rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
+    let q = rocket_inference::rocket::rope_apply(q, cos.clone(), sin.clone());
+    let k = rocket_inference::rocket::rope_apply(k, cos, sin);
 
     let qf = q.reshape([1, s, qw]);
     let kf = k.reshape([1, s, kw]);
@@ -171,15 +171,15 @@ fn block_reference(
         }
     };
 
-    let o = burn_rocket::matmul(o, &w.o);
+    let o = rocket_inference::rocket::matmul(o, &w.o);
     let x = o + x;
 
-    let h = burn_rocket::rms_norm(x.clone(), w.post_norm.clone(), 1e-6);
-    let gu = burn_rocket::matmul(h, &w.gate_up);
+    let h = rocket_inference::rocket::rms_norm(x.clone(), w.post_norm.clone(), 1e-6);
+    let gu = rocket_inference::rocket::matmul(h, &w.gate_up);
     let gate = gu.clone().slice(s![.., .., 0..g.inter]);
     let up = gu.slice(s![.., .., g.inter..2 * g.inter]);
-    let act = burn_rocket::silu_mul(gate, up);
-    burn_rocket::matmul(act, &w.down) + x
+    let act = rocket_inference::rocket::silu_mul(gate, up);
+    rocket_inference::rocket::matmul(act, &w.down) + x
 }
 
 fn vec(t: Tensor<3>) -> Vec<f32> {
@@ -209,7 +209,7 @@ fn case(device: &Device, g: &Geom, s: usize, chunk: usize) -> bool {
         chunk,
         &w.qkv,
     ));
-    let got = vec(burn_rocket::plan_run(x, cos, sin, w.plan));
+    let got = vec(rocket_inference::rocket::plan_run(x, cos, sin, w.plan));
 
     let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
     let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -272,15 +272,15 @@ struct GemmaWeights {
 fn build_gemma(device: &Device, g: &GemmaGeom, sliding: bool) -> GemmaWeights {
     let qw = g.n_head * g.head_dim;
     let kw = g.n_kv * g.head_dim;
-    let q = burn_rocket::pack(rand2(qw, g.hidden, device));
-    let k = burn_rocket::pack(rand2(kw, g.hidden, device));
-    let v = burn_rocket::pack(rand2(kw, g.hidden, device));
-    let o = burn_rocket::pack(rand2(g.hidden, qw, device));
-    let gate = burn_rocket::pack(rand2(g.inter, g.hidden, device));
-    let up = burn_rocket::pack(rand2(g.inter, g.hidden, device));
-    let down = burn_rocket::pack(rand2(g.hidden, g.inter, device));
-    let ple_gate = burn_rocket::pack(rand2(g.ple, g.hidden, device));
-    let ple_proj = burn_rocket::pack(rand2(g.hidden, g.ple, device));
+    let q = rocket_inference::rocket::pack(rand2(qw, g.hidden, device));
+    let k = rocket_inference::rocket::pack(rand2(kw, g.hidden, device));
+    let v = rocket_inference::rocket::pack(rand2(kw, g.hidden, device));
+    let o = rocket_inference::rocket::pack(rand2(g.hidden, qw, device));
+    let gate = rocket_inference::rocket::pack(rand2(g.inter, g.hidden, device));
+    let up = rocket_inference::rocket::pack(rand2(g.inter, g.hidden, device));
+    let down = rocket_inference::rocket::pack(rand2(g.hidden, g.inter, device));
+    let ple_gate = rocket_inference::rocket::pack(rand2(g.ple, g.hidden, device));
+    let ple_proj = rocket_inference::rocket::pack(rand2(g.hidden, g.ple, device));
 
     let input_norm = rand1(g.hidden, device);
     let post_attn_norm = rand1(g.hidden, device);
@@ -308,7 +308,7 @@ fn build_gemma(device: &Device, g: &GemmaGeom, sliding: bool) -> GemmaWeights {
     ] {
         params.extend(gamma.into_data().try_to_vec::<f32>().unwrap());
     }
-    let plan = burn_rocket::gemma_plan_register(
+    let plan = rocket_inference::rocket::gemma_plan_register(
         Tensor::<1>::from_data(TensorData::new(ids, [9]), device),
         Tensor::<1>::from_data(
             TensorData::new(params, [5 * g.hidden + 2 * g.head_dim + 1]),
@@ -364,15 +364,15 @@ fn gemma_reference(
     let qw = g.n_head * g.head_dim;
     let kw = g.n_kv * g.head_dim;
 
-    let h = burn_rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
-    let q = burn_rocket::matmul(h.clone(), &w.q).reshape([1, s, g.n_head, g.head_dim]);
-    let k = burn_rocket::matmul(h.clone(), &w.k).reshape([1, s, g.n_kv, g.head_dim]);
-    let v = burn_rocket::matmul(h, &w.v).reshape([1, s, g.n_kv, g.head_dim]);
-    let q = burn_rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
-    let k = burn_rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
-    let v = burn_rocket::rms_norm_noscale(v, 1e-6);
-    let q = burn_rocket::rope_apply(q, cos.clone(), sin.clone());
-    let k = burn_rocket::rope_apply(k, cos, sin);
+    let h = rocket_inference::rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
+    let q = rocket_inference::rocket::matmul(h.clone(), &w.q).reshape([1, s, g.n_head, g.head_dim]);
+    let k = rocket_inference::rocket::matmul(h.clone(), &w.k).reshape([1, s, g.n_kv, g.head_dim]);
+    let v = rocket_inference::rocket::matmul(h, &w.v).reshape([1, s, g.n_kv, g.head_dim]);
+    let q = rocket_inference::rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
+    let k = rocket_inference::rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
+    let v = rocket_inference::rocket::rms_norm_noscale(v, 1e-6);
+    let q = rocket_inference::rocket::rope_apply(q, cos.clone(), sin.clone());
+    let k = rocket_inference::rocket::rope_apply(k, cos, sin);
 
     let qf = q.reshape([1, s, qw]);
     let kf = k.reshape([1, s, kw]);
@@ -395,7 +395,7 @@ fn gemma_reference(
             let qc = qf.clone().slice(s![.., q0..q1, ..]);
             let kc = kf.clone().slice(s![.., k0..k1, ..]);
             let vc = vf.clone().slice(s![.., k0..k1, ..]);
-            outs.push(burn_rocket::attention_window_block(
+            outs.push(rocket_inference::rocket::attention_window_block(
                 qc, kc, vc, g.n_head, g.n_kv, g.head_dim, 1.0, None, window, q0 as i64, k0 as i64,
             ));
             q0 = q1;
@@ -407,23 +407,25 @@ fn gemma_reference(
         }
     } else {
         let window = if sliding { g.window as i64 } else { -1 };
-        burn_rocket::attention_window(qf, kf, vf, g.n_head, g.n_kv, g.head_dim, 1.0, None, window)
+        rocket_inference::rocket::attention_window(
+            qf, kf, vf, g.n_head, g.n_kv, g.head_dim, 1.0, None, window,
+        )
     };
-    let o = burn_rocket::matmul(o, &w.o);
-    let post = burn_rocket::rms_norm(o, w.post_attn_norm.clone(), 1e-6);
+    let o = rocket_inference::rocket::matmul(o, &w.o);
+    let post = rocket_inference::rocket::rms_norm(o, w.post_attn_norm.clone(), 1e-6);
     let x = x + post;
 
-    let h = burn_rocket::rms_norm(x.clone(), w.pre_ffn_norm.clone(), 1e-6);
-    let gate = burn_rocket::matmul(h.clone(), &w.gate);
-    let up = burn_rocket::matmul(h, &w.up);
-    let d = burn_rocket::matmul(burn_rocket::gelu_mul(gate, up), &w.down);
-    let d = burn_rocket::rms_norm(d, w.post_ffn_norm.clone(), 1e-6);
+    let h = rocket_inference::rocket::rms_norm(x.clone(), w.pre_ffn_norm.clone(), 1e-6);
+    let gate = rocket_inference::rocket::matmul(h.clone(), &w.gate);
+    let up = rocket_inference::rocket::matmul(h, &w.up);
+    let d = rocket_inference::rocket::matmul(rocket_inference::rocket::gelu_mul(gate, up), &w.down);
+    let d = rocket_inference::rocket::rms_norm(d, w.post_ffn_norm.clone(), 1e-6);
     let x = x + d;
 
-    let g = burn_rocket::matmul(x.clone(), &w.ple_gate);
-    let h = burn_rocket::gelu_mul(g, ple_i);
-    let p = burn_rocket::matmul(h, &w.ple_proj);
-    let p = burn_rocket::rms_norm(p, w.post_ple_norm.clone(), 1e-6);
+    let g = rocket_inference::rocket::matmul(x.clone(), &w.ple_gate);
+    let h = rocket_inference::rocket::gelu_mul(g, ple_i);
+    let p = rocket_inference::rocket::matmul(h, &w.ple_proj);
+    let p = rocket_inference::rocket::rms_norm(p, w.post_ple_norm.clone(), 1e-6);
     let x = x + p;
     x * w.layer_scalar.clone().reshape([1, 1, 1])
 }
@@ -453,7 +455,7 @@ fn gemma_case(device: &Device, g: &GemmaGeom, s: usize, chunk: usize, sliding: b
         chunk,
         sliding,
     ));
-    let got = vec(burn_rocket::gemma_plan_run(
+    let got = vec(rocket_inference::rocket::gemma_plan_run(
         x, ple_i, cos, sin, chunk, w.plan,
     ));
 
@@ -524,21 +526,26 @@ fn build_vision(device: &Device, g: &VisionGeom, fused: bool) -> VisionWeights {
     let wk = rand2(kw, g.hidden, device);
     let wv = rand2(kw, g.hidden, device);
     let (qkv, q, k, v) = if fused {
-        (Some(burn_rocket::pack3(wq, wk, wv)), None, None, None)
+        (
+            Some(rocket_inference::rocket::pack3(wq, wk, wv)),
+            None,
+            None,
+            None,
+        )
     } else {
         (
             None,
-            Some(burn_rocket::pack(wq)),
-            Some(burn_rocket::pack(wk)),
-            Some(burn_rocket::pack(wv)),
+            Some(rocket_inference::rocket::pack(wq)),
+            Some(rocket_inference::rocket::pack(wk)),
+            Some(rocket_inference::rocket::pack(wv)),
         )
     };
-    let o = burn_rocket::pack(rand2(g.hidden, qw, device));
-    let gate_up = burn_rocket::pack2(
+    let o = rocket_inference::rocket::pack(rand2(g.hidden, qw, device));
+    let gate_up = rocket_inference::rocket::pack2(
         rand2(g.inter, g.hidden, device),
         rand2(g.inter, g.hidden, device),
     );
-    let down = burn_rocket::pack(rand2(g.hidden, g.inter, device));
+    let down = rocket_inference::rocket::pack(rand2(g.hidden, g.inter, device));
 
     let input_norm = rand1(g.hidden, device);
     let post_attn_norm = rand1(g.hidden, device);
@@ -562,7 +569,7 @@ fn build_vision(device: &Device, g: &VisionGeom, fused: bool) -> VisionWeights {
     ] {
         params.extend(gamma.into_data().try_to_vec::<f32>().unwrap());
     }
-    let plan = burn_rocket::vision_plan_register(
+    let plan = rocket_inference::rocket::vision_plan_register(
         Tensor::<1>::from_data(TensorData::new(ids, [7]), device),
         Tensor::<1>::from_data(
             TensorData::new(params, [4 * g.hidden + 2 * g.head_dim]),
@@ -627,9 +634,9 @@ fn vision_reference(x: Tensor<3>, rope: Tensor<3>, w: &VisionWeights, g: &Vision
     let qw = g.n_head * g.head_dim;
     let kw = g.n_kv * g.head_dim;
 
-    let h = burn_rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
+    let h = rocket_inference::rocket::rms_norm(x.clone(), w.input_norm.clone(), 1e-6);
     let (q, k, v) = if let Some(id) = &w.qkv {
-        let qkv = burn_rocket::matmul(h, id);
+        let qkv = rocket_inference::rocket::matmul(h, id);
         let q = qkv
             .clone()
             .slice(s![.., .., 0..qw])
@@ -644,21 +651,21 @@ fn vision_reference(x: Tensor<3>, rope: Tensor<3>, w: &VisionWeights, g: &Vision
         (q, k, v)
     } else {
         (
-            burn_rocket::matmul(h.clone(), w.q.as_ref().expect("separate q"))
+            rocket_inference::rocket::matmul(h.clone(), w.q.as_ref().expect("separate q"))
                 .reshape([1, p, g.n_head, g.head_dim]),
-            burn_rocket::matmul(h.clone(), w.k.as_ref().expect("separate k"))
+            rocket_inference::rocket::matmul(h.clone(), w.k.as_ref().expect("separate k"))
                 .reshape([1, p, g.n_kv, g.head_dim]),
-            burn_rocket::matmul(h, w.v.as_ref().expect("separate v"))
+            rocket_inference::rocket::matmul(h, w.v.as_ref().expect("separate v"))
                 .reshape([1, p, g.n_kv, g.head_dim]),
         )
     };
-    let q = burn_rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
-    let k = burn_rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
-    let v = burn_rocket::rms_norm_noscale(v, 1e-6);
+    let q = rocket_inference::rocket::rms_norm(q, w.q_norm.clone(), 1e-6);
+    let k = rocket_inference::rocket::rms_norm(k, w.k_norm.clone(), 1e-6);
+    let v = rocket_inference::rocket::rms_norm_noscale(v, 1e-6);
     let q = axial_rope_reference(q, rope.clone(), p);
     let k = axial_rope_reference(k, rope, p);
 
-    let o = burn_rocket::attention_window(
+    let o = rocket_inference::rocket::attention_window(
         q.reshape([1, p, qw]),
         k.reshape([1, p, kw]),
         v.reshape([1, p, kw]),
@@ -669,16 +676,16 @@ fn vision_reference(x: Tensor<3>, rope: Tensor<3>, w: &VisionWeights, g: &Vision
         None,
         -1,
     );
-    let o = burn_rocket::matmul(o, &w.o);
-    let post = burn_rocket::rms_norm(o, w.post_attn_norm.clone(), 1e-6);
+    let o = rocket_inference::rocket::matmul(o, &w.o);
+    let post = rocket_inference::rocket::rms_norm(o, w.post_attn_norm.clone(), 1e-6);
     let x = x + post;
 
-    let h = burn_rocket::rms_norm(x.clone(), w.pre_ffn_norm.clone(), 1e-6);
-    let gu = burn_rocket::matmul(h, &w.gate_up);
+    let h = rocket_inference::rocket::rms_norm(x.clone(), w.pre_ffn_norm.clone(), 1e-6);
+    let gu = rocket_inference::rocket::matmul(h, &w.gate_up);
     let gate = gu.clone().slice(s![.., .., 0..g.inter]);
     let up = gu.slice(s![.., .., g.inter..2 * g.inter]);
-    let d = burn_rocket::matmul(burn_rocket::gelu_mul(gate, up), &w.down);
-    let d = burn_rocket::rms_norm(d, w.post_ffn_norm.clone(), 1e-6);
+    let d = rocket_inference::rocket::matmul(rocket_inference::rocket::gelu_mul(gate, up), &w.down);
+    let d = rocket_inference::rocket::rms_norm(d, w.post_ffn_norm.clone(), 1e-6);
     x + d
 }
 
@@ -719,7 +726,7 @@ fn vision_case(device: &Device, g: &VisionGeom, p: usize, fused: bool) -> bool {
     let rope = axial_tables(g, p, 32);
 
     let want = vec(vision_reference(x.clone(), rope.clone(), &w, g));
-    let got = vec(burn_rocket::vision_plan_run(x, rope, w.plan));
+    let got = vec(rocket_inference::rocket::vision_plan_run(x, rope, w.plan));
 
     let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
     let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -746,8 +753,8 @@ fn vision_case(device: &Device, g: &VisionGeom, p: usize, fused: bool) -> bool {
 
 fn main() {
     let device = Device::default();
-    burn_rocket::init(3).expect("NPU context");
-    burn_rocket::stats_reset();
+    rocket_inference::rocket::init(3).expect("NPU context");
+    rocket_inference::rocket::stats_reset();
 
     let mode = std::env::args().nth(1).unwrap_or_default();
     let gemma = mode == "gemma";
@@ -807,7 +814,7 @@ fn main() {
         }
     }
 
-    let st = burn_rocket::stats();
+    let st = rocket_inference::rocket::stats();
     eprintln!(
         "plan_selftest: plan_calls={} plan_values={} gemma_plan_calls={} \
          gemma_plan_values={} vision_plan_calls={} vision_plan_values={} npu_calls={} \

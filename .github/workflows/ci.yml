@@ -29,10 +29,14 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --all -- --check
-      - name: Clippy (driver + library)
-        run: cargo clippy -p rocket-npu -p burn-rocket --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test -p rocket-npu -p burn-rocket
+      - name: Clippy (driver)
+        run: cargo clippy -p rocket-npu --all-targets -- -D warnings
+      - name: Clippy (NPU extension, host build)
+        run: cargo clippy -p rocket-inference --no-default-features --features npu -- -D warnings
+      - name: Unit tests (driver)
+        run: cargo test -p rocket-npu
+      - name: Unit tests (NPU extension, host build)
+        run: cargo test -p rocket-inference --no-default-features --features npu
       - name: Clippy (inference app, flex CPU)
         run: cargo clippy -p rocket-inference --no-default-features -- -D warnings
       - name: Inference app tests (flex CPU)

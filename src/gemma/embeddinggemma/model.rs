@@ -229,7 +229,7 @@ impl TextAttention {
                     let qc = qf.clone().slice(s![.., q0..q1, ..]);
                     let kc = kf.clone().slice(s![.., k0..k1, ..]);
                     let vc = vf.clone().slice(s![.., k0..k1, ..]);
-                    outs.push(burn_rocket::attention_window_block(
+                    outs.push(crate::rocket::attention_window_block(
                         qc, kc, vc, h, kv, d, 1.0, None, window, q0 as i64, k0 as i64,
                     ));
                     q0 = q1;
@@ -241,7 +241,7 @@ impl TextAttention {
             } else {
                 -1
             };
-            let o = burn_rocket::attention_window(qf, kf, vf, h, kv, d, 1.0, None, window);
+            let o = crate::rocket::attention_window(qf, kf, vf, h, kv, d, 1.0, None, window);
             return lin(&self.o_proj, o);
         }
 
@@ -322,7 +322,7 @@ pub struct TextPle {
     /// whose text stage stays on the CPU), which reads the dense weight instead.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    ple_chunks: Vec<burn_rocket::WeightId>,
+    ple_chunks: Vec<crate::rocket::WeightId>,
 }
 
 /// Where the per-layer PLE projection comes from for one forward. The dense
@@ -332,7 +332,7 @@ pub struct TextPle {
 enum PleSource {
     Dense(Tensor<2>),
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    Npu(Vec<burn_rocket::WeightId>),
+    Npu(Vec<crate::rocket::WeightId>),
 }
 
 impl TextPle {
@@ -387,7 +387,7 @@ impl TextPle {
                 burn::tensor::module::linear(x.clone(), ws, None)
             }
             #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-            PleSource::Npu(ids) => burn_rocket::matmul(x.clone(), &ids[i]),
+            PleSource::Npu(ids) => crate::rocket::matmul(x.clone(), &ids[i]),
         };
         let scale = (spec.hidden_size as f64).powf(-0.5);
         let p = p.mul_scalar(scale);
@@ -402,7 +402,7 @@ impl TextPle {
 
     /// Install the per-layer resident weights (`--npu`).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub(crate) fn set_chunks(&mut self, ids: Vec<burn_rocket::WeightId>) {
+    pub(crate) fn set_chunks(&mut self, ids: Vec<crate::rocket::WeightId>) {
         self.ple_chunks = ids;
     }
 
@@ -526,7 +526,7 @@ impl TextLayer {
             .map(|w| w.id() as f32)
             .collect();
 
-        let id = burn_rocket::gemma_plan_register(
+        let id = crate::rocket::gemma_plan_register(
             Tensor::<1>::from_data(TensorData::new(ids, [9]), &device),
             Tensor::<1>::from_data(
                 TensorData::new(params, [5 * spec.hidden_size + 2 * ls.head_dim + 1]),
@@ -565,7 +565,7 @@ impl TextLayer {
             let [b, s, _] = x.dims();
             if b == 1 {
                 let (cos, sin) = rope.rows(s);
-                return burn_rocket::gemma_plan_run(x, ple_i, cos, sin, chunk, plan);
+                return crate::rocket::gemma_plan_run(x, ple_i, cos, sin, chunk, plan);
             }
         }
         let residual = x.clone();
@@ -705,7 +705,7 @@ impl VisionTowers {
         let mut fused = Vec::new();
         self.vision_tower.take_npu_weights(&mut fused);
         for id in fused {
-            burn_rocket::release_weight(id);
+            crate::rocket::release_weight(id);
         }
         crate::gemma::layers::release_module_npu_weights(&self.vision_tower);
         crate::gemma::layers::release_module_npu_weights(&self.embed_vision);

@@ -43,7 +43,8 @@ pub fn pack_text_for_prefill(
     npu_decode: bool,
 ) -> Result<()> {
     use crate::gemma::layers;
-    burn_rocket::init(threads).map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
+    crate::rocket::init(threads)
+        .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
     layers::set_npu_prefill_only(keep_cpu && !npu_decode);
     let t0 = std::time::Instant::now();
     let mut count = 0usize;
@@ -364,7 +365,7 @@ pub fn load_gen_model(
     let npu_pack = match (qat.is_some(), qat_npu_threads()) {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         (true, Some(threads)) => {
-            burn_rocket::init(threads)
+            crate::rocket::init(threads)
                 .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
             model.text_mut().for_each_layer_projection_mut(|lin| {
                 crate::gemma::layers::drop_linear_weight(lin, device);
@@ -496,7 +497,7 @@ pub fn load_gen_model(
         }
         crate::gemma::layers::set_npu_prefill_only(false);
         let (mut bytes, mut count) = (0usize, 0usize);
-        if let Some(st) = burn_rocket::mem_stats() {
+        if let Some(st) = crate::rocket::mem_stats() {
             bytes = st.weights_bytes;
         }
         count += n;
@@ -1146,7 +1147,7 @@ impl ModuleAdapter for QatAdapter {
                         let t_b = std::time::Instant::now();
                         let codes = crate::gemma::qat::unpack_codes(&bytes, bits, rows, k);
                         let t_c = std::time::Instant::now();
-                        let id = burn_rocket::pack_qat(
+                        let id = crate::rocket::pack_qat(
                             &codes,
                             scales.weight_scale.clone(),
                             rows,
@@ -1280,7 +1281,7 @@ fn pack_npu_head(model: &GenRoot) {
     let t0 = std::time::Instant::now();
     let codes =
         crate::gemma::qat::unpack_codes(table.data.as_slice(), table.bits, table.rows, table.k);
-    let id = burn_rocket::pack_qat(&codes, table.scales.clone(), table.rows, table.k, 0.0, 0.0);
+    let id = crate::rocket::pack_qat(&codes, table.scales.clone(), table.rows, table.k, 0.0, 0.0);
     crate::gemma::layers::set_npu_head(id);
     println!(
         "NPU: tied lm_head [{} x {}] resident as per-channel int8 in {:.2}s",

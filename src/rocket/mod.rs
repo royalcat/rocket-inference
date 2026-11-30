@@ -1,13 +1,16 @@
 //! RK3588 NPU offload for Burn models, through the mainline `rocket` driver.
 //!
-//! The userspace driver is the pure-Rust `rocket-npu` crate; this crate keeps the
+//! The userspace driver is the pure-Rust `rocket-npu` crate; this module keeps the
 //! Burn-facing surface: the [`RocketOps`](ext::RocketOps) backend extension, the
 //! resident-weight registry, the fused CPU glue, and the host-built attention masks.
 //! Everything NPU-specific (device, register programs, matmul, attention) lives in
 //! `rocket-npu` and needs no C toolchain or kernel headers.
 //!
+//! The module is the app's `npu` feature (`flex` + the extension): it compiles on any
+//! host and only opens the device at run time on aarch64.
+//!
 //! On the `Flex` backend the operations are exposed as Burn **backend extensions**
-//! (`crate::ext`, feature `npu`): the [`ext::RocketOps`] trait is routed through
+//! (`self::ext`, feature `npu`): the [`ext::RocketOps`] trait is routed through
 //! Burn's `Dispatch`, and the ordinary-`Tensor` helpers
 //! [`pack`](ext::pack), [`pack2`](ext::pack2), [`pack3`](ext::pack3),
 //! [`matmul`](ext::matmul) and [`attention`](ext::attention) wrap the dispatch
@@ -15,32 +18,24 @@
 //!
 //! The extension ops are inference-only and serialize through one global engine.
 
-/// The pure-Rust NPU driver this crate is built on.
-#[cfg(feature = "npu")]
-pub use rocket_npu as npu;
-
 /// Fused host-side elementwise kernels for the NPU build's CPU glue
-/// (unit tested on any host; the callers live in the `npu`-gated extension).
-#[cfg_attr(not(feature = "npu"), allow(dead_code))]
+/// (unit tested on any host; the callers live here and in the extension).
 pub(crate) mod host;
 
 /// Host-side additive attention masks (unit tested on any host).
 pub(crate) mod masks;
 
-/// Burn backend-extension ops (`#[backend_extension(Flex)]`); NPU builds only.
-#[cfg(feature = "npu")]
+/// Burn backend-extension ops (`#[backend_extension(Flex)]`).
 pub mod ext;
 
-#[cfg(feature = "npu")]
-pub use ext::{
+pub use self::ext::{
     Stats, WeightId, attention, attention_causal_block, attention_causal_block_window,
     attention_causal_window, attention_window, attention_window_block, bf16_stream_mode, gelu_mul,
     gemma_plan_register, gemma_plan_run, init, matmul, pack, pack_i8, pack_qat, pack2, pack3,
     plan_register, plan_run, release_vision_plan, release_weight, rms_norm, rms_norm_noscale,
     rope_apply, silu_mul, stats, stats_reset, vision_plan_register, vision_plan_run,
 };
-#[cfg(feature = "npu")]
-pub use ext::{clear_scratch, mem_stats, trim_scratch, trim_scratch_to};
+pub use self::ext::{clear_scratch, mem_stats, trim_scratch, trim_scratch_to};
 
 /// One entry of the matmul per-shape scratch cache.
 #[derive(Debug, Clone, Copy, Default)]
@@ -68,8 +63,8 @@ pub struct AttnMem {
 
 /// Live NPU scratch accounting for the global engine.
 ///
-/// `mem_stats` is `None` on builds without the `npu` feature (and before
-/// `init`), so callers can log it unconditionally from shared server code.
+/// `mem_stats` is `None` before `init`, so callers can log it unconditionally
+/// from shared server code.
 #[derive(Debug, Clone, Default)]
 pub struct MemStats {
     /// Resident weight BOs (the packed projections).
@@ -81,20 +76,6 @@ pub struct MemStats {
     pub slots: Vec<SlotMem>,
     pub attn_workers: Vec<AttnMem>,
 }
-
-#[cfg(not(feature = "npu"))]
-pub fn mem_stats() -> Option<MemStats> {
-    None
-}
-
-#[cfg(not(feature = "npu"))]
-pub fn trim_scratch() {}
-
-#[cfg(not(feature = "npu"))]
-pub fn clear_scratch() {}
-
-#[cfg(not(feature = "npu"))]
-pub fn trim_scratch_to(_budget: usize) {}
 
 pub use half;
 use half::f16;
@@ -146,7 +127,6 @@ impl Error {
     }
 }
 
-#[cfg(feature = "npu")]
 impl From<rocket_npu::Error> for Error {
     fn from(value: rocket_npu::Error) -> Self {
         Error {
@@ -168,7 +148,6 @@ pub struct OpFailure {
 }
 
 /// Device/driver information: `Some("rocket")` when a device opens.
-#[cfg(feature = "npu")]
 pub fn driver_name() -> Option<String> {
     rocket_npu::Device::open()
         .ok()
@@ -176,13 +155,11 @@ pub fn driver_name() -> Option<String> {
 }
 
 /// Number of big (A76) cores available for worker pinning, 0 if not applicable.
-#[cfg(feature = "npu")]
 pub fn num_big_cores() -> i32 {
     rocket_npu::device::affinity::num_big_cores() as i32
 }
 
 /// `(submit_ioctls, submitted_tasks)` since the last reset.
-#[cfg(feature = "npu")]
 pub fn submit_counters() -> (u64, u64) {
     (
         rocket_npu::device::submit::ioctl_submit_count(),
@@ -191,26 +168,22 @@ pub fn submit_counters() -> (u64, u64) {
 }
 
 /// Reset the submit counters.
-#[cfg(feature = "npu")]
 pub fn reset_submit_counters() {
     rocket_npu::device::submit::reset_counters();
 }
 
 /// Compatibility shim: the busy-poll budget is resolved once from
 /// `ROCKET_BUSY_POLL`; a post-init override is not supported by the port.
-#[cfg(feature = "npu")]
 pub fn set_busy_poll_us(_us: i64) {}
 
 /// A persistent NPU context: worker fds plus per-shape scratch.
 ///
 /// One context must not be used from several threads at once; the extension
 /// engine serializes every access.
-#[cfg(feature = "npu")]
 pub struct RocketCtx {
     inner: rocket_npu::matmul::Context,
 }
 
-#[cfg(feature = "npu")]
 impl RocketCtx {
     /// Open the device and create a context with `nthreads` worker fds.
     pub fn new(nthreads: usize) -> Result<Self, Error> {
@@ -282,16 +255,13 @@ impl RocketCtx {
 }
 
 /// A weight resident in NPU buffers.
-#[cfg(feature = "npu")]
 pub type RocketWeight = rocket_npu::matmul::Weight;
 
 /// Persistent masked-GQA attention context (`rocket_flash_attn_fp16_ctx`).
-#[cfg(feature = "npu")]
 pub struct RocketFaCtx {
     inner: rocket_npu::attn::Attention,
 }
 
-#[cfg(feature = "npu")]
 impl RocketFaCtx {
     pub fn new(nthreads: usize) -> Result<Self, Error> {
         Ok(Self {
@@ -347,12 +317,10 @@ impl RocketFaCtx {
 // ---------------------------------------------------------------------------
 
 /// Resident group-wise int8 context (`rocket_i8_ctx` in the C API).
-#[cfg(feature = "npu")]
 pub struct RocketI8Ctx {
     inner: rocket_npu::matmul::I8Context,
 }
 
-#[cfg(feature = "npu")]
 impl RocketI8Ctx {
     pub fn new(nthreads: usize) -> Result<Self, Error> {
         Ok(Self {
@@ -419,28 +387,23 @@ impl RocketI8Ctx {
 }
 
 /// Phase counters of the resident int8 matmul since the last [`i8_phase_reset`].
-#[cfg(feature = "npu")]
 pub fn i8_phase_stats() -> rocket_npu::matmul::PhaseStats {
     rocket_npu::matmul::phase_stats()
 }
 
 /// Zero the int8 phase counters.
-#[cfg(feature = "npu")]
 pub fn i8_phase_reset() {
     rocket_npu::matmul::phase_reset();
 }
 
 /// A group-wise int8 weight resident in NPU buffers.
-#[cfg(feature = "npu")]
 pub type RocketI8Weight = rocket_npu::matmul::I8Weight;
 
 /// Persistent native-bf16 stream: f32 in/out, bf16 device math, f64 host accumulation.
-#[cfg(feature = "npu")]
 pub struct RocketBf16Stream {
     inner: rocket_npu::matmul::Bf16Stream,
 }
 
-#[cfg(feature = "npu")]
 impl RocketBf16Stream {
     pub fn new(nthreads: usize) -> Result<Self, Error> {
         Ok(Self {

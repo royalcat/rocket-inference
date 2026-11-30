@@ -99,7 +99,7 @@ pub fn load_model(
     // load-then-pack order made that body the load-time peak).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     let applied = if let Some(opts) = npu.filter(|o| o.text) {
-        burn_rocket::init(opts.threads)
+        crate::rocket::init(opts.threads)
             .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
         // Same parameter ids, no lazy initializer: the adapter's `[1, 1]` stub then
         // matches the parameter it replaces.
@@ -171,7 +171,7 @@ pub fn load_model(
     if let Some(opts) = npu {
         // One NPU engine for the whole process: create it before the eager tower
         // pack below (the text pack re-inits idempotently).
-        burn_rocket::init(opts.threads)
+        crate::rocket::init(opts.threads)
             .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
         // The fused glue kernels are part of the NPU placement (the text pack and
         // the vision plan seam both rely on them), so enable them before the
@@ -720,9 +720,9 @@ fn load_npu_text(
 #[derive(Default)]
 struct PackedText {
     /// `module path` (no `.weight`) -> resident weight.
-    weights: std::collections::HashMap<String, burn_rocket::WeightId>,
+    weights: std::collections::HashMap<String, crate::rocket::WeightId>,
     /// The PLE table's per-layer weights, in layer order.
-    ple: Vec<burn_rocket::WeightId>,
+    ple: Vec<crate::rocket::WeightId>,
     bytes: usize,
 }
 
@@ -859,11 +859,11 @@ impl ModuleAdapter for NpuPackAdapter {
 
 /// One `[N, K]` weight (already in the NPU's layout) into resident memory.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-fn pack_resident_weight(w: Tensor<2>, opts: &NpuOpts) -> burn_rocket::WeightId {
+fn pack_resident_weight(w: Tensor<2>, opts: &NpuOpts) -> crate::rocket::WeightId {
     if opts.int8 {
-        burn_rocket::pack_i8(w, opts.i8_group)
+        crate::rocket::pack_i8(w, opts.i8_group)
     } else {
-        burn_rocket::pack(w)
+        crate::rocket::pack(w)
     }
 }
 

@@ -68,7 +68,7 @@ pub enum FusedGroup {
 pub enum Proj {
     Cpu(Linear),
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    Npu(burn_rocket::WeightId),
+    Npu(crate::rocket::WeightId),
 }
 
 impl Module for Proj {
@@ -171,7 +171,7 @@ impl Proj {
         match self {
             Proj::Cpu(l) => linear_forward(l, x, quantized),
             #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-            Proj::Npu(id) => burn_rocket::matmul(x, id),
+            Proj::Npu(id) => crate::rocket::matmul(x, id),
         }
     }
 }

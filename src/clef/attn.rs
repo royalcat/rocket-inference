@@ -6,7 +6,7 @@
 //! tokens and a 128-row block, 2 MiB per task (16 MiB for 8 workers), no `[s, s]` matrix.
 //!
 //! Moving the score/AV matmuls to the NPU (`rocket_npu::attn`, or
-//! `burn_rocket::attention_causal_block`) is a follow-up; this phase keeps them here.
+//! `crate::rocket::attention_causal_block`) is a follow-up; this phase keeps them here.
 
 use super::model::TextConfig;
 use rayon::prelude::*;

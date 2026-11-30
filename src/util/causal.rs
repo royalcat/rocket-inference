@@ -1,17 +1,17 @@
 //! Query-chunked causal attention for the NPU path.
 //!
-//! The dense causal op ([`burn_rocket::attention`] with `is_causal = true`, and
-//! its sliding-window sibling [`burn_rocket::attention_causal_window`]) builds
+//! The dense causal op ([`crate::rocket::attention`] with `is_causal = true`, and
+//! its sliding-window sibling [`crate::rocket::attention_causal_window`]) builds
 //! the additive mask host-side at the model's full `[n, n]` size, so a 30k-token
 //! request needs ~1.8 GiB of f16 mask alone (plus the driver's score matrices)
 //! and OOMs the board. This module walks the queries in chunks and calls
-//! [`burn_rocket::attention_causal_block`] (or its windowed form) per chunk with
+//! [`crate::rocket::attention_causal_block`] (or its windowed form) per chunk with
 //! only the key prefix that chunk can see:
 //!
 //! * pure causal: keys `[0, q1)` (the whole prefix up to the chunk's last query);
 //! * sliding window `w`: keys `[q0 - (w - 1), q1)`, i.e. the band the chunk's
 //!   first query can still reach (the same convention as the CPU
-//!   `causal_attention` path and [`burn_rocket::attention_causal_window`]).
+//!   `causal_attention` path and [`crate::rocket::attention_causal_window`]).
 //!
 //! The per-chunk mask/score matrix is then `[C, q1]` (at most `[C, C + w - 1]`
 //! for a sliding layer) instead of `[n, n]`: at 30k tokens and the default
@@ -109,7 +109,7 @@ pub fn causal_chunk_plan(
 /// A single-chunk run with `q_offset == 0 && kn == s` takes the dense op
 /// (`attention_causal_window`, i.e. the same `MaskMode` the model used before
 /// this helper existed), so short requests are bit-identical; everything else
-/// goes through [`burn_rocket::attention_causal_block`] with a per-chunk mask.
+/// goes through [`crate::rocket::attention_causal_block`] with a per-chunk mask.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 pub fn causal_attention(
@@ -132,7 +132,7 @@ pub fn causal_attention(
     let plan = causal_chunk_plan(s, kn, q_offset, window, chunk);
     if plan.len() == 1 && q_offset == 0 && kn == s {
         let win = window.map_or(-1, |w| w as i64);
-        return burn_rocket::attention_causal_window(
+        return crate::rocket::attention_causal_window(
             q, k, v, n_head, n_kv_heads, head_dim, scale, softcap, win,
         );
     }
@@ -142,7 +142,7 @@ pub fn causal_attention(
         let qc = q.clone().slice(s![.., c.q0..c.q1, ..]);
         let kc = k.clone().slice(s![.., c.k0..c.k1, ..]);
         let vc = v.clone().slice(s![.., c.k0..c.k1, ..]);
-        outs.push(burn_rocket::attention_causal_block_window(
+        outs.push(crate::rocket::attention_causal_block_window(
             qc,
             kc,
             vc,
