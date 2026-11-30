@@ -2525,19 +2525,20 @@ EW stride is the tile's own row count, so every M tile accumulates on the NPU.
 `plan_register`/`plan_run` run one qwen3 decoder block per extension call, and
 `gemma_plan_register`/`gemma_plan_run` do the same for one **EmbeddingGemma 2 text
 block** (`TextLayer::forward`: pre-norm bidirectional attention with qk-norms, the
-GELU-gated MLP, the PLE residual sub-block and `x * layer_scalar`). A qwen3 plan holds
+GELU-gated MLP, the gated residual adapter sub-block (Gemma's per-layer embedding) and
+`x * output_scale`). A qwen3 plan holds
 four resident `WeightId`s (q|k|v, o, gate|up, down), the four RMSNorm gammas, the block
 geometry and the causal chunk width, and `plan_run` replays the block's per-op sequence
 (`rms_norm -> q|k|v -> qk-norm -> rope -> causal attention -> o -> residual ->
 rms_norm -> gate|up -> silu*up -> down -> residual`) with the same kernels the
 individual ops use, so it is **bit-identical** to the per-op path. The Gemma
 registration takes the ids as a `[9]` f32 tensor (Burn has no tensor-of-handles and the
-op arity is at the extension limit) and the seven norm gammas + layer scalar as one
+op arity is at the extension limit) and the seven norm gammas + output scale as one
 `params` tensor (`[5*hidden + 2*head_dim + 1]`); `gemma_plan_run` takes the block's
 per-layer input and the attention chunk width per call and replays
 `rms_norm -> q|k|v -> qk-norm -> v-norm -> rope -> bidirectional attention (sliding band
 or none, whole-sequence or per query chunk) -> o -> residual -> gelu MLP -> residual ->
-PLE gate/gelu/projection/norm -> residual -> layer scalar`, with
+adapter gate/gelu/projection/norm -> residual -> output scale`, with
 `rocket_npu::plan::host::gelu_mul`, `rocket_npu::plan::exec::{rms_norm_values,
 rope_values}` (scale-free for `v`) and `attention_values`. Activations are f32 (the f32
 NPU body); a plan lives for the process lifetime, like the weights, and the two
@@ -2573,7 +2574,7 @@ register) and `params` is `[4*hidden + 2*head_dim]` (`input_norm | post_attn_nor
 pre_ffn_norm | post_ffn_norm | q_norm | k_norm`); every present id and its `(K, N)` is
 validated against the fp16 registry at load. The plan is `attn_scale` 1.0,
 `AttnMask::None`, `v_norm = Some([])`, `RopeSpec::Axial`, `Mlp::GeluFused`, both
-post-norms, no PLE, `layer_scalar` 1.0; `vision_plan_run` takes `x` `[1, P, hidden]` and
+post-norms, no adapter, `output_scale` 1.0; `vision_plan_run` takes `x` `[1, P, hidden]` and
 the tower's `[4, P, head_dim/4]` axial tables (`cos_x | sin_x | cos_y | sin_y`) and
 replays one whole-sequence attention call (`chunk: 0`). Vision plans are a third id
 space, and `stats()` reports `vision_plan_calls`/`vision_plan_values`. The mask kind
@@ -2848,8 +2849,9 @@ binaries and `tools/c-oracle/parity.py`.
 - **Plan seam (P2, 2026-11-30, `plan-layer`): EmbeddingGemma 2 text backbone.** The
   second family on the seam: `rocket_inference::rocket::{gemma_plan_register, gemma_plan_run}` cover one
   `TextLayer::forward` per extension call — pre-norm bidirectional attention with
-  qk-norms and a sliding band (512) or no mask, the GELU-gated MLP, the PLE residual
-  sub-block and `x * layer_scalar`. The op takes the nine resident `WeightId`s as a
+  qk-norms and a sliding band (512) or no mask, the GELU-gated MLP, the gated residual
+  adapter sub-block (Gemma's per-layer embedding) and `x * output_scale`. The op takes
+  the nine resident `WeightId`s as a
   `[9]` f32 tensor (no tensor-of-handles, and the arity is at the extension limit) and
   the seven norm gammas + scalar as one `[5*hidden + 2*head_dim + 1]` params tensor;
   registration validates every id and its `(K, N)` against the geometry. The executor
@@ -2909,8 +2911,10 @@ binaries and `tools/c-oracle/parity.py`.
 - **Plan seam (R1, 2026-11-30, `plan-layer`): the driver owns the block plan.** The
   block math moved out of `ext.rs` into `crates/rocket-npu/src/plan/block.rs`:
   `BlockPlan`/`DenseSpec` (pre-norm attention with `Qkv::{Fused,Separate}`, qk-(v-)norms,
-  RoPE, the o projection with an optional post-norm, `Mlp::{Silu,Gelu,None}`, the PLE
-  residual, the layer scalar), `chunk_plan` (the whole-sequence vs query-chunk schedule
+  RoPE, the o projection with an optional post-norm, `Mlp::{Silu,Gelu,None}`, the adapter
+  residual, the output scale — the adapter and `output_scale` fields were named
+  `Ple`/`layer_scalar` until the 2026-11-30 B2 rename), `chunk_plan` (the whole-sequence
+  vs query-chunk schedule
   and each mask's key range — previously `plan_chunks`/`gemma_chunks`) and the
   two-primitive `Backend` trait (`matmul(WeightSlot, ..)` + `attention(AttnCall)`, where
   `WeightSlot` is an opaque caller-owned id and `AttnCall.whole` marks the dense call).
@@ -2968,7 +2972,7 @@ binaries and `tools/c-oracle/parity.py`.
   emulated placements stay on the legacy path. `Backbone` gains `plans:
   Vec<Option<BlockPlan>>`, built in `set_engine` from the layer's small tensors: `Mlp::None`,
   `Qkv::Fused(WeightSlot(0))`, `o = WeightSlot(1)`, `AttnMask::Causal`, `attn_scale =
-  1/sqrt(head_dim)`, `layer_scalar = 1.0`; a plan holds no weights. `ROCKET_CLEF_PLAN=0`
+  1/sqrt(head_dim)`, `output_scale = 1.0`; a plan holds no weights. `ROCKET_CLEF_PLAN=0`
   (now the alias of `--plan off`, see R5) forces the legacy path and prints `clef: plan
   seam off (...)`, the default registers and prints `clef: plan seam on 48/48 layers`.
   `engine_layer_forward[_multi]` gain
@@ -3093,8 +3097,8 @@ binaries and `tools/c-oracle/parity.py`.
   q|k|v weight and the three separate ones, with `o`/`gate_up`/`down` required; every
   present id and its `(K, N)` is validated against the fp16 resident registry at load,
   like the text/decoder registrations. The block is `attn_scale` 1.0, `AttnMask::None`,
-  `v_norm = Some([])`, `RopeSpec::Axial`, `Mlp::GeluFused`, both post-norms, no PLE,
-  `layer_scalar` 1.0, and the run is one record, `pos0 = 0`, no prefix/capture,
+  `v_norm = Some([])`, `RopeSpec::Axial`, `Mlp::GeluFused`, both post-norms, no adapter,
+  `output_scale` 1.0, and the run is one record, `pos0 = 0`, no prefix/capture,
   `chunk = 0`.
   **Mask-mode finding**: no switch was needed. `attention_window(…, -1)` (the tower's op)
   maps to `MaskMode::None`, and the plan's single unprefixed record with every row in one

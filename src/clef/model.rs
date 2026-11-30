@@ -925,8 +925,8 @@ impl Backbone {
                     mlp: Mlp::None,
                     post_attn_norm: None,
                     post_ffn_norm: None,
-                    ple: None,
-                    layer_scalar: 1.0,
+                    adapter: None,
+                    output_scale: 1.0,
                     rope: RopeSpec::Slice,
                 },
                 Err(e) => {

@@ -26,7 +26,7 @@ missing"). Start there rather than re-deriving it.
 | `src/matmul/` | planner (`plan`), cube layout, BO scratch, `run`, resident `Context`, int8/int4/tf32 one-shots, bf16 stream and resident bf16 |
 | `src/attn/` | flash attention (per-head, chained, tiled long-context, row-major handoff) and the fast host softmax |
 | `src/ops/` | activation/elementwise, reduce/softmax, norms, FFN, encoder, conv, conv-transpose, pool, resize (primitives only: the C library's SAM/SigLIP model encoders were removed 2026-11-30) |
-| `src/plan/` | the driver's block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block: attention sub-block, `Mlp::{Silu,Gelu,GeluFused,None}`, `RopeSpec::{Slice,Axial}`, PLE residual, layer scalar — its attention schedule `chunk_plan` and the two-primitive `Backend` trait a family implements), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, axial 2-D RoPE row, group-wise int8 row quantizer — moved from the app's extension crate (`src/rocket`), unit tested here) and `exec` (the chunked values-level forms over plain slices) |
+| `src/plan/` | the driver's block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block: attention sub-block, `Mlp::{Silu,Gelu,GeluFused,None}`, `RopeSpec::{Slice,Axial}`, gated residual adapter (`Adapter`), `output_scale` — its attention schedule `chunk_plan` and the two-primitive `Backend` trait a family implements), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, axial 2-D RoPE row, group-wise int8 row quantizer — moved from the app's extension crate (`src/rocket`), unit tested here) and `exec` (the chunked values-level forms over plain slices) |
 | `src/hw.rs`, `src/knobs.rs`, `src/error.rs` | hardware constants, `ROCKET_*` environment knobs, typed errors |
 | `src/bin/` | board self-tests and probes: `regcmd_dump`, `selftest`, `attn_selftest`, `int8/int4/int16/bf16/tf32_selftest`, `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`, `q8_bench`, `expert_bench` |
 | `tools/c-oracle/` | host C oracle + `parity.py` (plan/program byte-parity) and the board A/B scripts (`ab_board.c`, `ab_compare.py`); see its README |
@@ -54,7 +54,9 @@ RMSNorm, `Qkv::{Fused,Separate}`, the qk-(v-)norms, RoPE, the **attention schedu
 chunks with the causal / causal-window / band / full key range), the o projection with an
 optional post-norm before the residual (EmbeddingGemma 2), a dense `Mlp::{Silu,Gelu,GeluFused}` or
 `Mlp::None` (Clef stops after the attention residual and runs its own router + experts),
-the PLE residual, and `x * layer_scalar`. The two device primitives come from the
+the gated residual adapter (`Adapter`: gate matmul, GELU, the caller's per-row input,
+projection, post-norm; introduced for Gemma's per-layer embedding, hence the `ple` names
+on the app side), and `x * output_scale`. The two device primitives come from the
 caller's `Backend` (`matmul(WeightSlot, …)` + `attention(AttnCall)`, where an `AttnCall`
 is one query chunk with its absolute `q_start`/`kv_start`, the mask kind and a `whole`
 flag for the dense mask variants) — `WeightSlot` is an opaque caller-owned id, so the

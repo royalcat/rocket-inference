@@ -84,16 +84,24 @@ pub enum RopeSpec {
     Axial,
 }
 
-/// The per-layer-embedding residual sub-block (EmbeddingGemma 2 / Gemma 4).
+/// An optional gated residual adapter sub-block.
 ///
-/// `act += rms_norm(matmul(gelu(matmul(act, gate)) * ple_i, proj), post_norm)`.
+/// A generic extra residual the caller can attach to a block: a gate matmul into a
+/// narrow width, an activation-times-input product, a projection back to `hidden`
+/// and a post-norm, added to the block output:
+///
+/// `act += rms_norm(proj(gelu(act · gate) * input), post_norm)`.
+///
+/// It was introduced for Gemma's per-layer embedding (PLE) residual, which is one
+/// instance of it; the plan itself only knows the gate/projection pair and the
+/// input the caller passes per run ([`PlanInputs::adapter_input`]).
 #[derive(Clone, Debug)]
-pub struct Ple {
-    /// `[hidden -> ple_dim]`.
+pub struct Adapter {
+    /// `[hidden -> dim]`.
     pub gate: WeightSlot,
-    /// `[ple_dim -> hidden]`.
+    /// `[dim -> hidden]`.
     pub proj: WeightSlot,
-    /// The per-layer input width (the registered `ple_dim`).
+    /// The adapter's width (GELU for the Gemma PLE; the registered `ple_dim`).
     pub dim: usize,
     /// Post-norm gamma (`[hidden]`).
     pub post_norm: Vec<f32>,
@@ -103,10 +111,10 @@ pub struct Ple {
 ///
 /// Qwen3 fills `input_norm`/`pre_ffn_norm`, a [`Qkv::Fused`] projection and an
 /// [`Mlp::Silu`]; EmbeddingGemma 2 adds the qk- and v-norms, both post-norms, an
-/// [`Mlp::Gelu`] and the PLE sub-block; Clef keeps [`Mlp::None`] because its router
-/// and expert mix run in the caller. The vision tower of Gemma 4 /
+/// [`Mlp::Gelu`] and the gated residual adapter; Clef keeps [`Mlp::None`] because
+/// its router and expert mix run in the caller. The vision tower of Gemma 4 /
 /// EmbeddingGemma 2 is the same block with [`AttnMask::None`], scale `1.0`,
-/// [`RopeSpec::Axial`], a fused [`Mlp::GeluFused`] and no PLE/layer scalar.
+/// [`RopeSpec::Axial`], a fused [`Mlp::GeluFused`] and no adapter/output scale.
 #[derive(Clone, Debug)]
 pub struct DenseSpec {
     /// Activations are `[s, hidden]` rows.
@@ -144,10 +152,10 @@ pub struct DenseSpec {
     /// Normalize the MLP output before the residual add (EmbeddingGemma 2's
     /// `post_feedforward_layernorm`); `None` adds the raw projection (Qwen3).
     pub post_ffn_norm: Option<Vec<f32>>,
-    pub ple: Option<Ple>,
-    /// `x * layer_scalar` at the end of the block; `1.0` for Qwen3 and Clef, and
+    pub adapter: Option<Adapter>,
+    /// `x * output_scale` at the end of the block; `1.0` for Qwen3 and Clef, and
     /// then skipped so the block stays bit-identical to the unscaled one.
-    pub layer_scalar: f32,
+    pub output_scale: f32,
     /// The rotary embedding of the attention sub-block.
     pub rope: RopeSpec,
 }
@@ -273,9 +281,9 @@ pub struct Prefix<'a> {
 pub struct PlanInputs<'a> {
     /// The block input `[s, hidden]`: the records' rows, concatenated in order.
     pub x: &'a [f32],
-    /// The per-layer embedding input `[s, ple_dim]` (EmbeddingGemma 2); ignored by
-    /// a block without a PLE sub-block.
-    pub ple_i: Option<&'a [f32]>,
+    /// The adapter's per-row input `[s, adapter.dim]` (Gemma's per-layer embedding
+    /// is the original user); ignored by a block without an adapter sub-block.
+    pub adapter_input: Option<&'a [f32]>,
     /// The axial RoPE tables when the block's [`DenseSpec::rope`] is
     /// [`RopeSpec::Axial`]: `4 * s * (head_dim/4)` values laid out as
     /// `[cos_x | sin_x | cos_y | sin_y]`, each `[s, head_dim/4]` over all rows in
@@ -305,7 +313,7 @@ pub struct PlanOutput {
     /// The f32 elements that crossed the replay's step boundaries: every value a
     /// norm, activation, matmul or attention call wrote, plus the input rows and
     /// each attention call's `q`/`k`/`v` slices. In-place transforms (RoPE, the
-    /// residual adds, the layer scalar) allocate nothing and add nothing; a
+    /// residual adds, the output scale) allocate nothing and add nothing; a
     /// capture adds the K/V rows it copies.
     pub moved: u64,
     /// `Some((k, v))` when [`PlanInputs::capture_rows`] is non-zero: record 0's
@@ -414,9 +422,9 @@ impl BlockPlan {
                 "the query head count must be a multiple of the KV head count",
             ));
         }
-        if !spec.attn_scale.is_finite() || !spec.layer_scalar.is_finite() {
+        if !spec.attn_scale.is_finite() || !spec.output_scale.is_finite() {
             return Err(bad(
-                "the attention scale and the layer scalar must be finite",
+                "the attention scale and the output scale must be finite",
             ));
         }
         if spec.input_norm.len() != spec.hidden {
@@ -454,11 +462,11 @@ impl BlockPlan {
         {
             return Err(bad("a dense MLP needs a pre-MLP norm"));
         }
-        if let Some(ple) = &spec.ple
-            && (ple.dim == 0 || ple.post_norm.len() != spec.hidden)
+        if let Some(adapter) = &spec.adapter
+            && (adapter.dim == 0 || adapter.post_norm.len() != spec.hidden)
         {
             return Err(bad(
-                "the PLE width must be non-zero and its post-norm [hidden]",
+                "the adapter width must be non-zero and its post-norm [hidden]",
             ));
         }
         Ok(Self { spec })
@@ -471,7 +479,7 @@ impl BlockPlan {
     /// Replay the block over `inp`, returning the `[s, hidden]` output rows.
     ///
     /// The op order is the model's: pre-norm, q|k|v, qk-(v-)norm, RoPE, attention,
-    /// o, residual, [pre-norm, MLP, residual], [PLE, residual], layer scalar.
+    /// o, residual, [pre-norm, MLP, residual], [adapter, residual], output scale.
     /// RoPE and attention are per record: every record rotates with its own tables
     /// (its `cos`/`sin` rows, or its slice of the call's axial tables) and sees
     /// only its own rows (preceded by the cached prefix, if any).
@@ -656,43 +664,44 @@ impl BlockPlan {
             )?;
         }
 
-        // 3. PLE sub-block: gate -> gelu(gate)*ple_i -> projection -> norm ->
-        //    residual.
-        if let Some(ple) = &spec.ple {
-            let ple_i = inp.ple_i.ok_or_else(|| {
-                Error::shape("plan").with_detail("the block has a PLE sub-block but no ple_i input")
+        // 3. Adapter sub-block (Gemma's per-layer embedding residual):
+        //    gate -> gelu(gate)*input -> projection -> norm -> residual.
+        if let Some(adapter) = &spec.adapter {
+            let adapter_input = inp.adapter_input.ok_or_else(|| {
+                Error::shape("plan")
+                    .with_detail("the block has an adapter sub-block but no adapter input")
             })?;
-            if ple_i.len() != s * ple.dim {
-                return Err(Error::shape("plan").with_detail("ple_i must be [s, ple.dim] rows"));
-            }
-            let ple_dim = ple.dim;
-            moved += ple_i.len() as u64;
-
-            let g = self.mm(backend, ple.gate, &act, s, hidden, &mut moved)?;
-            if g.len() != ple_i.len() {
+            if adapter_input.len() != s * adapter.dim {
                 return Err(
-                    Error::shape("plan").with_detail("the PLE gate must produce [s, ple_dim]")
+                    Error::shape("plan").with_detail("the adapter input must be [s, adapter.dim]")
                 );
             }
-            let gated = gelu_mul_values(&g, ple_i);
+            let adapter_dim = adapter.dim;
+            moved += adapter_input.len() as u64;
+
+            let g = self.mm(backend, adapter.gate, &act, s, hidden, &mut moved)?;
+            if g.len() != adapter_input.len() {
+                return Err(Error::shape("plan")
+                    .with_detail("the adapter gate must produce [s, adapter.dim]"));
+            }
+            let gated = gelu_mul_values(&g, adapter_input);
             moved += gated.len() as u64;
             drop(g);
-            let p = self.mm(backend, ple.proj, &gated, s, ple_dim, &mut moved)?;
+            let p = self.mm(backend, adapter.proj, &gated, s, adapter_dim, &mut moved)?;
             drop(gated);
             if p.len() != s * hidden {
-                return Err(
-                    Error::shape("plan").with_detail("the PLE projection must produce [s, hidden]")
-                );
+                return Err(Error::shape("plan")
+                    .with_detail("the adapter projection must produce [s, hidden]"));
             }
-            let p = rms(backend, &p, &ple.post_norm, hidden, eps, &mut moved);
+            let p = rms(backend, &p, &adapter.post_norm, hidden, eps, &mut moved);
             for (a, &v) in act.iter_mut().zip(&p) {
                 *a += v;
             }
         }
 
-        if spec.layer_scalar != 1.0 {
+        if spec.output_scale != 1.0 {
             for a in act.iter_mut() {
-                *a *= spec.layer_scalar;
+                *a *= spec.output_scale;
             }
         }
 
@@ -1061,7 +1070,7 @@ mod tests {
         }
     }
 
-    /// A small qwen3-shaped block spec: fused q|k|v, SiLU MLP, no PLE.
+    /// A small qwen3-shaped block spec: fused q|k|v, SiLU MLP, no adapter.
     fn qwen_spec(chunk_mask: AttnMask) -> DenseSpec {
         DenseSpec {
             hidden: 8,
@@ -1084,8 +1093,8 @@ mod tests {
             },
             post_attn_norm: None,
             post_ffn_norm: None,
-            ple: None,
-            layer_scalar: 1.0,
+            adapter: None,
+            output_scale: 1.0,
             rope: RopeSpec::Slice,
         }
     }
@@ -1097,7 +1106,7 @@ mod tests {
     }
 
     /// A small EmbeddingGemma 2-shaped spec: separate q/k/v, qk/v norms, a GELU
-    /// MLP, both post-norms, the PLE residual and a layer scalar.
+    /// MLP, both post-norms, the adapter residual and an output scale.
     fn gemma_spec() -> DenseSpec {
         DenseSpec {
             hidden: 8,
@@ -1125,13 +1134,13 @@ mod tests {
             },
             post_attn_norm: Some(vec![1.0; 8]),
             post_ffn_norm: Some(vec![1.0; 8]),
-            ple: Some(Ple {
+            adapter: Some(Adapter {
                 gate: WeightSlot(8),
                 proj: WeightSlot(9),
                 dim: 4,
                 post_norm: vec![1.0; 8],
             }),
-            layer_scalar: 1.5,
+            output_scale: 1.5,
             rope: RopeSpec::Slice,
         }
     }
@@ -1146,8 +1155,8 @@ mod tests {
                 (5, 12), // gate
                 (6, 12), // up
                 (7, 8),  // down
-                (8, 4),  // ple gate
-                (9, 8),  // ple projection
+                (8, 4),  // adapter gate
+                (9, 8),  // adapter projection
             ],
             8,
         )
@@ -1161,7 +1170,7 @@ mod tests {
 
     /// A vision-tower-shaped spec (Gemma 4 / EmbeddingGemma 2): fused q|k|v,
     /// scale 1.0, no mask, axial RoPE, both post-norms, a fused gate|up GELU MLP,
-    /// no PLE and no layer scalar.
+    /// no adapter and no output scale.
     fn vision_spec() -> DenseSpec {
         DenseSpec {
             hidden: 8,
@@ -1184,8 +1193,8 @@ mod tests {
             },
             post_attn_norm: Some(vec![1.0; 8]),
             post_ffn_norm: Some(vec![1.0; 8]),
-            ple: None,
-            layer_scalar: 1.0,
+            adapter: None,
+            output_scale: 1.0,
             rope: RopeSpec::Axial,
         }
     }
@@ -1211,7 +1220,7 @@ mod tests {
     ) -> PlanInputs<'a> {
         PlanInputs {
             x,
-            ple_i: None,
+            adapter_input: None,
             axial: None,
             records,
             pos0: 0,
@@ -1614,7 +1623,7 @@ mod tests {
                 &mut mock,
                 PlanInputs {
                     x: &x,
-                    ple_i: None,
+                    adapter_input: None,
                     axial: None,
                     records: &recs,
                     pos0: p,
@@ -1657,7 +1666,7 @@ mod tests {
             &mut chunked,
             PlanInputs {
                 x: &x,
-                ple_i: None,
+                adapter_input: None,
                 axial: None,
                 records: &recs,
                 pos0: p,
@@ -1681,7 +1690,7 @@ mod tests {
         let short = vec![0.0f32; (p - 1) * 4];
         let inp = PlanInputs {
             x: &x,
-            ple_i: None,
+            adapter_input: None,
             axial: None,
             records: &recs,
             pos0: p,
@@ -1728,7 +1737,7 @@ mod tests {
         ];
         let inp = |capture_rows: usize| PlanInputs {
             x: &x,
-            ple_i: None,
+            adapter_input: None,
             axial: None,
             records: &recs,
             pos0: 0,
@@ -1769,7 +1778,7 @@ mod tests {
                 &mut alone,
                 PlanInputs {
                     x: &x[..s0 * 8],
-                    ple_i: None,
+                    adapter_input: None,
                     axial: None,
                     records: &rec0,
                     pos0: 0,
@@ -1872,7 +1881,7 @@ mod tests {
             &mut mock,
             PlanInputs {
                 x: &x,
-                ple_i: None,
+                adapter_input: None,
                 axial: None,
                 records: &rec,
                 pos0: 3,
@@ -1895,7 +1904,7 @@ mod tests {
         let mut mock = gemma_mock();
         let s = 2;
         let x = vec![0.25f32; s * 8];
-        let ple = vec![0.5f32; s * 4];
+        let adapter_in = vec![0.5f32; s * 4];
         let (cos, sin) = identity_rope(s);
         let recs = [PlanRecord {
             rows: s,
@@ -1907,7 +1916,7 @@ mod tests {
                 &mut mock,
                 PlanInputs {
                     x: &x,
-                    ple_i: Some(&ple),
+                    adapter_input: Some(&adapter_in),
                     axial: None,
                     records: &recs,
                     pos0: 0,
@@ -1926,7 +1935,7 @@ mod tests {
                 Step::Attn { .. } => None,
             })
             .collect();
-        // q, k, v, attention, o, gate, up, down, PLE gate, PLE projection.
+        // q, k, v, attention, o, gate, up, down, adapter gate, adapter projection.
         assert_eq!(
             slots,
             vec![
@@ -1976,7 +1985,7 @@ mod tests {
                 &mut mock,
                 PlanInputs {
                     x: &x,
-                    ple_i: None,
+                    adapter_input: None,
                     axial: Some(&tables),
                     records: &recs,
                     pos0: 0,
@@ -2079,7 +2088,7 @@ mod tests {
             &mut axial,
             PlanInputs {
                 x: &x,
-                ple_i: None,
+                adapter_input: None,
                 axial: Some(&tables),
                 records: &recs,
                 pos0: 0,
@@ -2128,7 +2137,7 @@ mod tests {
         }];
         let inp = |axial: Option<&'static [f32]>| PlanInputs {
             x: &x,
-            ple_i: None,
+            adapter_input: None,
             axial,
             records: &recs,
             pos0: 0,
@@ -2158,7 +2167,7 @@ mod tests {
         let mut spec = qwen_spec(AttnMask::Causal);
         spec.mlp = Mlp::None;
         spec.pre_ffn_norm = None;
-        spec.layer_scalar = 1.0;
+        spec.output_scale = 1.0;
         let plan = BlockPlan::new(spec).expect("an attention-only block is valid");
         let mut mock = qwen_mock();
         let s = 2;
@@ -2186,15 +2195,15 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_scalar_scales_the_block_output() {
+    fn the_output_scale_scales_the_block_output() {
         let mut unit = gemma_spec();
-        unit.layer_scalar = 1.0;
+        unit.output_scale = 1.0;
         let plan_unit = BlockPlan::new(unit.clone()).expect("valid");
-        unit.layer_scalar = 2.0;
+        unit.output_scale = 2.0;
         let plan_scaled = BlockPlan::new(unit).expect("valid");
         let s = 2;
         let x = vec![0.25f32; s * 8];
-        let ple = vec![0.5f32; s * 4];
+        let adapter_in = vec![0.5f32; s * 4];
         let (cos, sin) = identity_rope(s);
         let recs = [PlanRecord {
             rows: s,
@@ -2203,7 +2212,7 @@ mod tests {
         }];
         let inp = PlanInputs {
             x: &x,
-            ple_i: Some(&ple),
+            adapter_input: Some(&adapter_in),
             axial: None,
             records: &recs,
             pos0: 0,
@@ -2287,7 +2296,7 @@ mod tests {
             .expect_err("a record without rows is refused");
         assert_eq!(err.status(), crate::error::Status::Shape);
 
-        // A PLE block needs its per-layer input.
+        // An adapter block needs its per-layer input.
         let plan = BlockPlan::new(gemma_spec()).expect("valid spec");
         let (cos, sin) = identity_rope(3);
         let recs = [PlanRecord {
@@ -2297,7 +2306,7 @@ mod tests {
         }];
         let err = plan
             .run(&mut gemma_mock(), plan_inputs(&x, &recs, 512))
-            .expect_err("a missing ple_i is refused");
+            .expect_err("a missing adapter_input is refused");
         assert_eq!(err.status(), crate::error::Status::Shape);
     }
 }

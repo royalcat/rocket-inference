@@ -2948,7 +2948,7 @@ A Gemma 4 plan needs three things `DenseSpec` cannot express today:
   family-owned `Backend` (the Clef route), plus the same host epilogue.
 
 The rest of the block is already covered (`Mlp::Gelu`, qk-norms,
-`post_attn_norm`/`post_ffn_norm`, the PLE residual, `layer_scalar`, and
+`post_attn_norm`/`post_ffn_norm`, the adapter residual, `output_scale`, and
 `RopeSpec::Slice` carrying precomputed p-RoPE tables), so the surface above buys
 a ceiling of **≤ 5 %** of decode against a 40 % hardware-wait floor.
 

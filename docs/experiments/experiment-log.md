@@ -1284,8 +1284,10 @@ f32 host buffers at every step (`plan_values` counts that traffic), then the
 
 The second family on the plan seam. `burn_rocket::{gemma_plan_register, gemma_plan_run}`
 cover one `TextLayer::forward` per extension call: pre-norm **bidirectional** attention
-with qk-norms and a sliding band (512) or no mask, the GELU-gated MLP, the PLE residual
-sub-block and `x * layer_scalar`. The executor replays that sequence with the same
+with qk-norms and a sliding band (512) or no mask, the GELU-gated MLP, the gated residual
+adapter sub-block (Gemma's per-layer embedding) and `x * output_scale` (the driver's
+`Adapter`/`output_scale`, renamed from `Ple`/`layer_scalar` on 2026-11-30 in B2). The
+executor replays that sequence with the same
 kernels the per-op path uses (`rms_norm_values`, the scale-free form for `v`,
 `matmul_values`, `rope_values`, `attention_values` through the plan's chunk schedule,
 and `gelu_mul_values` = `crate::host::gelu_mul`), so the output is bit-identical by
@@ -1293,7 +1295,7 @@ construction.
 
 - API: the nine resident `WeightId`s travel as a `[9]` f32 tensor (Burn has no
   tensor-of-handles and the extension op arity is at its limit) and the seven norm
-  gammas + `layer_scalar` as one `[5*hidden + 2*head_dim + 1]` params tensor.
+  gammas + `output_scale` as one `[5*hidden + 2*head_dim + 1]` params tensor.
   Registration asserts every id is an exact integer below 2^24, exists as a resident
   fp16 weight, and matches the geometry's `(K, N)` (q/k/v/o, gate/up/down, PLE
   gate/projection) — a mismatched pack fails at load, not mid-run. Gemma plans live in
@@ -1442,7 +1444,7 @@ so a non-Burn engine can replay the same math with its own weights. New
 * `BlockPlan::new(DenseSpec)` / `run(&mut impl Backend, PlanInputs)` — one pre-norm
   decoder block: pre-attention norm, `Qkv::{Fused,Separate}`, qk-(v-)norms, RoPE,
   attention, o, residual (optionally through emb2's post-norm), a dense
-  `Mlp::{Silu,Gelu}` or `Mlp::None`, the PLE residual and `x * layer_scalar`.
+  `Mlp::{Silu,Gelu}` or `Mlp::None`, the adapter residual and `x * output_scale`.
 * `chunk_plan(s, chunk, mask)` — the whole-sequence vs query-chunk schedule with the
   key range per mask: causal `[0, q1)`, causal-window `[q0-(w-1), q1)`, band
   `[q0-w, q1+w)`, full axis. Moved from `ext.rs`'s `plan_chunks`/`gemma_chunks`; the
@@ -1474,7 +1476,7 @@ Gates (host): `cargo fmt --all -- --check`; clippy clean on `rocket-npu --all-ta
 (host + aarch64), `burn-rocket --all-targets` (host + aarch64) and
 `rocket-inference --no-default-features`; `cargo test -p rocket-npu` **286** pass
 (+10 block tests: the two schedules, the qwen3 and Gemma op order/offsets with a
-counting mock, the `Mlp::None` stop, the layer scalar, the `moved` accounting and the
+counting mock, the `Mlp::None` stop, the output scale, the `moved` accounting and the
 geometry/run-input refusals); the then-separate extension crate's 16 tests pass;
 `cargo test -p rocket-inference --no-default-features` 388 pass (26 ignored); release
 cross-builds of `rocket-inference` (aarch64 + `npu`) and `plan_selftest`.

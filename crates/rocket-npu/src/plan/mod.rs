@@ -6,7 +6,7 @@
 //! so a plan can be assembled and replayed inside the driver crate.
 //!
 //! [`block`] is that plan: one pre-norm decoder block (attention sub-block, dense
-//! MLP, PLE residual, layer scalar), its attention schedule, and a [`block::Backend`]
+//! MLP, adapter residual, output scale), its attention schedule, and a [`block::Backend`]
 //! trait for the two device primitives. `burn-rocket`'s plan ops and Clef's expert
 //! engine are both backends of it.
 //!
@@ -18,6 +18,6 @@ pub mod exec;
 pub mod host;
 
 pub use block::{
-    AttnCall, AttnChunk, AttnMask, Backend, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanOutput,
-    PlanRecord, Ple, Prefix, Qkv, RopeSpec, WeightSlot, chunk_plan, chunk_plan_at,
+    Adapter, AttnCall, AttnChunk, AttnMask, Backend, BlockPlan, DenseSpec, Mlp, PlanInputs,
+    PlanOutput, PlanRecord, Prefix, Qkv, RopeSpec, WeightSlot, chunk_plan, chunk_plan_at,
 };

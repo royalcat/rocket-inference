@@ -16,7 +16,7 @@
 //! Gemma mode (`plan_selftest gemma [s] [chunk] [sliding 0|1]`) runs the
 //! EmbeddingGemma 2 text block (`TextLayer::forward`): bidirectional attention
 //! with qk-norms and a sliding band or no mask, the GELU-gated MLP and the PLE
-//! residual sub-block, then `x * layer_scalar`, at the checkpoint geometry
+//! adapter residual sub-block, then the output scale, at the checkpoint geometry
 //! (hidden 512, 4/2 heads of 256, inter 2048, PLE 512, window 512). `s` below
 //! the chunk width takes the whole-sequence attention call, above it the
 //! per-chunk `attention_window_block` schedule with a ragged tail; each run also
@@ -265,7 +265,7 @@ struct GemmaWeights {
     pre_ffn_norm: Tensor<1>,
     post_ffn_norm: Tensor<1>,
     post_ple_norm: Tensor<1>,
-    layer_scalar: Tensor<1>,
+    output_scale: Tensor<1>,
     plan: u64,
 }
 
@@ -289,7 +289,7 @@ fn build_gemma(device: &Device, g: &GemmaGeom, sliding: bool) -> GemmaWeights {
     let pre_ffn_norm = rand1(g.hidden, device);
     let post_ffn_norm = rand1(g.hidden, device);
     let post_ple_norm = rand1(g.hidden, device);
-    let layer_scalar = rand1(1, device);
+    let output_scale = rand1(1, device);
 
     let ids: Vec<f32> = [q, k, v, o, gate, up, down, ple_gate, ple_proj]
         .iter()
@@ -304,7 +304,7 @@ fn build_gemma(device: &Device, g: &GemmaGeom, sliding: bool) -> GemmaWeights {
         pre_ffn_norm.clone(),
         post_ffn_norm.clone(),
         post_ple_norm.clone(),
-        layer_scalar.clone(),
+        output_scale.clone(),
     ] {
         params.extend(gamma.into_data().try_to_vec::<f32>().unwrap());
     }
@@ -341,7 +341,7 @@ fn build_gemma(device: &Device, g: &GemmaGeom, sliding: bool) -> GemmaWeights {
         pre_ffn_norm,
         post_ffn_norm,
         post_ple_norm,
-        layer_scalar,
+        output_scale,
         plan,
     }
 }
@@ -427,7 +427,7 @@ fn gemma_reference(
     let p = rocket_inference::rocket::matmul(h, &w.ple_proj);
     let p = rocket_inference::rocket::rms_norm(p, w.post_ple_norm.clone(), 1e-6);
     let x = x + p;
-    x * w.layer_scalar.clone().reshape([1, 1, 1])
+    x * w.output_scale.clone().reshape([1, 1, 1])
 }
 
 fn gemma_case(device: &Device, g: &GemmaGeom, s: usize, chunk: usize, sliding: bool) -> bool {

@@ -1287,7 +1287,7 @@ fn plan_attention_hid(
         &mut ops,
         PlanInputs {
             x,
-            ple_i: None,
+            adapter_input: None,
             axial: None,
             records: &records,
             pos0,

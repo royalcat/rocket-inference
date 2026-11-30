@@ -28,7 +28,7 @@ use burn::tensor::{DType, Tensor, TensorData};
 use half::{bf16, f16};
 use rocket_npu::plan::exec::{gelu_mul_values, rms_norm_values, rope_values, silu_mul_values};
 use rocket_npu::plan::{
-    AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanRecord, Ple, Qkv, RopeSpec,
+    Adapter, AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanRecord, Qkv, RopeSpec,
     WeightSlot,
 };
 
@@ -207,16 +207,17 @@ pub trait RocketOps: Backend {
     ) -> FloatTensor<Self>;
     /// Register an **EmbeddingGemma 2 text-block** plan: the nine resident
     /// projection weights (q, k, v, o, gate, up, down, PLE gate, PLE projection),
-    /// the seven RMSNorm gammas and the layer scalar, plus the block geometry.
+    /// the seven RMSNorm gammas and the block's output scale, plus the block geometry.
     ///
     /// `ids` is `[9]` f32 carrying raw [`WeightId`] values (Burn has no
     /// tensor-of-handles, and the op arity is already at the extension limit);
     /// `params` is `[5*hidden + 2*head_dim + 1]` f32 in the order
     /// `input_norm | post_attn_norm | q_norm | k_norm | pre_ffn_norm |
-    /// post_ffn_norm | post_ple_norm | layer_scalar`. `window`/`sliding` describe
+    /// post_ffn_norm | post_ple_norm | output_scale` (the checkpoint's
+    /// `layer_scalar` weight). `window`/`sliding` describe
     /// the layer's bidirectional band. `rocket_gemma_plan_run` replays
-    /// `TextLayer::forward` with the same kernels (GELU, not SiLU; PLE included),
-    /// so a plan run is bit-identical to the per-op sequence.
+    /// `TextLayer::forward` with the same kernels (GELU, not SiLU; the PLE adapter
+    /// included), so a plan run is bit-identical to the per-op sequence.
     #[allow(clippy::too_many_arguments)]
     fn rocket_gemma_plan_register(
         ids: FloatTensor<Self>,
@@ -2743,8 +2744,8 @@ fn plan_register_impl(
             },
             post_attn_norm: None,
             post_ffn_norm: None,
-            ple: None,
-            layer_scalar: 1.0,
+            adapter: None,
+            output_scale: 1.0,
             rope: RopeSpec::Slice,
         },
         "plan",
@@ -2802,7 +2803,7 @@ fn plan_run_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor, id: u64) -> Fl
             &mut EngineOps,
             PlanInputs {
                 x: &act,
-                ple_i: None,
+                adapter_input: None,
                 axial: None,
                 records: &records,
                 pos0: 0,
@@ -2826,9 +2827,9 @@ fn plan_run_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor, id: u64) -> Fl
 
 // ---------------------------------------------------------------------------
 // EmbeddingGemma 2 text-block plans (the P2 plan seam): one bidirectional
-// block with qk-norms, GELU MLP and the PLE residual, replayed by the driver's
-// `BlockPlan` with the same kernels the per-op path uses, so the output is
-// bit-identical.
+// block with qk-norms, GELU MLP and the gated PLE adapter residual, replayed by
+// the driver's `BlockPlan` with the same kernels the per-op path uses, so the
+// output is bit-identical.
 // ---------------------------------------------------------------------------
 
 /// Read the `[9]` raw weight ids carried by the registration tensor. Burn has no
@@ -2891,7 +2892,7 @@ fn gemma_plan_register_impl(
     let pre_ffn_norm = take(hidden);
     let post_ffn_norm = take(hidden);
     let post_ple_norm = take(hidden);
-    let layer_scalar = take(1)[0];
+    let output_scale = take(1)[0];
     drop(take);
     debug_assert_eq!(off, p.len());
 
@@ -2952,13 +2953,13 @@ fn gemma_plan_register_impl(
             },
             post_attn_norm: Some(post_attn_norm),
             post_ffn_norm: Some(post_ffn_norm),
-            ple: Some(Ple {
+            adapter: Some(Adapter {
                 gate: WeightSlot(ple_gate),
                 proj: WeightSlot(ple_proj),
                 dim: ple_dim,
                 post_norm: post_ple_norm,
             }),
-            layer_scalar,
+            output_scale,
             rope: RopeSpec::Slice,
         },
         "gemma plan",
@@ -2997,7 +2998,7 @@ fn gemma_plan_run_impl(
         DType::F32,
         "gemma plan activations are f32 (the f32 body's NPU path)"
     );
-    let ple_dim = spec.ple.as_ref().map_or(0, |ple| ple.dim);
+    let ple_dim = spec.adapter.as_ref().map_or(0, |adapter| adapter.dim);
     let pdims: Vec<usize> = ple_i.shape().into();
     assert_eq!(
         pdims,
@@ -3023,7 +3024,7 @@ fn gemma_plan_run_impl(
             &mut EngineOps,
             PlanInputs {
                 x: &act,
-                ple_i: Some(&ple),
+                adapter_input: Some(&ple),
                 axial: None,
                 records: &records,
                 pos0: 0,
@@ -3192,8 +3193,8 @@ fn vision_plan_register_impl(
             },
             post_attn_norm: Some(post_attn_norm),
             post_ffn_norm: Some(post_ffn_norm),
-            ple: None,
-            layer_scalar: 1.0,
+            adapter: None,
+            output_scale: 1.0,
             rope: RopeSpec::Axial,
         },
         "vision plan",
@@ -3250,7 +3251,7 @@ fn vision_plan_run_impl(x: FlexTensor, rope: FlexTensor, id: u64) -> FlexTensor 
             &mut EngineOps,
             PlanInputs {
                 x: &act,
-                ple_i: None,
+                adapter_input: None,
                 axial: Some(&axial),
                 records: &records,
                 pos0: 0,
