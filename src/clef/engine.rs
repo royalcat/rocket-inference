@@ -32,6 +32,7 @@ use super::model::{
 };
 use super::pack::format::{Dims, ExpertRecord};
 use super::pack::reader::{AlignedBuf, PackDir};
+use crate::util::mem::Rss;
 use anyhow::{Result, anyhow, bail};
 use rocket_npu::plan::{AttnCall, Backend, BlockPlan, PlanInputs, PlanRecord, Prefix, WeightSlot};
 use std::any::Any;
@@ -77,8 +78,33 @@ pub struct Phases {
     pub experts: usize,
     pub rows: usize,
     pub layers: usize,
+    /// High-water marks of the process's resident set over the request
+    /// (`/proc/self/status`; see [`Phases::observe`]).
     pub peak_anon_mib: f64,
+    pub peak_file_mib: f64,
+    pub peak_shmem_mib: f64,
+    /// Resident device bytes when the engine was built (the attention and expert slots;
+    /// DRM buffer objects are not counted in any `/proc` resident field on this kernel,
+    /// so this is the BO measure).
+    pub bo_mib: f64,
     pub layer_moe: Vec<f64>,
+}
+
+impl Phases {
+    /// Fold one `/proc/self/status` sample into the three resident peaks. `peak_anon_mib`
+    /// keeps its historical meaning (the anonymous high-water mark).
+    pub fn observe(&mut self, rss: Rss) {
+        self.peak_anon_mib = self.peak_anon_mib.max(rss.anon_mib);
+        self.peak_file_mib = self.peak_file_mib.max(rss.file_mib);
+        self.peak_shmem_mib = self.peak_shmem_mib.max(rss.shmem_mib);
+    }
+}
+
+/// Sum of the resident device bytes: a [`Dense`] backend's slots plus every expert
+/// worker's slot (the arithmetic behind [`LayerEngine::bo_bytes`], as a free function so
+/// it can be checked without a device).
+pub fn bo_total(dense: usize, workers: &[usize]) -> usize {
+    workers.iter().fold(dense, |acc, &b| acc.saturating_add(b))
 }
 
 /// Per-expert times a worker reports (seconds).
@@ -144,6 +170,15 @@ pub trait LayerEngine: Send + Sync {
     fn dense(&self) -> Option<&dyn Dense> {
         None
     }
+    /// Live resident device bytes of the whole engine (the dense backend's slots plus
+    /// every expert worker's slot). 0 for the host placements.
+    fn bo_bytes(&self) -> usize {
+        0
+    }
+    /// Fold one memory sample into the last request's peaks. The engine samples per MoE
+    /// layer; the pipeline calls this once more after the head, so the peaks cover the
+    /// whole request (the head's mmapped weights are the file-backed part).
+    fn observe_memory(&self) {}
 }
 
 /// Where experts come from: aligned reads of one record per expert.
@@ -272,6 +307,11 @@ pub trait ExpertWorker: Send {
     ) -> Result<()>;
     /// Release cached scratch down to `keep_bytes` (the NPU workers' shape cache).
     fn trim(&mut self, _keep_bytes: usize) {}
+    /// Live resident device bytes of this worker's slot (weight + cached scratch),
+    /// 0 for the host placements.
+    fn bo_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// The attention projections.
@@ -297,6 +337,11 @@ pub trait Dense: Send + Sync {
     /// attention sub-block through [`rocket_npu::plan::BlockPlan`].
     fn supports_plan(&self) -> bool {
         false
+    }
+    /// Live resident device bytes of the packed projections (weights plus cached
+    /// scratch); 0 for the host backends.
+    fn bo_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -591,6 +636,13 @@ pub struct PackEngine {
     depth: usize,
     speculate: bool,
     keep_bytes: usize,
+    /// Resident device bytes at build: the packed attention projections plus every
+    /// expert slot, exactly as the pack calls left them — the pack scratch they allocate
+    /// is included (184 MiB of the 1,125 MiB at the board's 48-layer pack). The first
+    /// request's trim releases that scratch, after which [`LayerEngine::bo_bytes`] reads
+    /// 941 MiB; the reported `npu_bo` stays the load-time figure so the `clef phases`
+    /// line and the `clef model opened` line agree.
+    resident_bo_bytes: usize,
     phases: Mutex<Phases>,
     last: Mutex<Option<Phases>>,
 }
@@ -606,6 +658,8 @@ impl PackEngine {
         speculate: bool,
     ) -> Self {
         assert!(!workers.is_empty());
+        let worker_bo: Vec<usize> = workers.iter().map(|w| w.bo_bytes()).collect();
+        let resident_bo_bytes = bo_total(dense.bo_bytes(), &worker_bo);
         Self {
             label,
             cfg,
@@ -616,6 +670,7 @@ impl PackEngine {
             depth,
             speculate,
             keep_bytes: crate::util::mem::keep_scratch_mib() * 1024 * 1024,
+            resident_bo_bytes,
             phases: Mutex::new(Phases::default()),
             last: Mutex::new(None),
         }
@@ -904,7 +959,7 @@ impl LayerEngine for PackEngine {
         p.rows += s * k;
         p.layers += 1;
         p.layer_moe.push(moe);
-        p.peak_anon_mib = p.peak_anon_mib.max(crate::util::mem::rss_mib());
+        p.observe(crate::util::mem::rss());
         Ok(())
     }
 
@@ -925,6 +980,7 @@ impl LayerEngine for PackEngine {
         };
         let mut p = std::mem::take(&mut *lock(&self.phases));
         p.read_io_thread = read_io;
+        p.bo_mib = crate::util::mem::bytes_to_mib(self.resident_bo_bytes);
         *lock(&self.last) = Some(p.clone());
         {
             let mut ws = lock(&self.workers);
@@ -935,12 +991,20 @@ impl LayerEngine for PackEngine {
         }
         self.dense.trim(self.keep_bytes);
         self.reader.release_resident();
+        if crate::util::mem::mem_log_enabled() {
+            eprintln!(
+                "clef: npu BOs {:.0} MiB resident after the trim ({:.0} MiB at build, {} MiB scope)",
+                crate::util::mem::bytes_to_mib(self.bo_bytes()),
+                crate::util::mem::bytes_to_mib(self.resident_bo_bytes),
+                self.keep_bytes / (1024 * 1024)
+            );
+        }
         if phase_log_level() > 0 {
             eprintln!(
                 "clef phases [{}] tokens={tokens} layers={} experts={} rows={} | wall: moe={:.2}s \
                  qkv={:.2}s oproj={:.2}s attn={:.2}s router={:.2}s combine={:.2}s | thread-s: \
                  read_wait={:.2} rewrite={:.2} quant={:.2} npu={:.2} glue={:.2} read_io={:.2} | \
-                 peak_anon={:.0} MiB",
+                 peak_anon={:.0} MiB peak_file={:.0} MiB peak_shmem={:.0} MiB npu_bo={:.0} MiB",
                 self.label,
                 p.layers,
                 p.experts,
@@ -958,6 +1022,9 @@ impl LayerEngine for PackEngine {
                 p.glue_thread,
                 p.read_io_thread,
                 p.peak_anon_mib,
+                p.peak_file_mib,
+                p.peak_shmem_mib,
+                p.bo_mib,
             );
             if phase_log_level() > 1 {
                 for (l, m) in p.layer_moe.iter().enumerate() {
@@ -974,6 +1041,18 @@ impl LayerEngine for PackEngine {
 
     fn dense(&self) -> Option<&dyn Dense> {
         Some(&*self.dense)
+    }
+
+    fn bo_bytes(&self) -> usize {
+        let workers: Vec<usize> = lock(&self.workers).iter().map(|w| w.bo_bytes()).collect();
+        bo_total(self.dense.bo_bytes(), &workers)
+    }
+
+    fn observe_memory(&self) {
+        let rss = crate::util::mem::rss();
+        if let Some(p) = lock(&self.last).as_mut() {
+            p.observe(rss);
+        }
     }
 
     fn abort_request(&self) {

@@ -312,7 +312,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
             if let Some(opts) = &load.kv_cache {
                 model.install_kv_cache(opts);
             }
-            report_clef_load(started.elapsed().as_secs_f64());
+            report_clef_load(started.elapsed().as_secs_f64(), &model);
             (
                 Engine::Clef(Box::new(ClefEngine { model })),
                 Capabilities {
@@ -364,10 +364,10 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// Printed before the log subscriber exists (`serve` installs it later).
-fn report_clef_load(seconds: f64) {
+fn report_clef_load(seconds: f64, model: &crate::clef::ClefModel) {
     println!(
-        "clef model opened in {seconds:.1}s ({:.0} MiB anon)",
-        crate::util::rss_mib()
+        "{}",
+        crate::clef::pipeline::opened_line(seconds, model.backbone.engine_bo_bytes())
     );
 }
 

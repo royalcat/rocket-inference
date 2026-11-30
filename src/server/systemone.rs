@@ -185,7 +185,7 @@ pub(crate) async fn systemone_clef(
         done.compute_s,
         done.batch_records,
         done.batch_tokens,
-        done.peak_anon_mib,
+        &done.peaks,
         done.cache_hit_rows,
         done.cache_read_mib,
         done.cache_write_mib,

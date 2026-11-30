@@ -961,6 +961,20 @@ impl Backbone {
         self.engine.as_ref().map(|e| e.label())
     }
 
+    /// Resident device bytes of the thinker engine (the packed attention and expert
+    /// slots); 0 on the CPU and emulated placements.
+    pub fn engine_bo_bytes(&self) -> usize {
+        self.engine.as_ref().map_or(0, |e| e.bo_bytes())
+    }
+
+    /// Let the engine fold one more resident-memory sample into the last request's peaks
+    /// (the pipeline calls it after the head, which the per-layer sampler misses).
+    pub fn observe_memory(&self) {
+        if let Some(e) = &self.engine {
+            e.observe_memory();
+        }
+    }
+
     pub fn forward(&self, ids: &[u32], opts: &ForwardOpts) -> Result<BackboneOut> {
         self.forward_tapped(ids, opts, &mut |_| {})
     }

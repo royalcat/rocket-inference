@@ -812,3 +812,45 @@ fn the_plan_replay_matches_the_legacy_engine_layer() {
     );
     assert_eq!(got.router_ids, want.router_ids, "prefixed");
 }
+
+// ---------------------------------------------------------------------------------------
+// memory accounting (R3)
+
+/// The phase peaks keep the highest sample of each resident field, and a fresh `Phases`
+/// carries no device bytes.
+#[test]
+fn the_phase_peaks_track_the_highest_sample() {
+    let mut p = Phases::default();
+    assert_eq!(p.peak_anon_mib, 0.0);
+    assert_eq!(p.peak_file_mib, 0.0);
+    assert_eq!(p.peak_shmem_mib, 0.0);
+    assert_eq!(p.bo_mib, 0.0, "no engine set it");
+    for (anon, file, shmem) in [
+        (10.0, 5.0, 0.0),
+        (12.0, 3.0, 1.0),
+        (8.0, 7.0, 0.5),
+        (12.0, 7.0, 1.0),
+    ] {
+        p.observe(Rss {
+            anon_mib: anon,
+            file_mib: file,
+            shmem_mib: shmem,
+        });
+    }
+    assert_eq!(p.peak_anon_mib, 12.0);
+    assert_eq!(p.peak_file_mib, 7.0);
+    assert_eq!(p.peak_shmem_mib, 1.0);
+    assert_eq!(p.bo_mib, 0.0);
+}
+
+/// The device total is the dense slots plus every worker's slot; the host backends report
+/// none of it.
+#[test]
+fn the_device_accounting_sums_the_slots() {
+    assert_eq!(bo_total(0, &[]), 0);
+    assert_eq!(bo_total(0, &[0, 0, 0]), 0);
+    assert_eq!(bo_total(927 << 20, &[1 << 20, 2 << 20]), 930 << 20);
+    assert_eq!(NoDense.bo_bytes(), 0, "a host backend has no device bytes");
+    // and the sums saturate instead of wrapping on a bogus input
+    assert_eq!(bo_total(usize::MAX, &[1]), usize::MAX);
+}

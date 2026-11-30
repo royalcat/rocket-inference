@@ -14,11 +14,16 @@ use tokenizers::Tokenizer;
 use tokio::sync::oneshot;
 
 use super::batcher::{BatchLimits, Batcher, Queued};
-use super::engine::{DecisionOutcome, Engine};
+use super::engine::{ClefPeaks, DecisionOutcome, Engine};
 use super::error::{ApiError, catch_compute};
 use super::telemetry;
 use crate::clef::{ClefRequest, EncodedRecord};
 use crate::util::http::lock_or_recover;
+
+/// One decimal place (the log lines' presentation).
+fn round10(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
 
 /// `--batch-window-ms`, `--batch-max`, `--batch-max-tokens` (Clef serve only).
 /// `max_records` is how many requests a worker batch holds; `max_tokens` is NOT a
@@ -50,8 +55,9 @@ pub(crate) struct ClefDone {
     pub compute_s: f64,
     pub batch_records: usize,
     pub batch_tokens: usize,
-    /// Peak anon over the batch (MiB), from the phase counters.
-    pub peak_anon_mib: f64,
+    /// The resident-set peaks over the batch and the engine's device bytes, from the
+    /// phase counters.
+    pub peaks: ClefPeaks,
     /// Prefix rows read from the K/V cache, and the equivalent K/V bytes read/written
     /// (MiB). Zero when no cache is installed.
     pub cache_hit_rows: usize,
@@ -180,15 +186,24 @@ fn run_locked(
     let clone_err = |e: &ApiError| ApiError::new(e.status, e.message.clone());
     match outcome {
         Ok(done) => {
+            // The file/shmem/device fields are omitted when zero (a CPU placement has no
+            // device bytes), like the cache fields.
+            let peak_file_mib = (done.peaks.file_mib > 0.0).then(|| round10(done.peaks.file_mib));
+            let peak_shmem_mib =
+                (done.peaks.shmem_mib > 0.0).then(|| round10(done.peaks.shmem_mib));
+            let npu_bo_mib = (done.peaks.npu_bo_mib > 0.0).then(|| round10(done.peaks.npu_bo_mib));
             tracing::info!(
                 batch = records,
                 batch_tokens = done.tokens,
                 passes = done.passes,
                 experts_read = done.experts_read,
-                peak_anon_mib = (done.peak_anon_mib * 10.0).round() / 10.0,
+                peak_anon_mib = round10(done.peaks.anon_mib),
+                peak_file_mib,
+                peak_shmem_mib,
+                npu_bo_mib,
                 cache_hit_rows = done.cache_hit_rows,
-                cache_read_mib = (done.cache_read_mib * 10.0).round() / 10.0,
-                cache_write_mib = (done.cache_write_mib * 10.0).round() / 10.0,
+                cache_read_mib = round10(done.cache_read_mib),
+                cache_write_mib = round10(done.cache_write_mib),
                 compute_s = (compute_s * 1000.0).round() / 1000.0,
                 "clef batch"
             );
@@ -199,7 +214,7 @@ fn run_locked(
                     compute_s,
                     batch_records: records,
                     batch_tokens: done.tokens,
-                    peak_anon_mib: done.peak_anon_mib,
+                    peaks: done.peaks,
                     cache_hit_rows: done.cache_hit_rows,
                     cache_read_mib: done.cache_read_mib,
                     cache_write_mib: done.cache_write_mib,

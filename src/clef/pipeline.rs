@@ -157,6 +157,21 @@ pub fn default_threads() -> usize {
         .clamp(1, 8)
 }
 
+/// The `clef model opened in ...` line: the load time, the process's resident split
+/// (`/proc/self/status`) and the engine's resident device bytes, which no `/proc`
+/// resident field counts on this kernel.
+pub fn opened_line(seconds: f64, bo_bytes: usize) -> String {
+    let rss = crate::util::mem::rss();
+    format!(
+        "clef model opened in {seconds:.1}s ({:.0} MiB anon, {:.0} MiB file, {:.0} MiB shmem; \
+         npu_bo {:.0} MiB)",
+        rss.anon_mib,
+        rss.file_mib,
+        rss.shmem_mib,
+        crate::util::mem::bytes_to_mib(bo_bytes)
+    )
+}
+
 /// `ROCKET_CLEF_TOWER_RELEASE=1` drops a tower's resident NPU weights after each
 /// request (off by default: the next request of that modality reopens/repacks it).
 fn tower_release_from_env() -> bool {
@@ -735,6 +750,10 @@ impl ClefModel {
                 }
             }
         }
+        // The head ran after the per-layer samples: fold its resident pages in, so the
+        // reported peaks cover the whole request (the head's mmapped weights are the
+        // file-backed part).
+        self.backbone.observe_memory();
         BatchAnswers {
             results: results
                 .into_iter()

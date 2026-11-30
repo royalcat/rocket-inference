@@ -45,6 +45,11 @@ pub fn rss_mib() -> f64 {
     rss().anon_mib
 }
 
+/// Bytes as MiB (the unit every memory line and attribute uses).
+pub fn bytes_to_mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Return the allocator's free pages to the OS (glibc keeps them in its arenas,
 /// which would hide memory savings after large one-shot allocations: model
 /// loads, quantization and the tokenizer parse).

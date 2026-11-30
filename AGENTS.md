@@ -2087,7 +2087,7 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 | `docs/experiments/experiment-log-gemma.md` | EmbeddingGemma 2 + Gemma 4 measurements (multimodal parity, Q8/NPU, QAT mobile, NPU prefill) |
 | `docs/recipes/` | short human-facing deployment recipes per model (profiles, commands, limits); rules in `docs/AGENTS.md` |
 | `docs/experiments/` | dated measurements, design notes and verification records: the two experiment logs, `embeddinggemma2-board.md`, `decision-d3.md`, `clef-omni.md`, `clef-pack.md`, `clef-oracle.md`, `clef-phase0.md`, plus `README.md` (index, measured profiles, old→new flag map) |
-| `tools/` | HF reference scripts (`ref_embeddinggemma2.py`, `ref_gemma4.py`, `debug_audio_hf.py`), the int8 group-wise probe (`w8a8_probe.py`), the GGUF tokenizer parity check (`tokenizer_parity.py`), the video parity check (`video_parity.py`), the d3 harness (`decision_reference.py`, `decision_parity.py`, `vision_parity.py`, `decision_fixtures*.json`, `decision.md`) and the OTLP capture receiver (`otel_capture.py`) |
+| `tools/` | HF reference scripts (`ref_embeddinggemma2.py`, `ref_gemma4.py`, `debug_audio_hf.py`), the int8 group-wise probe (`w8a8_probe.py`), the GGUF tokenizer parity check (`tokenizer_parity.py`), the video parity check (`video_parity.py`), the d3 harness (`decision_reference.py`, `decision_parity.py`, `vision_parity.py`, `decision_fixtures*.json`, `decision.md`), the external process-memory sampler (`clef_mem.py`) and the OTLP capture receiver (`otel_capture.py`) |
 | `Dockerfile`, `docker/build.sh` | one Dockerfile for both architectures: `docker build -f Dockerfile .` on aarch64 (NPU; needs the staged archive) or x86-64 (x86-64-v3 flex); `build.sh` builds/pushes the board image at the Forgejo registry |
 | `.github/workflows/build-images.yml` | CI: `docker/build-push-action` (buildx, `docker/metadata-action` tags, per-arch `gha` cache) on native runners for every push to `main`/`v*` tag → GHCR `ghcr.io/royalcat/rocket-inference` (aarch64 `:sha`+`:latest` primary, amd64 `:sha-amd64`+`:latest-amd64`); PRs build without pushing |
 | `.cargo/config.toml` | aarch64 linker + `target-feature=+fp16` |
@@ -2735,6 +2735,39 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   speed win (the expert stream dominates). `plan_selftest 1024 13` and
   `plan_selftest gemma 13 512 0|1` still PASS with 0 differing (13,312 / 1,082,368 and
   279,040 values).
+- **Plan seam (R3, 2026-11-30, `plan-layer`): Clef memory is measurable in-process.**
+  `Phases` gains `peak_file_mib`, `peak_shmem_mib` and a constant `bo_mib`;
+  `Phases::observe(Rss)` folds one full `/proc/self/status` read into all three peaks
+  (the per-layer sampler now takes one `rss()` instead of `rss_mib()`, so the fields
+  come from the same snapshot) and `LayerEngine::observe_memory()` (a no-op by default)
+  lets `ClefModel::answer_encoded_inner` fold one more sample in after the head, which
+  the per-layer sampler cannot see. Device accounting: `Dense::bo_bytes`,
+  `ExpertWorker::bo_bytes` and `LayerEngine::bo_bytes` (defaults 0 = host placements,
+  sum in `clef::engine::bo_total`); `NpuDense` = packed attention weights + its
+  context's `scratch_bytes`, `NpuWorker` = both resident `I8Weight` + its context's
+  scratch, `PackEngine` = dense backend + all workers. `PackEngine` also stores the
+  build-time total, reported as `Phases.bo_mib` (the load-time figure, matching the
+  `clef model opened` line; the first request's trim then releases the pack scratch).
+  Lines: `clef phases` gains `peak_file=/peak_shmem=/npu_bo=`, `clef model opened in
+  …s (… anon, … file, … shmem; npu_bo … MiB)`, the `clef` span gains the three
+  attributes, and the `clef batch`/`decision request` lines carry them (omitted when 0,
+  so a CPU placement keeps the old shape). `ROCKET_MEM_LOG=1` adds the BO breakdown at
+  load and a post-trim `npu BOs … resident` line. New `tools/clef_mem.py` is the
+  external cross-check (stdlib; `/proc/<pid>/status` every 20 ms, `smaps_rollup` every
+  250 ms, peaks of RssAnon/RssFile/RssShmem/VmRSS and the private/shared split).
+  Measured on the board (cores 0-3, services running, pack `/mnt/nvme/models/clef-pack-g128`,
+  plan=1): 152 tokens `peak_anon` 573 MiB in-process / 581.9 external, `peak_shmem` 0/0
+  (DRM BOs are not charged to any resident field — that is what `npu_bo` is for), 801
+  tokens 662 / 710.6 (6.8 %); the **file** peak does not match (39/43 in-process vs 212-244
+  external) because it is the `joint_head.safetensors` read at **load** (`Private_Clean`
+  224 MiB at t≈7.1 s in a 0.5 s timeline), outside the request window the in-process
+  sampler covers. `npu_bo` 1125 MiB = 927 attention weights + 97.6 attention pack scratch
+  + 3 × 33.3 expert slots (weights + pack scratch); the first request's
+  `ROCKET_KEEP_MB=64` trim leaves **941 MiB** resident. `ROCKET_CLEF_PLAN=1` vs `0` is
+  `cmp`-identical JSON on both requests (sha256 `be2e77a2…`, `b98fb994…`) with memory and
+  wall inside board noise. The 491 MiB anon at open is the f32 head (~416 MiB, 109M
+  params), the 48 layers' small tensors (~50 MiB) and the tokenizer — not the pack's
+  weights. Details: `docs/experiments/clef-omni.md` "Memory accounting (R3)".
 
 ## Vulkan GPU probe (closed, negative; log §13)
 
@@ -4070,7 +4103,7 @@ the mapping).
 | `src/gemma/gemma4/` | Gemma 4 E2B-it: causal decoder, loader (f32/f16/q8/QAT), chat template + sampling, prefix K/V adapter (`cache`) |
 | `src/bin/wgpu_probe.rs` | Vulkan/wgpu GPU probe (`gpu-*` features; see §13 of the Qwen log) |
 | `data/` | bench/embedding fixtures, image/audio/video inputs |
-| `tools/` | HF reference scripts (`ref_embeddinggemma2.py`, `ref_gemma4.py`, `debug_audio_hf.py`), the video parity check (`video_parity.py`), the d3 harness (`decision_reference.py` official-runtime reference, `decision_parity.py`, `vision_parity.py`, `decision_fixtures*.json`, `decision.md` format contract) and the OTLP capture receiver (`otel_capture.py`) |
+| `tools/` | HF reference scripts (`ref_embeddinggemma2.py`, `ref_gemma4.py`, `debug_audio_hf.py`), the video parity check (`video_parity.py`), the d3 harness (`decision_reference.py` official-runtime reference, `decision_parity.py`, `vision_parity.py`, `decision_fixtures*.json`, `decision.md` format contract), the external process-memory sampler (`clef_mem.py`) and the OTLP capture receiver (`otel_capture.py`) |
 
 ### GGUF models (`-hf`)
 

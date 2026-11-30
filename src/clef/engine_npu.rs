@@ -211,6 +211,10 @@ impl ExpertWorker for NpuWorker {
             self.ctx.clear_scratch();
         }
     }
+
+    fn bo_bytes(&self) -> usize {
+        self.gu.bytes() + self.dn.bytes() + self.ctx.scratch_bytes()
+    }
 }
 
 struct LayerProj {
@@ -228,6 +232,8 @@ pub struct NpuDense {
     layers: Vec<LayerProj>,
     cfg: TextConfig,
     group: usize,
+    /// Resident BO bytes of every layer's two weights (computed at build).
+    bytes: usize,
 }
 
 impl NpuDense {
@@ -265,11 +271,19 @@ impl NpuDense {
             bytes as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64()
         );
+        if crate::util::mem::mem_log_enabled() {
+            eprintln!(
+                "clef:   attention weights {:.0} MiB + pack scratch {:.1} MiB",
+                crate::util::mem::bytes_to_mib(bytes),
+                crate::util::mem::bytes_to_mib(ctx.scratch_bytes())
+            );
+        }
         Ok(Self {
             ctx: Mutex::new(ctx),
             layers,
             cfg: cfg.clone(),
             group: g,
+            bytes,
         })
     }
 }
@@ -379,6 +393,11 @@ impl Dense for NpuDense {
     fn supports_plan(&self) -> bool {
         true
     }
+
+    fn bo_bytes(&self) -> usize {
+        let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        self.bytes + ctx.scratch_bytes()
+    }
 }
 
 /// `ROCKET_CLEF_CONSUMERS` expert consumers (default 3 = one per NPU core).
@@ -406,6 +425,16 @@ pub fn npu_engine(
     let mut workers: Vec<Box<dyn ExpertWorker>> = Vec::with_capacity(n);
     for core in 0..n {
         workers.push(Box::new(NpuWorker::new(core, dims)?));
+    }
+    if crate::util::mem::mem_log_enabled() {
+        let slots: Vec<usize> = workers.iter().map(|w| w.bo_bytes()).collect();
+        let total: usize = slots.iter().sum();
+        eprintln!(
+            "clef:   expert slots {:.1} MiB total ({:.1} MiB per worker, {} workers)",
+            crate::util::mem::bytes_to_mib(total),
+            crate::util::mem::bytes_to_mib(total) / slots.len().max(1) as f64,
+            slots.len()
+        );
     }
     Ok(PackEngine::new(
         format!(
