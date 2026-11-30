@@ -339,6 +339,46 @@ impl Dense for NpuDense {
             ctx.clear_scratch();
         }
     }
+
+    fn matmul_slot(
+        &self,
+        layer: usize,
+        slot: usize,
+        x: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        let (h, d) = (self.cfg.hidden, self.cfg.head_dim);
+        let qn = self.cfg.heads * d;
+        let kn = self.cfg.kv_heads * d;
+        let lp = &self.layers[layer];
+        let (w, w_scales, n) = match slot {
+            0 => (&lp.qkv, &lp.qkv_s, qn + 2 * kn),
+            1 => (&lp.o, &lp.o_s, h),
+            other => anyhow::bail!("clef: no dense projection slot {other}"),
+        };
+        debug_assert_eq!(k, if slot == 0 { h } else { qn }, "slot {slot} input width");
+        let mut out = vec![0f32; m * n];
+        let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        gw_matmul(
+            &mut ctx,
+            w,
+            w_scales,
+            x,
+            m,
+            k,
+            n,
+            self.group,
+            true,
+            &mut out,
+            &mut ExpertTimes::default(),
+        )?;
+        Ok(out)
+    }
+
+    fn supports_plan(&self) -> bool {
+        true
+    }
 }
 
 /// `ROCKET_CLEF_CONSUMERS` expert consumers (default 3 = one per NPU core).

@@ -2691,8 +2691,50 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   13,312 / 1,082,368 and `plan_selftest gemma 13 512 0|1` 0 of 6,656 / 279,040 PASS;
   qwen3 default vs `ROCKET_PLAN=0` `cmp`-identical at 3 and 2,777 tokens (plan seam
   28/28; 46.5 s / 59.7 tok/s vs 65.3 s / 42.5 tok/s) and emb2 `--attn-chunk 512`
-  `cmp`-identical at 4 and 2,587 tokens (seam 24/24; forward 21.0 vs 23.1 s). Next: R2b,
-  the Clef engine as a `BlockPlan` backend (`Mlp::None`) using this API.
+  `cmp`-identical at 4 and 2,587 tokens (seam 24/24; forward 21.0 vs 23.1 s).
+- **Plan seam (R2b, 2026-11-30, `plan-layer`): Clef's thinker runs its attention
+  sub-block through the same `BlockPlan`.** The expert streaming, router, KV cache and
+  pipeline are untouched; only the dense attention half moves. Library: `Backend` gains
+  two methods with defaults — `rms_norm(x, gamma, d, eps)` (`plan::exec::rms_norm_values`)
+  and `rope(x, cos, sin, rows, heads, head_dim)` (`plan::exec::rope_values`) — and
+  `BlockPlan::run` routes the norms and RoPE through them; the defaults are the same
+  kernels, so the Burn wrappers' plans are unchanged. App: `Dense::{matmul_slot,
+  supports_plan}` (slot 0 = the fused q|k|v weight, slot 1 = `o`; the default refuses),
+  `LayerEngine::dense()`, and `NpuDense` answers both with its resident int8 weights
+  through `gw_matmul`; `CpuDense`/`EmuDense` keep `supports_plan = false`, so the f32 and
+  emulated placements stay on the legacy path. `Backbone` gains `plans:
+  Vec<Option<BlockPlan>>`, built in `set_engine` from the layer's small tensors: `Mlp::None`,
+  `Qkv::Fused(WeightSlot(0))`, `o = WeightSlot(1)`, `AttnMask::Causal`, `attn_scale =
+  1/sqrt(head_dim)`, `layer_scalar = 1.0`; a plan holds no weights. `ROCKET_CLEF_PLAN=0`
+  forces the legacy path and prints `clef: plan seam off (...)`, the default registers and
+  prints `clef: plan seam on 48/48 layers`. `engine_layer_forward[_multi]` gain
+  `plan: Option<&BlockPlan>`; when the engine's dense serves slots, `plan_attention_hid`
+  passes the plan one `PlanRecord` per lens entry (RoPE tables from the new
+  `Rope::rows(pos0, rows)`), the warm pass's `Prefix`, `chunk: 0` (whole-record calls keep
+  `causal_gqa_at`'s GEMM operands identical) and `capture_rows`, and the output replaces
+  `hid`; the capture stores `out.kv`, the router/`moe_add` stay exactly where they were.
+  The backend (`ClefOps`) overrides the norm with the family's **f64-accumulated**
+  `rms_norm_rows` (the driver's f32 mean square would shift bits) and keeps the driver
+  RoPE default — a host test proves `rope_values` bit-identical to `Rope::apply_at` — and
+  maps attention to `causal_gqa_at` (`kv_start` asserted 0). Phase log: under the plan the
+  `qkv`/`oproj` phases read 0 and the whole dense sub-block lands in `attn`
+  (152-token sample: attn 7.55 s vs legacy qkv 2.96 + oproj 2.08 + attn 1.90 s).
+  `rocket-npu` is now a direct dependency of the app crate (the plan types build on every
+  target; the device still only opens on aarch64). Gates: `rocket-npu` 290 tests,
+  `burn-rocket` 16, app 390 (two new: the in-memory f32 slot backend replays
+  **bit-identically** to the legacy engine layer at s = 1/17/300 and on a prefixed
+  2-record call; the driver RoPE kernel matches `Rope::apply_at`), fmt and the documented
+  host+aarch64 clippy clean, release cross-builds. Board (`/root/rocket-r2b/`, pack
+  `/mnt/nvme/models/clef-pack-g128`, services left running, `taskset -c 0-3`): with one
+  binary, `ROCKET_CLEF_PLAN=0` vs `1` produce `cmp`-identical `decide` JSON for the
+  152-token request (59.2 vs 54.3 s), the 801-token request (141.2 vs 136.8 s), the
+  2-record `--requests` batch (953 tokens, 5,474 expert reads, 167.0 vs 161.0 s pass) and
+  the prefix K/V cache (640 captured rows cold, 640 hit warm, cold 128.7/132.7 s, warm
+  58.3/60.9 s; all four outputs the same sha256), and the default environment is
+  `cmp`-identical too; walls are samples on a shared board and the seam is parity, not a
+  speed win (the expert stream dominates). `plan_selftest 1024 13` and
+  `plan_selftest gemma 13 512 0|1` still PASS with 0 differing (13,312 / 1,082,368 and
+  279,040 values).
 
 ## Vulkan GPU probe (closed, negative; log §13)
 

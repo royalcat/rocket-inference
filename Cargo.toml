@@ -58,6 +58,10 @@ required-features = ["npu"]
 burn-rocket = { path = "crates/burn-rocket", default-features = false, optional = true }
 
 [dependencies]
+# The driver's block plan (R2b): Clef's thinker replays its attention sub-block
+# through `rocket_npu::plan::BlockPlan`. Pure Rust, so it builds on any host; the
+# device itself is only opened on aarch64.
+rocket-npu = { path = "crates/rocket-npu" }
 burn = { version = "=0.22.0", default-features = false, features = [
     "std",
     "flex",

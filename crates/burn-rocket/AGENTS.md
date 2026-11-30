@@ -114,7 +114,11 @@ the Gemma op takes the chunk per run (`chunk.max(1)`, the model's schedule) and 
 `--plan`/`ROCKET_PLAN` plumbing is unchanged. Both wrappers build a **single unprefixed
 record** with `capture_rows = 0` for the driver's multi-record call (`PlanRecord`,
 `Prefix`, `PlanOutput.kv`); that API is for direct driver consumers (the Clef engine,
-R2b), not for Burn tensors.
+R2b), not for Burn tensors. Clef is that consumer: its `Dense` backend serves the plan's
+two dense slots (the fused q|k|v weight and `o`), and `engine_layer_forward_multi`
+replays one `BlockPlan` per layer (`Mlp::None`, causal, `chunk: 0`) between its norms,
+router and expert stream (`ROCKET_CLEF_PLAN=0` keeps the legacy per-op path). `Backend`'s
+two kernels have defaults (the same `plan::exec` functions), so `EngineOps` is unchanged.
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
 bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 13,312 and
 1,082,368 values (dense and chunked attention paths), EmbeddingGemma 2 geometry

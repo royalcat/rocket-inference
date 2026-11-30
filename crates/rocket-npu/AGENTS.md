@@ -56,7 +56,12 @@ the PLE residual, and `x * layer_scalar`. The two device primitives come from th
 caller's `Backend` (`matmul(WeightSlot, …)` + `attention(AttnCall)`, where an `AttnCall`
 is one query chunk with its absolute `q_start`/`kv_start`, the mask kind and a `whole`
 flag for the dense mask variants) — `WeightSlot` is an opaque caller-owned id, so the
-driver never touches a registry. `PlanOutput.moved` is the documented crossing count
+driver never touches a registry. The trait also carries the two host kernels with
+defaults, `rms_norm` (`plan::exec::rms_norm_values`) and `rope`
+(`plan::exec::rope_values`), which `BlockPlan::run` calls instead of the free functions:
+a family whose norm or RoPE differs overrides them (the Burn wrapper uses the defaults;
+Clef overrides the norm with its f64-accumulated pass and keeps the RoPE default, proven
+bit-identical to its `Rope::apply_at`). `PlanOutput.moved` is the documented crossing count
 (every value a norm/activation/matmul/attention call wrote, plus the input rows and each
 attention call's q/k/v slices; in-place transforms add nothing; a capture adds the rows
 it copies).

@@ -164,12 +164,33 @@ pub struct AttnCall<'a> {
     pub whole: bool,
 }
 
-/// The two device primitives a block replay needs.
+/// The two device primitives a block replay needs, plus the two host kernels a
+/// family may need to replace to stay bit-identical.
 pub trait Backend {
     /// `a [m, k] @ w[.., k]^T -> [m, n]`, `n` the weight slot's output width.
     fn matmul(&mut self, w: WeightSlot, a: &[f32], m: usize, k: usize) -> Result<Vec<f32>>;
     /// Masked grouped-query attention over one query chunk.
     fn attention(&mut self, call: AttnCall<'_>) -> Result<Vec<f32>>;
+    /// Weighted RMSNorm over the `d`-wide rows of `x` (the block's norm kernel).
+    /// The default is the driver's f32 kernel ([`rms_norm_values`]); a backend whose
+    /// family accumulates the mean square differently overrides it.
+    fn rms_norm(&mut self, x: &[f32], gamma: &[f32], d: usize, eps: f32) -> Vec<f32> {
+        rms_norm_values(x, gamma, d, eps)
+    }
+    /// Rotate-half RoPE over `x` `[rows, heads, head_dim]` in place with the
+    /// per-position `[rows, head_dim/2]` tables (the block's RoPE kernel). The
+    /// default is [`rope_values`].
+    fn rope(
+        &mut self,
+        x: &mut [f32],
+        cos: &[f32],
+        sin: &[f32],
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+    ) {
+        rope_values(x, cos, sin, rows, heads, head_dim);
+    }
 }
 
 /// One record's rows in a multi-record call.
@@ -455,18 +476,18 @@ impl BlockPlan {
 
         // 1. Attention sub-block: pre-norm -> q|k|v -> qk-(v-)norm -> RoPE ->
         //    attention -> o -> [post-norm] -> residual.
-        let normed = rms(&act, &spec.input_norm, hidden, eps, &mut moved);
+        let normed = rms(backend, &act, &spec.input_norm, hidden, eps, &mut moved);
         let (q, k, v) = self.project_qkv(backend, &normed, s, &mut moved)?;
         drop(normed);
-        let mut q = rms(&q, &spec.q_norm, dh, eps, &mut moved);
-        let mut k = rms(&k, &spec.k_norm, dh, eps, &mut moved);
+        let mut q = rms(backend, &q, &spec.q_norm, dh, eps, &mut moved);
+        let mut k = rms(backend, &k, &spec.k_norm, dh, eps, &mut moved);
         let v = match &spec.v_norm {
-            Some(gamma) => rms(&v, gamma, dh, eps, &mut moved),
+            Some(gamma) => rms(backend, &v, gamma, dh, eps, &mut moved),
             None => v,
         };
         let mut off = 0;
         for rec in inp.records {
-            rope_values(
+            backend.rope(
                 &mut q[off * qw..(off + rec.rows) * qw],
                 rec.cos,
                 rec.sin,
@@ -474,7 +495,7 @@ impl BlockPlan {
                 h,
                 dh,
             );
-            rope_values(
+            backend.rope(
                 &mut k[off * kw..(off + rec.rows) * kw],
                 rec.cos,
                 rec.sin,
@@ -496,6 +517,7 @@ impl BlockPlan {
         let o = self.mm(backend, spec.o, &attn, s, qw, &mut moved)?;
         drop(attn);
         add_residual(
+            backend,
             &mut act,
             o,
             spec.post_attn_norm.as_deref(),
@@ -508,6 +530,7 @@ impl BlockPlan {
         if !matches!(spec.mlp, Mlp::None) {
             let out = self.mlp_out(backend, &spec.mlp, &act, s, &mut moved)?;
             add_residual(
+                backend,
                 &mut act,
                 out,
                 spec.post_ffn_norm.as_deref(),
@@ -545,7 +568,7 @@ impl BlockPlan {
                     Error::shape("plan").with_detail("the PLE projection must produce [s, hidden]")
                 );
             }
-            let p = rms(&p, &ple.post_norm, hidden, eps, &mut moved);
+            let p = rms(backend, &p, &ple.post_norm, hidden, eps, &mut moved);
             for (a, &v) in act.iter_mut().zip(&p) {
                 *a += v;
             }
@@ -728,7 +751,7 @@ impl BlockPlan {
             .pre_ffn_norm
             .as_deref()
             .ok_or_else(|| Error::shape("plan").with_detail("a dense MLP needs a pre-MLP norm"))?;
-        let normed = rms(act, pre, hidden, spec.eps, moved);
+        let normed = rms(backend, act, pre, hidden, spec.eps, moved);
         let out = match *mlp {
             Mlp::Silu { gate_up, down } => {
                 let gu = self.mm(backend, gate_up, &normed, s, hidden, moved)?;
@@ -769,16 +792,24 @@ impl BlockPlan {
     }
 }
 
-/// Weighted RMSNorm through [`rms_norm_values`] (`moved` counts its output).
-fn rms(x: &[f32], weight: &[f32], d: usize, eps: f32, moved: &mut u64) -> Vec<f32> {
-    let out = rms_norm_values(x, weight, d, eps);
+/// Weighted RMSNorm through the backend's norm kernel (`moved` counts its output).
+fn rms<B: Backend + ?Sized>(
+    backend: &mut B,
+    x: &[f32],
+    weight: &[f32],
+    d: usize,
+    eps: f32,
+    moved: &mut u64,
+) -> Vec<f32> {
+    let out = backend.rms_norm(x, weight, d, eps);
     *moved += out.len() as u64;
     out
 }
 
 /// Add a sub-block's output to `act`, through the post-norm when the family has
 /// one (EmbeddingGemma 2 normalizes the projection before the residual).
-fn add_residual(
+fn add_residual<B: Backend + ?Sized>(
+    backend: &mut B,
     act: &mut [f32],
     out: Vec<f32>,
     post: Option<&[f32]>,
@@ -790,7 +821,7 @@ fn add_residual(
         return Err(Error::shape("plan").with_detail("a sub-block output must be [s, hidden]"));
     }
     let out = match post {
-        Some(gamma) => rms(&out, gamma, hidden, eps, moved),
+        Some(gamma) => rms(backend, &out, gamma, hidden, eps, moved),
         None => out,
     };
     for (a, &v) in act.iter_mut().zip(&out) {
