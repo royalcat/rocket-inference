@@ -16,7 +16,6 @@ programs are byte-identical to the C ones.
 | Attention | flash-style grouped-query attention with causal, windowed and tiled long-context modes |
 | Transformer pieces | softmax, RMSNorm, LayerNorm, gated FFN, a full encoder block |
 | Convolution | fp16 and int8 conv (direct, depthwise, 1D, transposed), pooling, upsampling |
-| Models | SAM and SigLIP image encoders |
 
 Every operation has a device-free `*_ref` reference implementation that the tests and
 board self-tests compare against.

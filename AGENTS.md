@@ -147,7 +147,7 @@ than re-deriving the surface.
   and int8 conv. The board selftests are `selftest`, `attn_selftest`, `int8_selftest`,
   `int4_selftest`, `int16_selftest`, `bf16_selftest`, `tf32_selftest`,
   `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`,
-  `encoders_selftest`, `q8_bench`, `causal_attn_bench` and `rope_bench`; the C A/B
+  `q8_bench`, `causal_attn_bench` and `rope_bench`; the C A/B
   driver is `crates/rocket-npu/tools/c-oracle/ab_compare.py` (its `ab_board` must be built natively on
   the board — a cross-built C binary cannot open the device).
 - **App-visible changes**: defaults and flags are unchanged. The NPU build gained the
@@ -1266,7 +1266,9 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   references (count-include-pad, int8 rounding, uint8 recentring), the resize
   kernel/plan/geometry table (scales 1..4) and the half-pixel zero-boundary
   reference.
-  **M9 SAM + SigLIP encoders** (2026-10-25, the parity capstone):
+  **M9 SAM + SigLIP encoders** (2026-10-25, the parity capstone; **the Rust encoder
+  ports were removed from the driver on 2026-11-30** — model architectures, no app
+  client — so the C-vs-Rust measurements below are historical):
   `src/rocket_sam_encoder.c` (769 lines) and `src/rocket_siglip_encoder.c` (765) are
   ported as `ops/sam.rs` and `ops/siglip.rs`. `ops::sam` is the SAM ViT-Det image
   encoder: patch conv (k = stride = `patch`, with bias) + the learned 2D position
@@ -1528,8 +1530,9 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   long-context attention path *is* implemented — M5b above; the activation family is
   M6a, the reduce + softmax family M6b, the norms/vision norms/FFN/encoder M7, the
   fp16 convolution family M8a, the int8 convolution + PPU pooling + upsample families
-  M8b, the SAM + SigLIP model encoders M9, and the int8 conv's opt-in
-  `ROCKET_CONV_BATCH` coalesced multi-task submit.)
+  M8b, and the int8 conv's opt-in
+  `ROCKET_CONV_BATCH` coalesced multi-task submit. The M9 SAM/SigLIP encoder ports were
+  removed from the driver on 2026-11-30.)
 - Not done: int8 GEMM on the *flex CPU* path (still the only lever that would close
   the qwen3 speed gap; flex lacks it, and burn-cpu/CubeCL quantized matmul is
   unverified and cannot cross-compile) — the *NPU* int8 path is now implemented for
@@ -2074,10 +2077,10 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 |---|---|
 | `src/lib.rs` | the library target: `pub fn run()` (the CLI entry `src/main.rs` calls), the module tree and `pub mod rocket` under the `npu` feature; the model-family modules are private |
 | `src/rocket/` | **the in-crate NPU extension** (feature `npu`; formerly `crates/burn-rocket`): `ext.rs` (the `RocketOps` Burn backend extension, the global NPU engine (`init`, `WeightId`, `stats`), the Tensor-level helpers `pack`/`matmul`/`attention`, `attention_window`/`_block`, `attention_causal_window`, `attention_causal_block`/`_window`, the three plan-op pairs and the scratch/memory APIs), `masks.rs` (host-built additive attention masks: causal, bidirectional band, causal sliding window, query-chunk band, query-chunk causal and causal-window, with unit tests) and `host.rs` (thin delegation to the driver's fused host kernels, `rocket_npu::plan::host`; the math and its tests live in `crates/rocket-npu/src/plan/host.rs`) |
-| `crates/rocket-npu/` | **the pure-Rust driver**: `device/` (uAPI, BO, submit, fence, sysfs, affinity), `regcmd/` (desc + the fp16/int8/int4/bf16/tf32 emitters, `activation` (the LUT flying-mode program), `pool` (the PPU pooling program + `ppu_recip_kernel_fp16`) and `conv` (`gen_conv2d_fp16`/`gen_conv2d_dw_fp16`: the direct/depthwise conv program with the fused-activation epilogue and the CNA deconvolution fields; `gen_conv2d_int8`/`gen_conv2d_dw_int8`: the int8 direct program, its `+1` CBUF bank slack and int32 writer, and the depthwise int8-out requant with the BS-ALU bias)), `matmul/` (plan — including `Plan::canonical_geom`, the M-independent pin the resident bf16 weight uses —, layout, bos, run, context + the int8/int4/tf32 one-shots, the resident int4 `I4Context`, the native bf16 stream (`bf16.rs`) *and* its resident-weight extension (`Bf16Context`/`Bf16Weight`/`resident_plan`); `Plan::pinned` is the `mm_plan_init_pin` port the fused FFN/MLP need, and `run`'s `alloc_cube`/`compute_kacc_cube`/`compute_kacc_from`/`compute_cpu_from` + `layout::scatter_bias_cube` are the cross-op cube path those entries drive), `attn/` (flash attention + the fast host softmax), `ops/` (the activation/elementwise family: LUT builders, refs, the DPU LUT model, the EW conv-main ops; `reduce` (PPU global pools + feature reduce + cumsum), `softmax`, `norm` (the per-row scale, RMSNorm, LayerNorm, `square_prescale_k`), `normvision` (BatchNorm/GroupNorm/InstanceNorm/L2), `ffn` (geglu, the block, the cube-resident fused pair, the encoder MLP), `encoder` (the pre-norm block), `conv` (the fp16 CNA conv: planner, host cube scatter, OC/spatial/channel tiling, `ConvContext`, the deconvolution route, the reference; plus the int8 half: the int32-raw direct conv with its tiler and multicore `ConvInt8Pool`, the int8-out depthwise requant with its host model, the int8 cube index math) and `conv_transpose` (both routes + the scatter-add reference), `pool` (the PPU MaxPool/AveragePool family with the int8/uint8 route, the plan classes and the references), `resize` (nearest/bilinear upsample as a depthwise transposed conv, the kernel builder and the half-pixel references), `sam` and `siglip` (the two model encoders: the `*_extract.py` blob loaders, the device-free host references, the one-shot entries and the resident prepacked contexts, plus their geometry/weight structs and the `f16_from_f64` exact narrow shared with the reference paths)), `hw`, `knobs`, `error`; `src/bin/` has the parity dump, the dtype/attention/activation/reduce/norm-FFN board self-tests (`activation_selftest`: `--kind`, `--n`, `--shape M K N`, `--all`, `--ew`, `--dump-lut`, `--dump-gen`, `--write-in`/`--run-in`/`--model-in`/`--cross`/`--ew-in` for the C A/B; `reduce_selftest`: `--pool`, `--feature`, `--cumsum`, `--softmax`, `--shape C H W`, `--reps`, and the `--io` raw-file exchange for the C A/B; `ops_selftest`: `--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, `--norm-shape M H`/`--vision-shape N C P`/`--ffn-shape M H I`/`--encoder-shape T D H DFF`, `--reps`, and its own `--io` exchange; `conv_selftest`: `--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`, the per-family shape flags, `--reps` and its `--io`; `encoders_selftest`: `--write-blob DIR`, `sam`/`siglip` with `--ref`/`--npu`/`--ctx N`/`--reps R`/`--out`/`--hidden`/`--ref-in`/`--ref-out`, and the `--io` mode for the M9 A/B) |
+| `crates/rocket-npu/` | **the pure-Rust driver**: `device/` (uAPI, BO, submit, fence, sysfs, affinity), `regcmd/` (desc + the fp16/int8/int4/bf16/tf32 emitters, `activation` (the LUT flying-mode program), `pool` (the PPU pooling program + `ppu_recip_kernel_fp16`) and `conv` (`gen_conv2d_fp16`/`gen_conv2d_dw_fp16`: the direct/depthwise conv program with the fused-activation epilogue and the CNA deconvolution fields; `gen_conv2d_int8`/`gen_conv2d_dw_int8`: the int8 direct program, its `+1` CBUF bank slack and int32 writer, and the depthwise int8-out requant with the BS-ALU bias)), `matmul/` (plan — including `Plan::canonical_geom`, the M-independent pin the resident bf16 weight uses —, layout, bos, run, context + the int8/int4/tf32 one-shots, the resident int4 `I4Context`, the native bf16 stream (`bf16.rs`) *and* its resident-weight extension (`Bf16Context`/`Bf16Weight`/`resident_plan`); `Plan::pinned` is the `mm_plan_init_pin` port the fused FFN/MLP need, and `run`'s `alloc_cube`/`compute_kacc_cube`/`compute_kacc_from`/`compute_cpu_from` + `layout::scatter_bias_cube` are the cross-op cube path those entries drive), `attn/` (flash attention + the fast host softmax), `ops/` (the activation/elementwise family: LUT builders, refs, the DPU LUT model, the EW conv-main ops; `reduce` (PPU global pools + feature reduce + cumsum), `softmax`, `norm` (the per-row scale, RMSNorm, LayerNorm, `square_prescale_k`), `normvision` (BatchNorm/GroupNorm/InstanceNorm/L2), `ffn` (geglu, the block, the cube-resident fused pair, the encoder MLP), `encoder` (the pre-norm block), `conv` (the fp16 CNA conv: planner, host cube scatter, OC/spatial/channel tiling, `ConvContext`, the deconvolution route, the reference; plus the int8 half: the int32-raw direct conv with its tiler and multicore `ConvInt8Pool`, the int8-out depthwise requant with its host model, the int8 cube index math) and `conv_transpose` (both routes + the scatter-add reference), `pool` (the PPU MaxPool/AveragePool family with the int8/uint8 route, the plan classes and the references), `resize` (nearest/bilinear upsample as a depthwise transposed conv, the kernel builder and the half-pixel references)), `hw`, `knobs`, `error`; the crate is **primitives only** (the C library's SAM/SigLIP model encoders were removed 2026-11-30); `src/bin/` has the parity dump, the dtype/attention/activation/reduce/norm-FFN board self-tests (`activation_selftest`: `--kind`, `--n`, `--shape M K N`, `--all`, `--ew`, `--dump-lut`, `--dump-gen`, `--write-in`/`--run-in`/`--model-in`/`--cross`/`--ew-in` for the C A/B; `reduce_selftest`: `--pool`, `--feature`, `--cumsum`, `--softmax`, `--shape C H W`, `--reps`, and the `--io` raw-file exchange for the C A/B; `ops_selftest`: `--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, `--norm-shape M H`/`--vision-shape N C P`/`--ffn-shape M H I`/`--encoder-shape T D H DFF`, `--reps`, and its own `--io` exchange; `conv_selftest`: `--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`, the per-family shape flags, `--reps` and its `--io`) |
 | `crates/rocket-npu/src/plan/` | the driver-owned block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block with its attention schedule (`chunk_plan`) and the `Backend` trait for the matmul + attention primitives; the Burn plan ops and Clef's engine are backends of it), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer, with unit tests) and `exec` (their chunked values-level forms over plain `&[f32]` slices, the rayon `CHUNK = 8192` fan-outs a plan replay uses) |
-| `crates/rocket-npu/tools/c-oracle/` | host-side C oracle (planner + regcmd dump for every matmul dtype, the PPU pool program and the average reciprocal, the conv plan/direct/dw/act programs and the int8 direct/depthwise programs), the `parity.py` dtype+pool+conv+int8conv parity harness, the board A/B benches used to validate the port (`ab_board.c` + `ab_compare.py` for the reduce/softmax, norm/vision/FFN/encoder, conv/transpose, int8-conv/pool/resize and – M9 – `sam|sam_ref|siglip|siglip_ref` raw-file A/B), and `build.sh` for the oracle itself |
-| `crates/rocket-npu/src/bin/` | `regcmd_dump` (planner/emitter parity, including `recip`/`emit-pool`, `conv`/`emit-conv`/`emit-conv-act` and `emit-conv-int8`/`emit-conv-dw-int8`), `selftest` (fp16 matmul), `attn_selftest` (attention: the chained A/B by default, `--oneshot` for the stateless entries vs the f64 ref, `--mha` for the encoder pair, `--host-sm 0|1` for the softmax placement, `--sm-ab` for the host-vs-on-NPU arm report, `--rowmajor-ab` for the row-handoff-vs-cube bit-identity gate, `--sat` for the planted score-saturation refusal, and an `--io flash|mha` raw-file mode for the C A/B), `int8_selftest` (`--dense`/`--prepacked-dense`/`--gw-one-shot`/`--prepacked-gw`), `int4_selftest` (`--dense`/`--prepacked`/`--gw-one-shot G`/`--prepacked-gw G`, plus `--kt-cap`), `int16_selftest`, `bf16_selftest` (the streaming engine vs the resident-weight extension and an f64 reference over an `M = 4/64/256/512` ladder, `--stream`/`--canon`/`--resident`/`--f16`/`--no-ref`/`--threads`/`--reps`, plus `[M K N]` for one shape), `tf32_selftest` (no args = the built-in shape list, vs a tf32-rounded f64 reference), `activation_selftest`, `reduce_selftest` (`--pool`/`--feature`/`--cumsum`/`--softmax`/`--shape C H W`/`--reps`, plus the `--io` raw-file mode), `ops_selftest` (`--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, per-family `--*-shape`, `--reps`, plus its own `--io` raw-file mode), `conv_selftest` (`--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`/`--all`, `--shape`/`--dw-shape`/`--conv1d-shape`/`--transpose-shape`, `--reps`, plus its own `--io` raw-file mode covering `conv_int8`, `conv_dw_int8`, the three pools and the two upscales), `encoders_selftest` (`--write-blob DIR`, `sam`/`siglip` with `--ref`/`--npu`/`--ctx N`/`--reps`/`--out`/`--hidden`/`--ref-in`/`--ref-out`, plus the `--io` mode covering `sam_ref`/`sam_npu`/`sam_ctx`/`siglip_ref`/`siglip_npu`/`siglip_ctx`), `q8_bench` (Q8_0-native projection probe: resident f16 `Context` vs group-wise `I8Context` at qwen3's shapes, `--reps`/`--threads`/`--groups 32,128,512`/`--rows`/`--only`, log §20) |
+| `crates/rocket-npu/tools/c-oracle/` | host-side C oracle (planner + regcmd dump for every matmul dtype, the PPU pool program and the average reciprocal, the conv plan/direct/dw/act programs and the int8 direct/depthwise programs), the `parity.py` dtype+pool+conv+int8conv parity harness, the board A/B benches used to validate the port (`ab_board.c` + `ab_compare.py` for the reduce/softmax, norm/vision/FFN/encoder, conv/transpose and int8-conv/pool/resize raw-file A/B), and `build.sh` for the oracle itself |
+| `crates/rocket-npu/src/bin/` | `regcmd_dump` (planner/emitter parity, including `recip`/`emit-pool`, `conv`/`emit-conv`/`emit-conv-act` and `emit-conv-int8`/`emit-conv-dw-int8`), `selftest` (fp16 matmul), `attn_selftest` (attention: the chained A/B by default, `--oneshot` for the stateless entries vs the f64 ref, `--mha` for the encoder pair, `--host-sm 0|1` for the softmax placement, `--sm-ab` for the host-vs-on-NPU arm report, `--rowmajor-ab` for the row-handoff-vs-cube bit-identity gate, `--sat` for the planted score-saturation refusal, and an `--io flash|mha` raw-file mode for the C A/B), `int8_selftest` (`--dense`/`--prepacked-dense`/`--gw-one-shot`/`--prepacked-gw`), `int4_selftest` (`--dense`/`--prepacked`/`--gw-one-shot G`/`--prepacked-gw G`, plus `--kt-cap`), `int16_selftest`, `bf16_selftest` (the streaming engine vs the resident-weight extension and an f64 reference over an `M = 4/64/256/512` ladder, `--stream`/`--canon`/`--resident`/`--f16`/`--no-ref`/`--threads`/`--reps`, plus `[M K N]` for one shape), `tf32_selftest` (no args = the built-in shape list, vs a tf32-rounded f64 reference), `activation_selftest`, `reduce_selftest` (`--pool`/`--feature`/`--cumsum`/`--softmax`/`--shape C H W`/`--reps`, plus the `--io` raw-file mode), `ops_selftest` (`--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, per-family `--*-shape`, `--reps`, plus its own `--io` raw-file mode), `conv_selftest` (`--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`/`--all`, `--shape`/`--dw-shape`/`--conv1d-shape`/`--transpose-shape`, `--reps`, plus its own `--io` raw-file mode covering `conv_int8`, `conv_dw_int8`, the three pools and the two upscales), `q8_bench` (Q8_0-native projection probe: resident f16 `Context` vs group-wise `I8Context` at qwen3's shapes, `--reps`/`--threads`/`--groups 32,128,512`/`--rows`/`--only`, log §20) |
 | `examples/probe.rs` | low-level driver probe (open device, pack, matmul, verify vs CPU); `required-features = ["npu"]` |
 | `Cargo.toml` | workspace root + package `rocket-inference`: features `cpu` (default), `flex` (the backend-extension catalog), `npu` (implies `flex`; the extension in `src/rocket/`), `gpu*`; bins `plan_selftest`/`vision_attn_bench`/`causal_attn_bench`/`rope_bench` and the `probe` example behind `npu`, `wgpu_probe` behind `gpu` |
 | `src/main.rs`, `src/cli.rs` | `src/main.rs` is the thin wrapper over `rocket_inference::run()`; `src/cli.rs` owns dispatch/usage (`serve`/`embed`/`bench`/`gen`/`decide`/`tokenize`/`gemm`), the shared flag parser and per-stage placement resolution |
@@ -2640,9 +2643,12 @@ resident/segmented/multi-fd/fp32-out and batched matmul, dense and group-wise in
 int4 including the resident contexts, `int16_exact`, the bf16 stream **and** the
 resident-weight extension the C library does not have, tf32, activation/elementwise,
 reduce/softmax, transformer and vision norms, the FFN family, the encoder block, the
-fp16 and int8 convolution families, PPU pooling, upsample, the SAM/SigLIP encoders,
+fp16 and int8 convolution families, PPU pooling, upsample,
 masked GQA attention with the chained/tiled/row-major forms and both softmax
-placements, and the device/BO/submit primitives).
+placements, and the device/BO/submit primitives). The driver exposes primitives only:
+the C library's model-level SAM/SigLIP encoder ports were removed on 2026-11-30
+(`ops/encoder.rs` is the generic pre-norm block and stays), so no model architecture
+lives in `rocket-npu`.
 
 Not exposed yet: the `*_ref_fp16` host references of the remaining non-matmul families,
 the `_planes`/transposed variants, RK3576 entries (including the RK3576 int8 LUT
@@ -3580,46 +3586,10 @@ cmake --build ref/build --target conv2d_fp16_rocket conv1d_rocket conv_transpose
 for t in conv2d_fp16_rocket conv1d_rocket conv_transpose_rocket conv_act_rocket; do
     taskset -c 0-3 ./ref/build/$t || echo "C gate $t FAILED"
 done
-# M9 model encoders (SAM ViT-Det + SigLIP). The synthetic fixture drives the 3-way gate:
-# the Rust host reference vs the C host reference (bit-identical, no NPU needed), then
-# the one-shot and resident arms vs it (cosine >= 0.9999 per layer + the neck/final).
-cargo build --release -p rocket-npu --target aarch64-unknown-linux-gnu --bin encoders_selftest
-scp $CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/encoders_selftest \
-    crates/rocket-npu/tools/c-oracle/ab_board.c crates/rocket-npu/tools/c-oracle/ab_compare.py root@rock-5b-plus.lan:/root/rocket-m9/
-# the C side links librocketnpu built NATIVELY on the board (a cross-built one cannot
-# open the device; `sam_ref`/`siglip_ref` alone work on x86 too)
-ssh root@rock-5b-plus.lan 'cd /root/rocket-m9 && gcc -O2 -ffp-contract=off \
-    -I /root/rocket-m6a/ref/include -I /root/rocket-m6a/ref ab_board.c \
-    /root/rocket-m6a/ref/build/librocketnpu.a -lm -lpthread -o ab_board'
-ssh root@rock-5b-plus.lan 'cd /root/rocket-m9 && taskset -c 0-3 ./encoders_selftest --write-blob .'
-ssh root@rock-5b-plus.lan 'cd /root/rocket-m9 && taskset -c 0-3 python3 ab_compare.py --enc-only \
-    --rust ./encoders_selftest --enc ./encoders_selftest --c ./ab_board --work /tmp/m9ab'
-# the same fixture blobs drive the C `fd < 0` reference on the DEV HOST (the host
-# librocketnpu needs no device for sam_ref/siglip_ref):
-gcc -O2 -ffp-contract=off -I /tmp/opencode/ref-rocket-userspace/include \
-    -I /tmp/opencode/ref-rocket-userspace crates/rocket-npu/tools/c-oracle/ab_board.c \
-    /tmp/opencode/ref-rocket-userspace/build-host/librocketnpu.a -lm -lpthread -o /tmp/opencode/ab_board_host
-# the per-arm cosine table (each arm is scored against the in-process host reference):
-ssh root@rock-5b-plus.lan 'cd /root/rocket-m9 && taskset -c 0-3 ./encoders_selftest sam --ref --npu --ctx 3 --reps 2'
-ssh root@rock-5b-plus.lan 'cd /root/rocket-m9 && taskset -c 0-3 ./encoders_selftest siglip --ref --npu --ctx 3 --reps 2'
-# real checkpoints: extract once on the dev host in the emb2 venv (blobs are 184/173 MB),
-# then prove the Rust and C host references agree bit for bit and load the reference on
-# the board with --ref-in (the naive host matmul is ~20 min at SAM's 1024px):
-/mnt/hub/venvs/emb2/bin/python ref/tools/sam_extract.py --model facebook/sam-vit-base --out /tmp/opencode/m9-art/sam
-/mnt/hub/venvs/emb2/bin/python ref/tools/siglip_extract.py \
-    --model HuggingFaceTB/SmolVLM-256M-Instruct --out /tmp/opencode/m9-art/siglip/siglip_weights.f16
-/mnt/hub/venvs/emb2/bin/python ref/tools/siglip_reference.py --out /tmp/opencode/m9-art/siglip
-$CARGO_TARGET_DIR/release/encoders_selftest --io sam_ref sam.f16 sam_pixels.raw rust_sam_ref.out
-/tmp/opencode/ab_board_host sam_ref sam.f16 sam_pixels.raw c_sam_ref.out
-cmp rust_sam_ref.out c_sam_ref.out && cmp rust_sam_ref.out.hidden c_sam_ref.out.hidden
-scp rust_sam_ref.out rust_sam_ref.out.hidden sam.f16 sam_pixels.raw root@rock-5b-plus.lan:/root/rocket-m9/
-ssh root@rock-5b-plus.lan 'cd /root/rocket-m9 && taskset -c 0-3 ./encoders_selftest sam \
-    --blob sam.f16 --pixels sam_pixels.raw --ref-in rust_sam_ref.out --npu --ctx 3 --reps 1'
-# the C library's own gates on the same artifacts (they must PASS for the above to mean
-# anything; sam_rocket needs {sam_weights.f16,pixels,hidden,neck}.f32 in its dir):
-cmake --build ref/build --target sam_rocket siglip_rocket -j2
-taskset -c 0-3 ref/build/sam_rocket /root/rocket-m9/sam-art
-taskset -c 0-3 ref/build/siglip_rocket /root/rocket-m9/siglip-art
+# M9 (SAM + SigLIP encoders) had a C-vs-Rust A/B here: the Rust encoder ports and their
+# `encoders_selftest` were removed on 2026-11-30 (model architectures, no app client), so
+# only the historical measurements in "Port status" remain; the current A/B surface is
+# the reduce/ops/conv/attn families above.
 # vision-tower attention/softmax probe (separate aarch64 npu bin; run on the board)
 cargo build --release -p rocket-inference --target aarch64-unknown-linux-gnu \
     --no-default-features --features npu --bin vision_attn_bench

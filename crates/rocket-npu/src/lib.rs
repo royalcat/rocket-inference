@@ -216,28 +216,6 @@
 //!   `ROCKET_CONV_TRANSPOSE_HW=0` forcing the lowering) and
 //!   [`ops::conv_transpose::conv_transpose2d_ref`] (the route-independent
 //!   scatter-add oracle);
-//! - the two **model-level encoders** ([`ops::sam`], [`ops::siglip`] — the M9 capstone,
-//!   ports of `rocket_sam_encoder.c` and `rocket_siglip_encoder.c`). [`ops::sam`] is
-//!   the SAM ViT-Det image encoder: patch conv + learned 2D position table, pre-norm
-//!   blocks with a fused qkv, windowed attention on all but the periodic global
-//!   layers, the **decomposed relative-position bias** added to the unscaled `QK^T`
-//!   scores before the softmax, an erf-GELU MLP and the 1x1-conv / channels-first
-//!   LayerNorm / 3x3-conv / LayerNorm neck. [`ops::siglip`] is the SigLIP-B/16
-//!   plain-ViT tower: patch conv + position table, pre-norm blocks (built on
-//!   [`ops::encoder::encoder_block`]) and a post-LayerNorm, plus the C's plain-ViT
-//!   variant knobs (a CLIP prefix token and pre-LN, quick-GELU, and the DPT multi-tap
-//!   exits) in the resident path. Both expose the `*_extract.py` blob loader
-//!   ([`ops::sam::SamModel::load`] / [`ops::siglip::SiglipModel::load`] and their
-//!   `from_blob`/`from_parts` forms, with the C's `-1`..`-4` failure classes), a
-//!   **device-free host reference** ([`ops::sam::sam_encode_ref`] /
-//!   [`ops::siglip::siglip_encode_ref`], the C `fd < 0` datapath, bit-identical to it
-//!   on the host and on the board), the one-shot device entry
-//!   ([`ops::sam::sam_encode`] / [`ops::siglip::siglip_encode`]) and the resident
-//!   prepacked context ([`ops::sam::SamContext`] / [`ops::siglip::SiglipContext`]):
-//!   the static GEMMs are packed once and the per-head computed matmuls fan across the
-//!   context's worker fds. SigLIP's resident path also runs its attention through
-//!   [`attn::Attention`] (`ROCKET_SIGLIP_FA=0` keeps the per-head path), matching the
-//!   C's `use_fa`;
 //! - attention: masked GQA with host mask/soft-cap, a per-worker head split
 //!   ([`attn::Attention`], the persistent `rocket_fa_ctx_*` form); the stateless
 //!   entries [`attn::flash_attn`] (`rocket_flash_attn_fp16`) and
@@ -297,8 +275,10 @@
 //!   matmul directly, exactly as the C's `RESIDENT-FUSION NOTE` describes), the encoder
 //!   block, the fp16 and int8 convolution families (direct/depthwise/1D, the
 //!   conv→activation fusion, the transposed conv and the int8 requant), the PPU pooling
-//!   family, the upsample and the SAM/SigLIP encoders are implemented above. Resident
-//!   bf16 is implemented too, as a Rust extension ([`matmul::Bf16Context`] /
+//!   family and the upsample are implemented above. The C library's two model-level
+//!   encoders (`rocket_sam_encoder.c`, `rocket_siglip_encoder.c`) are deliberately not
+//!   part of this crate: they are model architectures rather than reusable primitives.
+//!   Resident bf16 is implemented too, as a Rust extension ([`matmul::Bf16Context`] /
 //!   [`matmul::Bf16Weight`] over [`matmul::resident_plan`]'s pinned tiling): the C
 //!   library has no variant — `rocket_bf16_stream.c` re-scatters both operands on every
 //!   call — so nothing there is a parity reference for it.

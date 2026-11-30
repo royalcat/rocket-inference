@@ -25,16 +25,16 @@ missing"). Start there rather than re-deriving it.
 | `src/regcmd/` | register-program emitters: fp16/int8/int4/bf16/tf32 matmul, activation LUT, PPU pool, conv (fp16 + int8) |
 | `src/matmul/` | planner (`plan`), cube layout, BO scratch, `run`, resident `Context`, int8/int4/tf32 one-shots, bf16 stream and resident bf16 |
 | `src/attn/` | flash attention (per-head, chained, tiled long-context, row-major handoff) and the fast host softmax |
-| `src/ops/` | activation/elementwise, reduce/softmax, norms, FFN, encoder, conv, conv-transpose, pool, resize, SAM and SigLIP |
+| `src/ops/` | activation/elementwise, reduce/softmax, norms, FFN, encoder, conv, conv-transpose, pool, resize (primitives only: the C library's SAM/SigLIP model encoders were removed 2026-11-30) |
 | `src/plan/` | the driver's block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block: attention sub-block, `Mlp::{Silu,Gelu,GeluFused,None}`, `RopeSpec::{Slice,Axial}`, PLE residual, layer scalar — its attention schedule `chunk_plan` and the two-primitive `Backend` trait a family implements), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, axial 2-D RoPE row, group-wise int8 row quantizer — moved from the app's extension crate (`src/rocket`), unit tested here) and `exec` (the chunked values-level forms over plain slices) |
 | `src/hw.rs`, `src/knobs.rs`, `src/error.rs` | hardware constants, `ROCKET_*` environment knobs, typed errors |
-| `src/bin/` | board self-tests and probes: `regcmd_dump`, `selftest`, `attn_selftest`, `int8/int4/int16/bf16/tf32_selftest`, `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`, `encoders_selftest`, `q8_bench`, `expert_bench` |
+| `src/bin/` | board self-tests and probes: `regcmd_dump`, `selftest`, `attn_selftest`, `int8/int4/int16/bf16/tf32_selftest`, `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`, `q8_bench`, `expert_bench` |
 | `tools/c-oracle/` | host C oracle + `parity.py` (plan/program byte-parity) and the board A/B scripts (`ab_board.c`, `ab_compare.py`); see its README |
 
 ## Commands
 
 ```sh
-cargo test -p rocket-npu                         # 286 host tests: planner, emitters, layout, refs, plan glue
+cargo test -p rocket-npu                         # 277 host tests: planner, emitters, layout, refs, plan glue
 cargo build -p rocket-npu --bin regcmd_dump
 python3 crates/rocket-npu/tools/c-oracle/parity.py                          # must print RESULT: PASS
 python3 crates/rocket-npu/tools/c-oracle/parity.py --env ROCKET_MM_STREAM=0 # legacy matrix
