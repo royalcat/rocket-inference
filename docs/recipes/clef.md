@@ -76,7 +76,7 @@ With a BF16 checkpoint the program runs on the CPU and prints a `hint:` line tha
 |---|---|---|
 | 300-token text record | about 21 s | about 52 s |
 | 800-token text record | not measured | about 103 s |
-| RAM | under 1 GiB | about 0.7–0.9 GiB, plus about 0.9 GiB of NPU weights and up to ~0.25 GiB of reused scratch |
+| RAM | under 1 GiB | about 0.1 GiB of anon once warm (the head is read from its BF16 file on demand), plus about 0.9 GiB of NPU weights and up to ~0.25 GiB of reused scratch |
 
 Each pass costs a fixed ~30 s floor on the board, because every expert in a layer gets
 used. Batching helps: several records share one pass.

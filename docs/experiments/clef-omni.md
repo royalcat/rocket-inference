@@ -1706,3 +1706,50 @@ per expert context, each a single shape minimum when one shape exceeds it).
 Reproduce: the probe body needs `"model"` and `"state"` plus the questions; 120 `choice`
 criteria over diverse vocabulary gave the file growth above. The live BO line needs
 `ROCKET_MEM_LOG=1`.
+
+## Head on demand and idle memory (2026-12-01)
+
+With the lm_head leak fixed, the live service still sat at **681 MiB anon** after a
+request (load: 535 MiB). Measuring with the service stopped attributed it exactly:
+
+| owner | size | where |
+|---|---|---|
+| joint head, f32 at load | **425 MiB** | 122 tensors of `joint_head.safetensors` widened to f32 and held for the process lifetime |
+| pooled expert buffers | **113 MiB** | `PackEngine`'s stream pool, `depth 8 + consumers 3 + converters 2 = 13` x 9,617,408 B (AutoRound `buffer_bytes` = stride 4,767,744 + raw 4,833,280 + 16,384) |
+| `[heap]` | ~93 MiB | AutoRound index: 6.4 MB / 65,258 entries parsed into two `ShardStore`s (backbone + engine), 56,991 thinker tensors in per-shard `BTreeMap<String, TensorInfo>` |
+| rest | ~50 MiB | 48 small per-layer tensors, tokenizer, engine structures |
+
+Four changes, all numerical no-ops:
+
+1. **Head weights on demand** (`src/clef/head.rs`): `ClefHead` keeps the
+   `joint_head.safetensors` `SafeFile` (BF16 mmap) and each `Lin`/attention projection
+   stores only its `TensorInfo`; the linear widens its own matrix into one reused scratch
+   when it runs (`st::widen_into`, rayon) and `ClefHead::release()` madvises the mapping
+   after the head stage (next to `lm_head.release()`). BF16 -> f32 is exact and the
+   f32 math is unchanged, so answers are bit-identical. Largest transient is the
+   4096x1024 layer weight (16 MiB f32); widening is ~109M params per record.
+2. **The expert-buffer pool is removed**: the 113 MiB of idle retention was not worth
+   the ~13 allocations it saved per request. The stream allocates its buffers per
+   request and drops them again.
+3. **The batch rayon pool is per batch again**: caching it kept the pool threads' TLS
+   and allocator state alive between requests (~10-30 MiB); thread creation is
+   microseconds against a pass that runs for tens of seconds.
+4. **One AutoRound store**: `load_kind` opens `Arc<ShardStore>` once and passes it to
+   both `Backbone::open_autoround_with` and `build_engine`, so the 6.4 MB index and each
+   shard's tensor table are parsed once.
+
+Board gate (candidate host process, AutoRound, `--device auto`, container stopped and
+restored healthy):
+
+| | before | after |
+|---|---|---|
+| anon at load | 535 MiB | **101 MiB** |
+| anon idle after a 161-token request | 681 MiB | **127.5 MiB** (big anon maps: none; the same three 3-13 MB ones as at load) |
+| anon idle after the 2,548-token probe | 681 MiB + peak | **50 MiB** (`[heap]` 20 MB rss / 80 MB VMA) |
+| `RssFile` / `RssShmem` | 12 MB / 0 | 12 MB / 0 (head pages released after each request) |
+| answers | — | 161-token **byte-identical to the old image**, 2,548-token **byte-identical to the previous fixed binary** |
+| `npu_bo` at build | 941 MiB | 941 MiB (unchanged; device BOs are outside anon) |
+
+The process now returns to ~50-130 MiB anon between requests; the remaining anon is the
+tokenizer, the head's small f32 tensors (norms/biases), the one store's index and the
+allocator's live heap. Peak during a pass is the f32 activations, unchanged.

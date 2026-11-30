@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -176,32 +177,60 @@ impl SafeFile {
 }
 
 pub fn widen(dtype: Dtype, b: &[u8]) -> Vec<f32> {
+    let mut out = Vec::new();
+    widen_into(dtype, b, &mut out);
+    out
+}
+
+/// Widen one stored tensor into `out`, replacing its contents.
+///
+/// The BF16/F16/F32 arms fan out over rayon: the joint head calls this once per
+/// linear per request straight from its mmapped checkpoint, where a serial pass over
+/// ~109M parameters would be visible. `out` keeps its capacity, so a reused scratch
+/// only ever pays for the largest tensor it held.
+pub fn widen_into(dtype: Dtype, b: &[u8], out: &mut Vec<f32>) {
     match dtype {
-        Dtype::F32 => b
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-        Dtype::Bf16 => b
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
-            .collect(),
-        Dtype::F16 => b
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
-            .collect(),
-        Dtype::I8 => b.iter().map(|&c| f32::from(c as i8)).collect(),
-        Dtype::I32 => b
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_le_bytes(*c) as f32)
-            .collect(),
+        Dtype::F32 => {
+            let src = b.as_chunks::<4>().0;
+            out.clear();
+            out.resize(src.len(), 0.0);
+            out.par_chunks_mut(4096)
+                .zip(src.par_chunks(4096))
+                .for_each(|(dst, s)| {
+                    for (o, c) in dst.iter_mut().zip(s) {
+                        *o = f32::from_le_bytes(*c);
+                    }
+                });
+        }
+        Dtype::Bf16 | Dtype::F16 => {
+            let src = b.as_chunks::<2>().0;
+            out.clear();
+            out.resize(src.len(), 0.0);
+            out.par_chunks_mut(4096)
+                .zip(src.par_chunks(4096))
+                .for_each(|(dst, s)| {
+                    for (o, c) in dst.iter_mut().zip(s) {
+                        let h = u16::from_le_bytes(*c);
+                        *o = match dtype {
+                            Dtype::Bf16 => f32::from_bits((h as u32) << 16),
+                            _ => f16_to_f32(h),
+                        };
+                    }
+                });
+        }
+        Dtype::I8 => {
+            out.clear();
+            out.extend(b.iter().map(|&c| f32::from(c as i8)));
+        }
+        Dtype::I32 => {
+            out.clear();
+            out.extend(
+                b.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| i32::from_le_bytes(*c) as f32),
+            );
+        }
     }
 }
 

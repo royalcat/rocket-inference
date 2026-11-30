@@ -267,14 +267,27 @@ impl ClefModel {
             );
         }
         let (backbone, lm_head) = if is_pack || is_autoround {
+            // The AutoRound store is opened once and shared with the thinker engine: a
+            // second copy would parse the 6.4 MB index and every shard's tensor table
+            // again (~20-35 MB of heap).
+            let shared: Option<Arc<ShardStore>> = if is_autoround {
+                Some(Arc::new(
+                    ShardStore::open(dir).context("open the AutoRound shards")?,
+                ))
+            } else {
+                None
+            };
             let mut backbone = if is_pack {
                 Backbone::open_pack(dir).context("open the clef pack")?
             } else {
-                Backbone::open_autoround(dir).context("open the AutoRound shards")?
+                Backbone::open_autoround_with(dir, Arc::clone(shared.as_ref().unwrap()))
+                    .context("open the AutoRound shards")?
             };
             let layers = backbone.cfg.layers;
             if kind != EngineKind::Cpu {
-                let engine = build_engine(dir, &backbone.cfg, threads, kind == EngineKind::Emu)?;
+                let shared: Option<Arc<dyn ClefStore>> = shared.map(|s| s as Arc<dyn ClefStore>);
+                let engine =
+                    build_engine(dir, &backbone.cfg, threads, kind == EngineKind::Emu, shared)?;
                 eprintln!("clef: thinker engine: {}", engine.label());
                 let slots = engine.dense().is_some_and(|d| d.supports_plan());
                 let built = backbone.set_engine(engine, plan);
@@ -654,10 +667,12 @@ impl ClefModel {
             self.head
                 .forward(&out.final_normed, ids, &spans, &self.lm_head)
         });
-        // The head read lm_head rows through its own mapping of the shard; give the
-        // pages back before answering (the answer was computed, so even a head error
-        // leaves nothing to read again).
+        // The head read lm_head rows through its own mapping of the shard and the joint
+        // head widened its matrices from another; give both page sets back before
+        // answering (the answer was computed, so even a head error leaves nothing to
+        // read again).
         self.lm_head.release();
+        self.head.release();
         let logits = logits?;
         assemble(req, &encoded, &logits)
     }
@@ -777,9 +792,11 @@ impl ClefModel {
                 }
             }
         }
-        // The head ran per record through lm_head's own shard mapping; release its
-        // pages once for the whole batch (a record whose head failed read nothing more).
+        // The head ran per record through lm_head's own shard mapping and widened its
+        // matrices from the joint-head mapping; release both page sets once for the
+        // whole batch (a record whose head failed read nothing more).
         self.lm_head.release();
+        self.head.release();
         // The head ran after the per-layer samples: fold its resident pages in, so the
         // reported peaks cover the whole request (the head's mmapped weights are the
         // file-backed part).
@@ -823,16 +840,25 @@ impl BatchAnswers {
 }
 
 /// The NPU engine of an aarch64 `npu` build, or the host emulation when `emu`.
+///
+/// `shared` is an already-opened AutoRound store (the backbone's); `None` opens one
+/// from `dir` (the pack path and the emulated/one-off callers).
 fn build_engine(
     dir: &Path,
     cfg: &super::model::TextConfig,
     threads: usize,
     emu: bool,
+    shared: Option<Arc<dyn ClefStore>>,
 ) -> Result<Box<dyn LayerEngine>> {
-    let pack: Arc<dyn ClefStore> = if PackDir::is_pack(dir) {
-        Arc::new(PackDir::open(dir)?)
-    } else {
-        Arc::new(ShardStore::open(dir)?)
+    let pack: Arc<dyn ClefStore> = match shared {
+        Some(store) => store,
+        None => {
+            if PackDir::is_pack(dir) {
+                Arc::new(PackDir::open(dir)?)
+            } else {
+                Arc::new(ShardStore::open(dir)?)
+            }
+        }
     };
     let attn = engine::attn_device_from_env()?;
     if emu {

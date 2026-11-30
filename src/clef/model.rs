@@ -32,6 +32,7 @@ use rayon::prelude::*;
 use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, RopeSpec, WeightSlot};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Text decoder hyper-parameters (`thinker_config.text_config` of `config.json`).
 #[derive(Debug, Clone)]
@@ -810,11 +811,6 @@ pub struct Backbone {
     /// The per-layer block plans (R2b): one per layer when the installed engine serves
     /// the plan's weight slots; empty keeps the legacy per-op layer path.
     plans: Vec<Option<BlockPlan>>,
-    /// The batch forward's rayon pool, kept across requests: building a pool spawns one
-    /// thread per worker, and a fresh pool per batch paid that (and its arenas) every
-    /// time. Keyed by the requested thread count, so a caller that changes `--threads`
-    /// rebuilds it once.
-    batch_pool: std::sync::Mutex<Option<(usize, std::sync::Arc<rayon::ThreadPool>)>>,
 }
 
 impl Backbone {
@@ -828,7 +824,6 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
-            batch_pool: std::sync::Mutex::new(None),
         })
     }
 
@@ -842,25 +837,33 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
-            batch_pool: std::sync::Mutex::new(None),
         })
     }
 
     /// Open the AutoRound checkpoint (`moeshawky/clef-omni-int8-autoround`) as stored: no
     /// repack, experts read from the shards on demand.
     pub fn open_autoround(dir: &Path) -> Result<Self> {
+        let store = Arc::new(super::autoround_store::ShardStore::open(dir)?);
+        Self::open_autoround_with(dir, store)
+    }
+
+    /// [`Backbone::open_autoround`] over a store the caller shares with the thinker
+    /// engine (one index and one set of shard tables for the whole process).
+    pub fn open_autoround_with(
+        dir: &Path,
+        store: Arc<super::autoround_store::ShardStore>,
+    ) -> Result<Self> {
         let cfg = TextConfig::from_model_dir(dir)?;
-        let weights = Box::new(super::autoround_store::AutoRoundWeights::open(
-            dir,
+        let weights = Box::new(super::autoround_store::AutoRoundWeights::from_store(
+            store,
             cfg.clone(),
-        )?);
+        ));
         Ok(Self {
             cfg,
             weights,
             engine: None,
             cache: None,
             plans: Vec::new(),
-            batch_pool: std::sync::Mutex::new(None),
         })
     }
 
@@ -872,7 +875,6 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
-            batch_pool: std::sync::Mutex::new(None),
         }
     }
 
@@ -1205,26 +1207,6 @@ impl Backbone {
         self.forward_batch_media(&recs, opts, max_batch_tokens)
     }
 
-    /// The batch forward's pool, kept across requests and rebuilt only when the
-    /// requested thread count changes (a fresh pool per batch spawned/reaped one thread
-    /// per worker every request).
-    fn batch_pool(&self, threads: usize) -> Result<std::sync::Arc<rayon::ThreadPool>> {
-        let threads = threads.max(1);
-        let mut slot = self.batch_pool.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((n, pool)) = slot.as_ref()
-            && *n == threads
-        {
-            return Ok(std::sync::Arc::clone(pool));
-        }
-        let pool = std::sync::Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()?,
-        );
-        *slot = Some((threads, std::sync::Arc::clone(&pool)));
-        Ok(pool)
-    }
-
     /// [`Backbone::forward_batch`] with per-record media features (each record keeps its
     /// own position stream, splice and DeepStack rows; a text-only record next to media
     /// records keeps plain positions).
@@ -1234,7 +1216,12 @@ impl Backbone {
         opts: &ForwardOpts,
         max_batch_tokens: usize,
     ) -> Result<BatchForward> {
-        let pool = self.batch_pool(opts.threads)?;
+        // Per batch: the pool's threads (and their allocator state) die with it, which
+        // keeps a long-lived service's resident set at the load-time figure. Thread
+        // creation is microseconds against a pass that runs for tens of seconds.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.threads.max(1))
+            .build()?;
         let mut outs: Vec<Option<Result<BackboneOut>>> = (0..records.len()).map(|_| None).collect();
         let live: Vec<usize> = (0..records.len())
             .filter(|&i| {

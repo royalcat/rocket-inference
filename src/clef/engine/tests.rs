@@ -72,8 +72,6 @@ struct MemReader {
     recs: Vec<Vec<u8>>,
     fail: Mutex<Option<(usize, usize)>>,
     reads: AtomicUsize,
-    /// Expert-record buffers handed out (a reused buffer is not counted again).
-    allocs: AtomicUsize,
 }
 
 impl MemReader {
@@ -85,7 +83,6 @@ impl MemReader {
                 .collect(),
             fail: Mutex::new(None),
             reads: AtomicUsize::new(0),
-            allocs: AtomicUsize::new(0),
         })
     }
 }
@@ -101,7 +98,6 @@ impl ExpertReader for MemReader {
         EXPERTS
     }
     fn new_buffer(&self) -> AlignedBuf {
-        self.allocs.fetch_add(1, Ordering::SeqCst);
         AlignedBuf::new(DIMS.layout().stride)
     }
     fn read(&self, layer: usize, expert: usize, buf: &mut AlignedBuf) -> Result<()> {
@@ -302,31 +298,6 @@ fn run_moe(
     let mut y = y0.to_vec();
     eng.moe_add(layer, &n2, s, ids, wts, &mut y)?;
     Ok(y)
-}
-
-#[test]
-fn a_second_request_reuses_the_expert_buffers() {
-    let reader = MemReader::new(3);
-    let (ids, wts) = routing(40, 17, None);
-    let y0 = activations(40, 1);
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let eng = engine(reader.clone(), 3, 2, true, &log);
-    run_moe(&eng, 0, 40, &ids, &wts, &y0).unwrap();
-    eng.finish_request(40);
-    let first = reader.allocs.load(Ordering::SeqCst);
-    assert!(
-        first > 0,
-        "the first request must allocate its record buffers"
-    );
-    // The stream's threads and queues are per request, its buffers are not: the second
-    // request takes them from the engine's pool instead of allocating.
-    run_moe(&eng, 0, 40, &ids, &wts, &y0).unwrap();
-    eng.finish_request(40);
-    assert_eq!(
-        reader.allocs.load(Ordering::SeqCst),
-        first,
-        "the second request allocated expert buffers"
-    );
 }
 
 #[test]

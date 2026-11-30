@@ -1,12 +1,18 @@
 //! `JointSchemaHead` (Clef-Omni): the typed-decision head over the thinker's final
 //! normed hidden states. Reference: `tools/clef_joint_schema_model.py`
-//! (`EvidenceRoutingLayer`, `JointSchemaHead`). Device-free f32 on the CPU; the
-//! BF16 checkpoint is widened once at load (~109M params, ~436 MB).
+//! (`EvidenceRoutingLayer`, `JointSchemaHead`).
+//!
+//! The 416 MiB of weights stay in the checkpoint's BF16 mapping: each linear widens
+//! its own matrix into one reused scratch when it runs (BF16 -> f32 is exact, so the
+//! arithmetic is unchanged), and [`ClefHead::release`] gives the pages back after the
+//! head stage. A device-free f32 head would hold ~436 MB of anon for the process
+//! lifetime; this holds none between requests.
 
 use super::math::{
-    Mha, cosine, dot, gelu_in_place, layer_norm, linear, normalize, sigmoid, softmax_row,
+    cosine, dot, gelu_in_place, layer_norm, linear, mha_attend, mha_out, mha_project, normalize,
+    sigmoid, softmax_row,
 };
-use super::st::{SafeFile, TensorInfo};
+use super::st::{SafeFile, TensorInfo, widen_into};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -53,23 +59,67 @@ impl Norm {
     }
 }
 
+/// A weight that stays in the checkpoint's mmapped BF16 storage.
+#[derive(Debug, Clone)]
+struct W {
+    info: TensorInfo,
+}
+
+impl W {
+    /// Widen this tensor into `out` (exact for BF16/F16/F32) and keep the capacity.
+    fn widen_into(&self, file: &SafeFile, out: &mut Vec<f32>) {
+        widen_into(self.info.dtype, file.bytes(&self.info), out);
+    }
+}
+
 struct Lin {
-    w: Vec<f32>,
+    w: W,
     b: Option<Vec<f32>>,
     out: usize,
     inp: usize,
 }
 
 impl Lin {
-    fn apply(&self, x: &[f32], rows: usize) -> Vec<f32> {
-        linear(x, rows, self.inp, &self.w, self.out, self.b.as_deref())
+    fn apply(&self, file: &SafeFile, scratch: &mut Vec<f32>, x: &[f32], rows: usize) -> Vec<f32> {
+        self.w.widen_into(file, scratch);
+        linear(x, rows, self.inp, scratch, self.out, self.b.as_deref())
+    }
+}
+
+/// `nn.MultiheadAttention` with its two matrices in the mapping; the biases are tiny.
+struct HeadMha {
+    in_w: W,
+    in_b: Vec<f32>,
+    out_w: W,
+    out_b: Vec<f32>,
+    heads: usize,
+}
+
+impl HeadMha {
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        file: &SafeFile,
+        scratch: &mut Vec<f32>,
+        q_in: &[f32],
+        nq: usize,
+        kv_in: &[f32],
+        nk: usize,
+        d: usize,
+    ) -> Vec<f32> {
+        self.in_w.widen_into(file, scratch);
+        let (q, k, v) = mha_project(scratch, &self.in_b, q_in, nq, kv_in, nk, d);
+        let merged = mha_attend(&q, &k, &v, self.heads, nq, nk, d);
+        // The packed input projection is not needed any more: reuse the scratch.
+        self.out_w.widen_into(file, scratch);
+        mha_out(scratch, &self.out_b, &merged, nq, d)
     }
 }
 
 struct Evidence {
     query_norm: Norm,
     memory_norm: Norm,
-    attention: Mha,
+    attention: HeadMha,
     ff_norm: Norm,
     ff1: Lin,
     ff2: Lin,
@@ -79,14 +129,16 @@ struct DecoderLayer {
     norm1: Norm,
     norm2: Norm,
     norm3: Norm,
-    self_attn: Mha,
-    cross_attn: Mha,
+    self_attn: HeadMha,
+    cross_attn: HeadMha,
     linear1: Lin,
     linear2: Lin,
 }
 
 pub struct ClefHead {
     pub config: HeadConfig,
+    /// The `joint_head.safetensors` mapping the weights are widened from.
+    file: SafeFile,
     hidden_norm: Norm,
     memory_projection: Lin,
     question_projection: Lin,
@@ -108,13 +160,14 @@ pub struct ClefHead {
 }
 
 /// Strict tensor taker: every key must be taken with the right shape and none may be
-/// left over (like `load_state_dict(strict=True)`).
-struct Take {
-    file: SafeFile,
+/// left over (like `load_state_dict(strict=True)`). It borrows the mapping: weight
+/// tensors are recorded as [`W`] and widened on use, only the small ones are copied.
+struct Take<'a> {
+    file: &'a SafeFile,
     left: BTreeSet<String>,
 }
 
-impl Take {
+impl Take<'_> {
     fn info(&mut self, name: &str, shape: &[usize]) -> Result<TensorInfo> {
         let info = self
             .file
@@ -148,9 +201,15 @@ impl Take {
         })
     }
 
+    fn w(&mut self, name: &str, shape: &[usize]) -> Result<W> {
+        Ok(W {
+            info: self.info(name, shape)?,
+        })
+    }
+
     fn lin(&mut self, prefix: &str, inp: usize, out: usize, bias: bool) -> Result<Lin> {
         Ok(Lin {
-            w: self.vec(&format!("{prefix}.weight"), &[out, inp])?,
+            w: self.w(&format!("{prefix}.weight"), &[out, inp])?,
             b: if bias {
                 Some(self.vec(&format!("{prefix}.bias"), &[out])?)
             } else {
@@ -161,11 +220,11 @@ impl Take {
         })
     }
 
-    fn mha(&mut self, prefix: &str, d: usize, heads: usize) -> Result<Mha> {
-        Ok(Mha {
-            in_w: self.vec(&format!("{prefix}.in_proj_weight"), &[3 * d, d])?,
+    fn mha(&mut self, prefix: &str, d: usize, heads: usize) -> Result<HeadMha> {
+        Ok(HeadMha {
+            in_w: self.w(&format!("{prefix}.in_proj_weight"), &[3 * d, d])?,
             in_b: self.vec(&format!("{prefix}.in_proj_bias"), &[3 * d])?,
-            out_w: self.vec(&format!("{prefix}.out_proj.weight"), &[d, d])?,
+            out_w: self.w(&format!("{prefix}.out_proj.weight"), &[d, d])?,
             out_b: self.vec(&format!("{prefix}.out_proj.bias"), &[d])?,
             heads,
         })
@@ -218,7 +277,7 @@ impl ClefHead {
             bail!("joint head: width {w} is not divisible by {heads} heads");
         }
         let left = file.tensors.keys().cloned().collect();
-        let mut t = Take { file, left };
+        let mut t = Take { file: &file, left };
         let hidden_norm = t.norm("hidden_norm", h)?;
         let memory_projection = t.lin("memory_projection", h, w, false)?;
         let question_projection = t.lin("question_projection", h, w, false)?;
@@ -265,6 +324,7 @@ impl ClefHead {
         }
         Ok(Self {
             config,
+            file,
             hidden_norm,
             memory_projection,
             question_projection,
@@ -286,30 +346,50 @@ impl ClefHead {
         })
     }
 
-    fn evidence_layer(&self, l: &Evidence, q: &mut [f32], n: usize, memory: &[f32], t: usize) {
+    fn evidence_layer(
+        &self,
+        l: &Evidence,
+        q: &mut [f32],
+        n: usize,
+        memory: &[f32],
+        t: usize,
+        scratch: &mut Vec<f32>,
+    ) {
         let w = self.config.width;
         let nq = l.query_norm.apply(q, n);
         let nm = l.memory_norm.apply(memory, t);
-        let routed = l.attention.forward(&nq, n, &nm, t, w);
+        let routed = l.attention.forward(&self.file, scratch, &nq, n, &nm, t, w);
         add_in_place(q, &routed);
-        let mut hdn = l.ff1.apply(&l.ff_norm.apply(q, n), n);
+        let mut hdn = l.ff1.apply(&self.file, scratch, &l.ff_norm.apply(q, n), n);
         gelu_in_place(&mut hdn);
-        let out = l.ff2.apply(&hdn, n);
+        let out = l.ff2.apply(&self.file, scratch, &hdn, n);
         add_in_place(q, &out);
     }
 
-    fn decoder_layer(&self, l: &DecoderLayer, x: &mut [f32], n: usize, memory: &[f32], t: usize) {
+    fn decoder_layer(
+        &self,
+        l: &DecoderLayer,
+        x: &mut [f32],
+        n: usize,
+        memory: &[f32],
+        t: usize,
+        scratch: &mut Vec<f32>,
+    ) {
         let w = self.config.width;
         // x = x + sa(norm1(x)); x = x + mha(norm2(x), memory); x = x + ff(norm3(x))
         let n1 = l.norm1.apply(x, n);
-        let sa = l.self_attn.forward(&n1, n, &n1, n, w);
+        let sa = l.self_attn.forward(&self.file, scratch, &n1, n, &n1, n, w);
         add_in_place(x, &sa);
         let n2 = l.norm2.apply(x, n);
-        let ca = l.cross_attn.forward(&n2, n, memory, t, w);
+        let ca = l
+            .cross_attn
+            .forward(&self.file, scratch, &n2, n, memory, t, w);
         add_in_place(x, &ca);
-        let mut hdn = l.linear1.apply(&l.norm3.apply(x, n), n);
+        let mut hdn = l
+            .linear1
+            .apply(&self.file, scratch, &l.norm3.apply(x, n), n);
         gelu_in_place(&mut hdn);
-        let out = l.linear2.apply(&hdn, n);
+        let out = l.linear2.apply(&self.file, scratch, &hdn, n);
         add_in_place(x, &out);
     }
 
@@ -336,7 +416,11 @@ impl ClefHead {
             bail!("no questions");
         }
         let nh = self.hidden_norm.apply(hidden, t);
-        let memory = self.memory_projection.apply(&nh, t);
+        // One widened matrix at a time; `scratch` keeps the capacity of the largest.
+        let mut scratch: Vec<f32> = Vec::new();
+        let memory = self
+            .memory_projection
+            .apply(&self.file, &mut scratch, &nh, t);
         let global_vec = &nh[(t - 1) * h..];
 
         let mut qvecs = Vec::new(); // [Q, h]
@@ -371,9 +455,18 @@ impl ClefHead {
         let n: usize = counts.iter().sum();
 
         // Option queries: context + lexical + (broadcast) question projections.
-        let mut opts = self.option_context_projection.apply(&ctx, n);
-        add_in_place(&mut opts, &self.option_lexical_projection.apply(&lex, n));
-        let qopt = self.option_question_projection.apply(&qvecs, nq);
+        let mut opts = self
+            .option_context_projection
+            .apply(&self.file, &mut scratch, &ctx, n);
+        add_in_place(
+            &mut opts,
+            &self
+                .option_lexical_projection
+                .apply(&self.file, &mut scratch, &lex, n),
+        );
+        let qopt = self
+            .option_question_projection
+            .apply(&self.file, &mut scratch, &qvecs, nq);
         let mut r = 0;
         for (qi, &c) in counts.iter().enumerate() {
             for _ in 0..c {
@@ -387,11 +480,13 @@ impl ClefHead {
             }
         }
         for l in &self.evidence {
-            self.evidence_layer(l, &mut opts, n, &memory, t);
+            self.evidence_layer(l, &mut opts, n, &memory, t, &mut scratch);
         }
 
         // Option summaries by routing softmax against the base field.
-        let base_fields = self.question_projection.apply(&qvecs, nq);
+        let base_fields = self
+            .question_projection
+            .apply(&self.file, &mut scratch, &qvecs, nq);
         let mut summaries = vec![0f32; nq * w];
         let mut r = 0;
         for (qi, &c) in counts.iter().enumerate() {
@@ -412,7 +507,9 @@ impl ClefHead {
         }
         let mut fields = base_fields;
         add_in_place(&mut fields, &self.option_summary_norm.apply(&summaries, nq));
-        let global_row = self.global_projection.apply(global_vec, 1);
+        let global_row = self
+            .global_projection
+            .apply(&self.file, &mut scratch, global_vec, 1);
         for qi in 0..nq {
             let ty = questions[qi].question_type;
             for i in 0..w {
@@ -421,7 +518,7 @@ impl ClefHead {
             }
         }
         for l in &self.layers {
-            self.decoder_layer(l, &mut fields, nq, &memory, t);
+            self.decoder_layer(l, &mut fields, nq, &memory, t, &mut scratch);
         }
         let fields = self.field_norm.apply(&fields, nq);
 
@@ -445,9 +542,9 @@ impl ClefHead {
                 r += 1;
             }
         }
-        let mut hid = self.scorer1.apply(&feats, n);
+        let mut hid = self.scorer1.apply(&self.file, &mut scratch, &feats, n);
         gelu_in_place(&mut hid);
-        let residual = self.scorer2.apply(&hid, n);
+        let residual = self.scorer2.apply(&self.file, &mut scratch, &hid, n);
 
         let cap = 100f32.ln();
         let prior_scale = self.prior_logit_scale.min(cap).exp();
@@ -471,6 +568,15 @@ impl ClefHead {
             r += c;
         }
         Ok(out)
+    }
+
+    /// Give back the mapping's resident pages after the head stage.
+    ///
+    /// The 218 MB BF16 file is only read while a request's head runs; without this the
+    /// touched tensors stay resident for the process lifetime. The page cache keeps
+    /// them, so the next request minor-faults the matrices it widens.
+    pub fn release(&self) {
+        self.file.release();
     }
 }
 

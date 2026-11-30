@@ -4302,12 +4302,32 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   (`I8Context::plans` returns the geometry without BOs; build-time attention pack scratch
   97.6 -> 0 MiB, expert slots 100 -> 13.7 MiB, `npu_bo` at build 1125 -> 941 MiB), (3) the
   expert stream's record buffers are pooled across requests (the threads still are per
-  request) and the batch forward reuses one rayon pool on `Backbone`. Board gate
+  request; **reverted 2026-12-01**, see the next bullet) and the batch forward reuses one
+  rayon pool on `Backbone`. Board gate
   (AutoRound, `--device auto`, `taskset -c 0-3`, container stopped and restored): the
   `LmHeadFile` mapping is 0 kB after each request, `RssFile` flat at 8.98 MB, two
   responses byte-identical to the production image and to each other; live `npu BOs`
   1,127 MiB then 1,136 MiB (one more small LRU class). `npu_bo` in the request line stays
   the build-time figure; `ROCKET_MEM_LOG=1` prints the live set.
+
+- **Head on demand round (2026-12-01, clef-omni "Head on demand and idle memory")**: after
+  the lm_head fix the service still idled at 681 MiB anon; measured with the container
+  stopped: joint head **425 MiB** (122 f32 tensors held since load), the previous round's
+  expert-buffer pool **113 MiB** (13 x 9,617,408 B AutoRound records), `[heap]` ~93 MiB
+  (the 65,258-entry index parsed twice: backbone + engine), rest ~50. Four changes,
+  numerical no-ops: (1) `ClefHead` keeps `joint_head.safetensors` mapped and each
+  `Lin`/attention projection stores only its `TensorInfo`; the linear widens its matrix
+  into one reused scratch per run (`st::widen_into`, rayon) and `ClefHead::release()`
+  madvises the mapping after the head stage (next to `lm_head.release()`), exact because
+  BF16->f32 widening is; (2) the expert-buffer pool is removed (per-request buffers
+  again); (3) the batch rayon pool is per batch again; (4) `load_kind` opens one
+  `Arc<ShardStore>` shared by `Backbone::open_autoround_with` and `build_engine`. Board:
+  load 535 -> **101 MiB anon**, idle after a 161-token request 681 -> **127.5 MiB**, idle
+  after the 2,548-token probe **50 MiB** (`[heap]` 20 MB rss / 80 MB VMA), `RssFile`
+  12 MB, `RssShmem` 0; answers byte-identical (161-token vs the old image, 2,548-token vs
+  the previous binary); `npu_bo` 941 MiB at build unchanged. Peak is still the f32
+  activations of a pass; `docs/recipes/clef.md` now quotes ~0.1 GiB anon. Details and the
+  breakdown table: clef-omni "Head on demand and idle memory".
 
 - **Step 0 (shard streaming, 2026-11-14)**: `serve`/`decide` for Clef work directly from the
   AutoRound checkpoint (`-hf moeshawky/clef-omni-int8-autoround`, no `:quant` = snapshot

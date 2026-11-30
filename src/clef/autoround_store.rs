@@ -31,6 +31,7 @@ use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const INDEX: &str = "model.safetensors.index.json";
 /// Two extents closer than this are read as one (the gap is cheaper than a second I/O).
@@ -431,14 +432,21 @@ impl ClefStore for ShardStore {
 /// The backbone's whole weight source on the AutoRound shards (the f32 CPU path and the
 /// small tensors of the engine paths): experts are read as pack records and widened.
 pub struct AutoRoundWeights {
-    pub store: ShardStore,
+    pub store: Arc<ShardStore>,
     cfg: TextConfig,
 }
 
 impl AutoRoundWeights {
     pub fn open(dir: &Path, cfg: TextConfig) -> Result<Self> {
-        let store = ShardStore::open(dir)?;
-        Ok(Self { store, cfg })
+        let store = Arc::new(ShardStore::open(dir)?);
+        Ok(Self::from_store(store, cfg))
+    }
+
+    /// Reuse an already-opened store: the thinker engine reads the same shards, and a
+    /// second `ShardStore` would parse the 6.4 MB index and each shard's tensor table
+    /// again (~20-35 MB of heap on the AutoRound checkpoint).
+    pub fn from_store(store: Arc<ShardStore>, cfg: TextConfig) -> Self {
+        Self { store, cfg }
     }
 }
 
@@ -471,7 +479,7 @@ impl WeightSource for AutoRoundWeights {
         let pre = format!("thinker.model.layers.{l}.");
         let f = |n: &str, shape: &[usize]| s.f32(&format!("{pre}{n}"), shape);
         let q = |n: &str, o: usize, i: usize| {
-            ClefStore::dequant_linear(s, &format!("{pre}self_attn.{n}"), o, i)
+            ClefStore::dequant_linear(&**s, &format!("{pre}self_attn.{n}"), o, i)
         };
         Ok(LayerWeights {
             input_norm: f("input_layernorm.weight", &[h])?,

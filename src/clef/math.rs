@@ -171,7 +171,10 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-/// `nn.MultiheadAttention` weights (batch_first, packed projection).
+/// `nn.MultiheadAttention` weights (batch_first, packed projection). Test-only now:
+/// the joint head keeps its weights in the checkpoint's BF16 mapping and calls the
+/// free functions below with a widened scratch.
+#[cfg(test)]
 pub struct Mha {
     pub in_w: Vec<f32>, // [3d, d]
     pub in_b: Vec<f32>, // [3d]
@@ -180,59 +183,86 @@ pub struct Mha {
     pub heads: usize,
 }
 
+/// The packed `in_proj`: `q = x_q · Wq^T`, `k = x_kv · Wk^T`, `v = x_kv · Wv^T`.
+pub fn mha_project(
+    in_w: &[f32],
+    in_b: &[f32],
+    q_in: &[f32],
+    nq: usize,
+    kv_in: &[f32],
+    nk: usize,
+    d: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let q = linear(q_in, nq, d, &in_w[..d * d], d, Some(&in_b[..d]));
+    let k = linear(
+        kv_in,
+        nk,
+        d,
+        &in_w[d * d..2 * d * d],
+        d,
+        Some(&in_b[d..2 * d]),
+    );
+    let v = linear(kv_in, nk, d, &in_w[2 * d * d..], d, Some(&in_b[2 * d..]));
+    (q, k, v)
+}
+
+/// Unmasked multi-head attention over `q [nq,d]`, `k/v [nk,d]` -> `[nq,d]`.
+pub fn mha_attend(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: usize,
+    nq: usize,
+    nk: usize,
+    d: usize,
+) -> Vec<f32> {
+    let hd = d / heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+    // One task per head: ctx_h [nq, hd].
+    let per_head: Vec<Vec<f32>> = (0..heads)
+        .into_par_iter()
+        .map(|h| {
+            let mut ctx = vec![0f32; nq * hd];
+            let mut s = vec![0f32; nk];
+            for i in 0..nq {
+                let qi = &q[i * d + h * hd..i * d + (h + 1) * hd];
+                for (j, sj) in s.iter_mut().enumerate() {
+                    *sj = dot(qi, &k[j * d + h * hd..j * d + (h + 1) * hd]) * scale;
+                }
+                softmax_row(&mut s);
+                let out = &mut ctx[i * hd..(i + 1) * hd];
+                for (j, &p) in s.iter().enumerate() {
+                    let vj = &v[j * d + h * hd..j * d + (h + 1) * hd];
+                    for (o, vv) in out.iter_mut().zip(vj) {
+                        *o += p * vv;
+                    }
+                }
+            }
+            ctx
+        })
+        .collect();
+    let mut merged = vec![0f32; nq * d];
+    for (h, ctx) in per_head.iter().enumerate() {
+        for i in 0..nq {
+            merged[i * d + h * hd..i * d + (h + 1) * hd]
+                .copy_from_slice(&ctx[i * hd..(i + 1) * hd]);
+        }
+    }
+    merged
+}
+
+/// The output projection of an attended context (`bias` included when given).
+pub fn mha_out(out_w: &[f32], out_b: &[f32], merged: &[f32], nq: usize, d: usize) -> Vec<f32> {
+    linear(merged, nq, d, out_w, d, Some(out_b))
+}
+
+#[cfg(test)]
 impl Mha {
     /// `attn(q_in [nq,d], kv_in [nk,d])` -> `[nq,d]`, no masks, no dropout.
     pub fn forward(&self, q_in: &[f32], nq: usize, kv_in: &[f32], nk: usize, d: usize) -> Vec<f32> {
-        let hd = d / self.heads;
-        let q = linear(q_in, nq, d, &self.in_w[..d * d], d, Some(&self.in_b[..d]));
-        let k = linear(
-            kv_in,
-            nk,
-            d,
-            &self.in_w[d * d..2 * d * d],
-            d,
-            Some(&self.in_b[d..2 * d]),
-        );
-        let v = linear(
-            kv_in,
-            nk,
-            d,
-            &self.in_w[2 * d * d..],
-            d,
-            Some(&self.in_b[2 * d..]),
-        );
-        let scale = 1.0 / (hd as f32).sqrt();
-        // One task per head: ctx_h [nq, hd].
-        let per_head: Vec<Vec<f32>> = (0..self.heads)
-            .into_par_iter()
-            .map(|h| {
-                let mut ctx = vec![0f32; nq * hd];
-                let mut s = vec![0f32; nk];
-                for i in 0..nq {
-                    let qi = &q[i * d + h * hd..i * d + (h + 1) * hd];
-                    for (j, sj) in s.iter_mut().enumerate() {
-                        *sj = dot(qi, &k[j * d + h * hd..j * d + (h + 1) * hd]) * scale;
-                    }
-                    softmax_row(&mut s);
-                    let out = &mut ctx[i * hd..(i + 1) * hd];
-                    for (j, &p) in s.iter().enumerate() {
-                        let vj = &v[j * d + h * hd..j * d + (h + 1) * hd];
-                        for (o, vv) in out.iter_mut().zip(vj) {
-                            *o += p * vv;
-                        }
-                    }
-                }
-                ctx
-            })
-            .collect();
-        let mut merged = vec![0f32; nq * d];
-        for (h, ctx) in per_head.iter().enumerate() {
-            for i in 0..nq {
-                merged[i * d + h * hd..i * d + (h + 1) * hd]
-                    .copy_from_slice(&ctx[i * hd..(i + 1) * hd]);
-            }
-        }
-        linear(&merged, nq, d, &self.out_w, d, Some(&self.out_b))
+        let (q, k, v) = mha_project(&self.in_w, &self.in_b, q_in, nq, kv_in, nk, d);
+        let merged = mha_attend(&q, &k, &v, self.heads, nq, nk, d);
+        mha_out(&self.out_w, &self.out_b, &merged, nq, d)
     }
 }
 

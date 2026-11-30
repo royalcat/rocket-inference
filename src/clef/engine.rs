@@ -485,28 +485,15 @@ struct Stream {
     cmd_tx: Option<Sender<Cmd>>,
     full_rx: Option<Mutex<Receiver<Item>>>,
     free_tx: Option<Sender<AlignedBuf>>,
-    /// The buffer free list, shared with the reader so [`Stream::drop`] can move what
-    /// the finished request returned back into the process-wide pool.
-    free_rx: Option<Arc<Mutex<Receiver<AlignedBuf>>>>,
     reader: Option<std::thread::JoinHandle<()>>,
     converters: Vec<std::thread::JoinHandle<()>>,
     /// The next layer that has not been queued yet (layers are queued in order).
     next_queue: usize,
     read_ns: Arc<AtomicU64>,
-    /// Expert-record buffers reused by later requests (one request's stream owns
-    /// `depth + consumers + converters` of them).
-    pool: Arc<Mutex<Vec<AlignedBuf>>>,
-    /// Buffers this stream asks the pool for, and the most it returns.
-    cap: usize,
 }
 
 impl Stream {
-    fn start(
-        reader: Arc<dyn ExpertReader>,
-        depth: usize,
-        consumers: usize,
-        pool: Arc<Mutex<Vec<AlignedBuf>>>,
-    ) -> Self {
+    fn start(reader: Arc<dyn ExpertReader>, depth: usize, consumers: usize) -> Self {
         let depth = depth.max(1);
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (full_tx, full_rx): (SyncSender<Item>, Receiver<Item>) = mpsc::sync_channel(depth);
@@ -520,19 +507,13 @@ impl Stream {
         } else {
             0
         };
-        let cap = depth + consumers + conv;
-        // Reuse the previous request's buffers when the pool has them.
-        let mut have: Vec<AlignedBuf> = {
-            let mut p = lock(&pool);
-            let at = p.len().saturating_sub(cap);
-            p.split_off(at)
-        };
-        for _ in 0..cap {
-            let buf = have.pop().unwrap_or_else(|| reader.new_buffer());
-            free_tx.send(buf).ok();
+        // One request's buffers: they are large (an AutoRound record is ~9.4 MB), so
+        // they are allocated per request and dropped with the stream rather than kept
+        // resident between requests (a pool of `depth + consumers + converters` of
+        // them cost ~100 MB idle for no measurable wall win).
+        for _ in 0..depth + consumers + conv {
+            free_tx.send(reader.new_buffer()).ok();
         }
-        let free_rx = Arc::new(Mutex::new(free_rx));
-        let free_for_reader = Arc::clone(&free_rx);
         let read_ns = Arc::new(AtomicU64::new(0));
         let ns = read_ns.clone();
         // Raw items go to the converters when the reader has CPU work to finish.
@@ -545,9 +526,7 @@ impl Stream {
                 let mut seq = 0u64;
                 for cmd in cmd_rx {
                     for e in cmd.experts {
-                        let Ok(mut buf) = lock(&free_for_reader).recv() else {
-                            return;
-                        };
+                        let Ok(mut buf) = free_rx.recv() else { return };
                         let t = Instant::now();
                         let r = rd.read(cmd.layer, e, &mut buf);
                         ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -613,13 +592,10 @@ impl Stream {
             cmd_tx: Some(cmd_tx),
             full_rx: Some(Mutex::new(full_rx)),
             free_tx: Some(free_tx),
-            free_rx: Some(free_rx),
             reader: Some(handle),
             converters,
             next_queue: 0,
             read_ns,
-            pool,
-            cap,
         }
     }
 
@@ -635,32 +611,14 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         // Unblock the reader wherever it waits (queue full / no free buffer / no command).
-        drop(self.cmd_tx.take());
-        drop(self.free_tx.take());
-        // Buffers the finished request returned to the free list are reused by the
-        // next request; whatever is still in flight is dropped with the threads.
-        let mut reuse: Vec<AlignedBuf> = Vec::new();
-        if let Some(rx) = &self.free_rx {
-            let rx = lock(rx);
-            while let Ok(b) = rx.try_recv() {
-                reuse.push(b);
-            }
-        }
         drop(self.full_rx.take());
+        drop(self.free_tx.take());
+        drop(self.cmd_tx.take());
         if let Some(h) = self.reader.take() {
             let _ = h.join();
         }
         for h in self.converters.drain(..) {
             let _ = h.join();
-        }
-        if !reuse.is_empty() {
-            let mut pool = lock(&self.pool);
-            for b in reuse {
-                if pool.len() >= self.cap {
-                    break;
-                }
-                pool.push(b);
-            }
         }
     }
 }
@@ -679,9 +637,6 @@ pub struct PackEngine {
     dense: Box<dyn Dense>,
     workers: Mutex<Vec<Box<dyn ExpertWorker>>>,
     stream: Mutex<Option<Stream>>,
-    /// Expert-record buffers the next request's stream reuses (the stream's threads and
-    /// queues are per request, its ~5-10 MiB buffers are not).
-    buffers: Arc<Mutex<Vec<AlignedBuf>>>,
     depth: usize,
     speculate: bool,
     keep_bytes: usize,
@@ -718,7 +673,6 @@ impl PackEngine {
             dense,
             workers: Mutex::new(workers),
             stream: Mutex::new(None),
-            buffers: Arc::new(Mutex::new(Vec::new())),
             depth,
             speculate,
             keep_bytes: crate::util::mem::clef_keep_scratch_mib() * 1024 * 1024,
@@ -735,12 +689,7 @@ impl PackEngine {
     fn ensure_stream<'a>(&self, g: &'a mut Option<Stream>) -> &'a mut Stream {
         g.get_or_insert_with(|| {
             let consumers = lock(&self.workers).len();
-            Stream::start(
-                self.reader.clone(),
-                self.depth,
-                consumers,
-                Arc::clone(&self.buffers),
-            )
+            Stream::start(self.reader.clone(), self.depth, consumers)
         })
     }
 
