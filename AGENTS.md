@@ -2664,6 +2664,22 @@ resident variant either), and `int16_exact` is one-shot in both libraries. Start
 full per-family list; the C-vs-Rust gates are the `crates/rocket-npu/src/bin/*_selftest`
 binaries and `tools/c-oracle/parity.py`.
 
+### Refactor close (2026-11-30)
+
+The A1/A2/A3/B1/B2 sequence is merged to `main`: the root package owns the extension
+(`src/rocket/`), the workspace is `rocket-inference` + `rocket-npu`, the driver is
+primitives only (the SAM/SigLIP model encoders and `encoders_selftest` are gone;
+`ops/encoder.rs` stays as the generic pre-norm block), and the driver's block-plan
+vocabulary is `Adapter`/`output_scale` (formerly `Ple`/`layer_scalar`). Host gates:
+app 394 tests without `npu` / 412 with it, driver 277, clippy `-D warnings` clean on
+both targets, aarch64 release builds. Board identity after the move and the renames:
+qwen3, emb2 text, emb2 vision and Clef outputs are `cmp`-identical to their
+pre-refactor binaries (`e6cd71f9…`, `400eba37…`, `dd8b7b81…`, `be2e77a2…`). The
+throwaway board test directories created for these phases under `/root/rocket-*` and
+the two qwen3/emb2 model copies under `/root/models` were removed; the pre-existing
+`/root/models/d3-lite`, `/mnt/nvme/models/*` and the live services were left untouched
+(not redeployed).
+
 ## NPU offload (`--npu`, aarch64)
 
 - The extension lives in the app crate (`src/rocket`, `rocket_inference::rocket`;
