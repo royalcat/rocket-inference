@@ -167,7 +167,7 @@ partials, the host applies `a_scale * w_scale` and sums in f32.
   Scores/softmax/AV stay on the CPU in this phase: a blocked GQA implementation
   (`attn.rs`, one `gemm` call per head and 128-row query block, working set
   `threads x 128 x keys x 4 B`, no `[S,S]` matrix). Moving them to the NPU
-  (`rocket_npu::attn` / `burn_rocket::attention_causal_block`) is a follow-up. The router,
+  (`rocket_npu::attn` / `rocket_inference::rocket::attention_causal_block`) is a follow-up. The router,
   norms, RoPE, embeddings, final norm and the joint head are CPU in every placement.
 - **Failures**: a read error or a worker error aborts the request (HTTP 500) and the next
   request starts afresh; an NPU device error becomes the typed `OpFailure` panic payload the

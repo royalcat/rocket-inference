@@ -1,43 +1,53 @@
-# AGENTS.md — burn-rocket
+# AGENTS.md — rocket-inference
 
-**Layout (inverted again on 2026-11-17, `git mv` only, no functional changes)**: the
-repo root is the `rocket-inference` package (the app: one binary, six model families —
-`qwen3` Qwen3-Embedding-0.6B, `intent` Qwen3.5-0.8B, `embeddinggemma` EmbeddingGemma 2,
-`gemma4` Gemma 4 E2B-it, `decision` vllm-sr d3 and `clef` Clef-Omni) and the Cargo
-workspace root, with `crates/burn-rocket` (the `RocketOps` Burn backend extension:
-projections and attention on the mainline `rocket` driver; former root package) and
-`crates/rocket-npu` (the pure-Rust driver) as members. No C toolchain, CMake, kernel
-headers, or vendor archive are involved. Path map from before the move (older dated
-notes and the experiment logs still use the old paths and commands as they were run):
-`examples/rocket-inference/X` -> `X`, root `src/`, `examples/probe.rs`, library
-`README.md` -> `crates/burn-rocket/...`, `tools/c-oracle` ->
-`crates/rocket-npu/tools/c-oracle`. `[profile.release]` lives in the root `Cargo.toml`
-(the workspace root). `cargo build` at the root builds `rocket-inference` with its
-default `cpu` feature (CubeCL LLVM); cross-builds pass `--no-default-features`. Read
-`README.md` (short human summary), the "App reference" section at the end of this file,
-`crates/burn-rocket/AGENTS.md` (library) and `crates/rocket-npu/AGENTS.md` (driver) first; measurements
-live in `docs/experiments/experiment-log.md` (Qwen3 + intent) and `docs/experiments/experiment-log-gemma.md`
-(Gemma); d3's are in `docs/experiments/decision-d3.md` (dev host + board) and
-`tools/decision.md` (parity).
+**Layout (updated 2026-11-30, A2)**: the repo root is the `rocket-inference` package —
+the app (one binary, six model families — `qwen3` Qwen3-Embedding-0.6B, `intent`
+Qwen3.5-0.8B, `embeddinggemma` EmbeddingGemma 2, `gemma4` Gemma 4 E2B-it, `decision`
+vllm-sr d3 and `clef` Clef-Omni) **and** the NPU Burn extension (`src/rocket/`: the
+`RocketOps` backend extension, projections and attention on the mainline `rocket`
+driver) — and the Cargo workspace root, with `crates/rocket-npu` (the pure-Rust
+driver) as its one member. No C toolchain, CMake, kernel headers, or vendor archive
+are involved. Path map from before the moves (older dated notes and the experiment
+logs still use the old paths and commands as they were run):
+
+- before 2026-11-30 (A2, `git mv` only): `crates/burn-rocket` -> `src/rocket/`,
+  `crates/burn-rocket/src/{ext,masks,host}.rs` -> `src/rocket/{ext,masks,host}.rs`,
+  `crates/burn-rocket/examples/probe.rs` -> `examples/probe.rs`,
+  `crates/burn-rocket/src/bin/plan_selftest.rs` -> `src/bin/plan_selftest.rs`, and the
+  API `burn_rocket::` -> `rocket_inference::rocket::` (internally `crate::rocket`);
+- before 2026-11-17: `examples/rocket-inference/X` -> `X`, root `src/`,
+  `examples/probe.rs`, library `README.md` -> `crates/burn-rocket/...`, `tools/c-oracle`
+  -> `crates/rocket-npu/tools/c-oracle`.
+
+`[profile.release]` lives in the root `Cargo.toml` (the workspace root). `cargo build`
+at the root builds `rocket-inference` with its default `cpu` feature (CubeCL LLVM);
+cross-builds pass `--no-default-features`. Read `README.md` (short human summary), the
+"App reference" section at the end of this file, the "In-crate NPU extension
+(`src/rocket`)" section below and `crates/rocket-npu/AGENTS.md` (driver) first;
+measurements live in `docs/experiments/experiment-log.md` (Qwen3 + intent) and
+`docs/experiments/experiment-log-gemma.md` (Gemma); d3's are in
+`docs/experiments/decision-d3.md` (dev host + board) and `tools/decision.md` (parity).
 The root `README.md` is a short human-facing overview (models, quick start, headline numbers);
 the detailed reference it used to carry is the "App reference" section at the end of this file.
 The headline speeds in the README mirror the experiment logs — keep both in sync when measurements change.
-Documentation rule (2026-11-17, see `docs/AGENTS.md`): `docs/recipes/` is short and human, details live in `docs/experiments/`; the three `README.md` files (root, `crates/burn-rocket`,
+Documentation rule (2026-11-17, see `docs/AGENTS.md`): `docs/recipes/` is short and human, details live in `docs/experiments/`; the two `README.md` files (root,
 `crates/rocket-npu`) are short and written for humans; flags, env knobs, measurements and design
-notes belong in the aligned `AGENTS.md` (root, `crates/burn-rocket/AGENTS.md`,
+notes belong in the aligned `AGENTS.md` (root,
 `crates/rocket-npu/AGENTS.md`) or in `docs/`. Do not grow the READMEs back into reference walls.
 
 History: the repo was first inverted on 2026-10-06 (commits `8c7eabb` structure +
 `cb2f872` docs): the former root package `embeddings-fast` moved to
 `examples/rocket-inference/` (renamed from `examples/qwen3-embeddings/` when it gained the
 Qwen3.5 intent-model server) and `crates/burn-rocket` became the root package. The
-2026-11-17 move above reversed that: the app is the root again and the library is back in
-`crates/burn-rocket`. The notes below that cite the 2026-10-06 layout predate it.
-The inversion is verified on the dev host: `cargo check -p burn-rocket` (default `npu`,
-plus `--no-default-features` and `flex`) and `-p rocket-inference` (default `cpu` and
-`--no-default-features`), aarch64
-cross-builds of the example (`--features npu`) and of `--example probe`, plus a tokenize +
-q8 embed smoke run. The git remotes changed on 2026-10-07: `origin` is GitHub
+2026-11-17 move reversed that: the app became the root again. The 2026-11-30 A2 move
+folded the extension crate back into the app (`src/rocket/`), so the workspace is
+`rocket-inference` + `rocket-npu`. The notes below that cite the 2026-10-06 or
+2026-11-17 layout predate those moves.
+The moves are verified on the dev host: `cargo check -p rocket-inference --features npu`
+(the extension on any host, no linking), `cargo check -p rocket-inference` (the default
+`cpu` build) and `--no-default-features`, aarch64 cross-builds of the app
+(`--features npu`) and of `--example probe`, plus a tokenize + q8 embed smoke run. The
+git remotes changed on 2026-10-07: `origin` is GitHub
 `royalcat/rocket-inference.git` (renamed from `royalcat/burn-rocket.git` on
 2026-11-27) and is the push target; the old Gitea remote is kept as
 `self-hosted` (`git.kmsign.org/royalcat/embeddings-fast.git`, stale). `main`
@@ -123,7 +133,8 @@ per-milestone write-up is in "Port status" below (M0-M12, including M5c tiled ML
 cube-resident FFN/MLP, M12 resident bf16 and `ROCKET_CONV_BATCH`); the app measurements
 are in `docs/experiments/experiment-log.md` §19-§21. Start from
 `crates/rocket-npu/src/lib.rs` ("Surface covered and deliberately missing") and
-`crates/burn-rocket/AGENTS.md` ("Missing surface") rather than re-deriving the surface.
+"Missing surface" in the "In-crate NPU extension (`src/rocket`)" section below rather
+than re-deriving the surface.
 
 - **Reference + gate**: the C source is pinned at commit `88cae6d` (2026-10-29; the
   RK3588 port itself was validated against `b43a9ae` and the later 2026-11-02 round
@@ -249,9 +260,10 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
 
 ## Status (2026-10-06, extended 2026-10-07/08)
 
-- **Library**: `burn-rocket` exposes the NPU as a Burn backend extension
-  (`#[backend_extension(Flex)]`, `src/ext.rs`); ordinary `Tensor`s in/out via
-  `burn_rocket::{init, pack, pack2, pack3, matmul, attention, stats}`. The NPU side is
+- **Extension**: the in-crate module (`src/rocket/`, `rocket_inference::rocket`)
+  exposes the NPU as a Burn backend extension
+  (`#[backend_extension(Flex)]`, `src/rocket/ext.rs`); ordinary `Tensor`s in/out via
+  `rocket_inference::rocket::{init, pack, pack2, pack3, matmul, attention, stats}`. The NPU side is
   `crates/rocket-npu` (device/uAPI, regcmd, planner, cube layout, resident matmul,
   flash attention): planner and fp16 regcmd output are byte-identical to the C library
   on 132/132 planner shapes and every emitted program checked, and board numerics are
@@ -379,7 +391,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   `attention_window_block` op + `masks::build_window_mask_block`; 2.6k full-vs-
   chunked cosine 0.9999997, 7.7k chunk 1024-vs-2048 0.9999999, 7.7k vs HF
   0.99967; memory 1068 MiB anon at 7.7k where the full path OOM-kills in 3 GB.
-  (4) *Fused CPU glue* (`src/host.rs`, `burn_rocket::{gelu_mul, rms_norm,
+  (4) *Fused CPU glue* (`src/rocket/host.rs`, `rocket_inference::rocket::{gelu_mul, rms_norm,
   rms_norm_noscale, rope_apply}`): single rayon passes instead of flex's serial
   scalar chains; q8 CPU glue on-vs-off cosine 1.0 (max|d| 1.4e-7), `--npu` glue
   on/off equivalent vs HF; `ROCKET_GLUE=0/1` is the A/B switch.
@@ -442,7 +454,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   `GenRoot::unload_towers` / `DecisionModel::unload_idle_vision` /
   `ClefModel::unload_idle_towers`, then `trim_after_request`. The emb2 vision
   half's resident NPU weights are really released: new
-  `burn_rocket::release_weight(WeightId)` (the id is invalid afterwards; call it
+  `rocket_inference::rocket::release_weight(WeightId)` (the id is invalid afterwards; call it
   only after the owner was dropped) plus
   `gemma::layers::release_module_npu_weights` (walks the module's `ParamId`s and
   removes the `NPU_WEIGHTS` registry entries) and
@@ -462,7 +474,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   matmul scratch cache keys **M capacity classes** (`M_CLASSES`, ≤25 % padding) with
   per-call live plans (no padded compute), lazy `out_all`/`wt_all`, a byte budget
   (`ROCKET_SCRATCH_MB`, default 1024, 0 = unlimited) and per-request trimming
-  (`burn_rocket::trim_scratch`, called from `trim_after_request`; `ROCKET_TRIM=0`
+  (`rocket_inference::rocket::trim_scratch`, called from `trim_after_request`; `ROCKET_TRIM=0`
   disables). Attention scratch keeps two shape classes per geometry with the same
   request-generation trim. `ROCKET_M_BUCKET=0` disables capacity classes.
   `ROCKET_MEM_LOG=1` prints live weights / matmul BO+host / attention BO+host plus
@@ -479,8 +491,8 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   (oldest-first eviction, the just-used set included when it does not fit),
   `attn::Attention::clear_scratch` (host matrices, `qk`/`av`/tiled caches, group
   buffers, batch contexts; keeps the fds), `FaState::clear_host` (q/k/v/out and all
-  five mask caches plus the shape keys), `burn_rocket::trim_scratch_to(bytes)`, and
-  `burn_rocket::clear_scratch` now covers attention too. The `npu scratch` line
+  five mask caches plus the shape keys), `rocket_inference::rocket::trim_scratch_to(bytes)`, and
+  `rocket_inference::rocket::clear_scratch` now covers attention too. The `npu scratch` line
   carries `rss_anon_mib`/`rss_file_mib`/`rss_shmem_mib`; the DRM BOs read 0 in
   `RssShmem` on this kernel, so the line's own `weights/matmul/attn` fields are the
   shmem measure. Board (GGUF Q8_0, `--device npu --defer-towers`, live service
@@ -622,7 +634,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   **npu whenever the NPU path is active** (`--npu` on that build, including
   `serve`'s default-on offload) and `fused` otherwise — `--vision-attn fused`
   is the explicit CPU fallback, `blocked` the parity reference.
-  `VisionAttention::forward`'s NPU arm is `burn_rocket::attention_window` on
+  `VisionAttention::forward`'s NPU arm is `rocket_inference::rocket::attention_window` on
   `[1, patches, H*D]` (scale 1.0, `window = -1`, whole sequence, no chunking —
   S1 measured full as fastest) -> `[1, patches, H*D]` for the packed `o_proj`;
   the fused/blocked arms are unchanged. Independent of `--npu-attn` (that stays
@@ -693,7 +705,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   a Q8_0 GGUF's 32-value blocks are layout-identical to the driver's resident W8A8
   group-wise weight at `group = 32`, so the app could feed `I8Context` with no
   requantization and a resident weight 1.88x smaller than fp16. The probe
-  (`crates/rocket-npu/src/bin/q8_bench.rs`, both arms timed like `src/ext.rs` with
+  (`crates/rocket-npu/src/bin/q8_bench.rs`, both arms timed like `src/rocket/ext.rs` with
   the activation conversion included, one Q8_0-stored weight per shape, f64
   reference) says it is **1.6-2.2x** slower at 82x1024x1024 and **3.6-7.0x** slower
   at the 2777-token q|k|v|o / gate|up / down shapes, with 2-11x the CPU — while
@@ -873,7 +885,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   build print identical cosines, max_abs, footprints and chain verdicts on
   1024x1024 dk 64 tile 256 (0.99999995 ref / 0.99999993 tiled / 0.99999991 between
   arms, 64.4+55.0 -> 10.8+7.3 MiB); only wall moves (+-20 % board noise).
-  **P2a causal block attention** (2026-10-25): `burn_rocket::attention_causal_block` and
+  **P2a causal block attention** (2026-10-25): `rocket_inference::rocket::attention_causal_block` and
   `attention_causal_block_window` (`MaskMode::CausalBlock`) plus
   `masks::build_causal_mask_block` / `build_causal_window_mask_block`. A query chunk at
   absolute `q_start` sees key `kv_start + j` iff `kv_start + j <= q_start + i` (and
@@ -1385,7 +1397,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   `attn_selftest` grew `--host-sm 0|1`, `--sm-ab` and the `--io flash|mha` raw-file
   mode; the chain A/B and the `mha_self` fan-out stay
   bit-identical under `--host-sm 0` (0 differing of 131,584 / 5,248). The knob is
-  **global**: it also reaches `burn_rocket`'s attention ops (they call
+  **global**: it also reaches the extension's attention ops (they call
   `Attention::flash`), i.e. every app NPU attention path, so it is a comparison switch
   and must not leak into a deployment environment by accident (unset = the host pass,
   the shipped behaviour, which is unchanged).
@@ -1678,8 +1690,8 @@ no CPU copies. Default (`--npu-dtype fp16`) is unchanged. `--int8-group` is reje
   `QatAdapter` packs each projection while the store applies it (`npu_pack`,
   `gen_loader::set_qat_npu`), params are pre-stubbed to `[1,1]`, so there is no float copy
   and no 7-12 GiB load transient; `register_qat_npu` binds the packed ids to `ParamId`s.
-  `burn_rocket::pack_qat(codes, w_scale, n, k, in_scale, out_scale)` + `WeightId::is_qat`;
-  `matmul_qat` (src/ext.rs) quantizes with the static scale (ties-to-even, clamp
+  `rocket_inference::rocket::pack_qat(codes, w_scale, n, k, in_scale, out_scale)` + `WeightId::is_qat`;
+  `matmul_qat` (src/rocket/ext.rs) quantizes with the static scale (ties-to-even, clamp
   [-128,127] = the SRQ grid), runs `I8Context::matmul`, then `acc * in_scale * w_scale[n]`
   and the output-grid rounding in one rayon pass; `layers::lin` skips its SRQ passes for
   these weights. KV-shared layers' k/v are not packed. Debug hooks: `ROCKET_QAT_CHECK=1`
@@ -1707,7 +1719,8 @@ no CPU copies. Default (`--npu-dtype fp16`) is unchanged. `--int8-group` is reje
   the first token was `<eos>`. It now does `swap_dims(1, 2)` first. The fp16 NPU path was
   affected too.
 - **Known issue (not mine)**: `--device cpu` on an aarch64 `npu` build panics in prefill
-  (`burn_rocket::init() has not been called` from `causal_attention`): prefill mode routes
+  (`rocket::init() has not been called` from `causal_attention`; the module is
+  `rocket_inference::rocket`): prefill mode routes
   attention to the NPU regardless of placement.
 - **Decode round (2026-11-13, same section)**: board cores 4-7, live containers stopped,
   E4B, short prompt. Where a token goes (before): forward 1417-1520 ms (94% of it inside
@@ -2059,17 +2072,15 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 
 | path | contents |
 |---|---|
-| `crates/burn-rocket/src/lib.rs` | compatibility wrappers (`RocketCtx`/`RocketWeight`/`RocketFaCtx`), driver/counter helpers, `Error`/`OpFailure` |
+| `src/lib.rs` | the library target: `pub fn run()` (the CLI entry `src/main.rs` calls), the module tree and `pub mod rocket` under the `npu` feature; the model-family modules are private |
+| `src/rocket/` | **the in-crate NPU extension** (feature `npu`; formerly `crates/burn-rocket`): `ext.rs` (the `RocketOps` Burn backend extension, the global NPU engine (`init`, `WeightId`, `stats`), the Tensor-level helpers `pack`/`matmul`/`attention`, `attention_window`/`_block`, `attention_causal_window`, `attention_causal_block`/`_window`, the three plan-op pairs and the scratch/memory APIs), `masks.rs` (host-built additive attention masks: causal, bidirectional band, causal sliding window, query-chunk band, query-chunk causal and causal-window, with unit tests) and `host.rs` (thin delegation to the driver's fused host kernels, `rocket_npu::plan::host`; the math and its tests live in `crates/rocket-npu/src/plan/host.rs`) |
 | `crates/rocket-npu/` | **the pure-Rust driver**: `device/` (uAPI, BO, submit, fence, sysfs, affinity), `regcmd/` (desc + the fp16/int8/int4/bf16/tf32 emitters, `activation` (the LUT flying-mode program), `pool` (the PPU pooling program + `ppu_recip_kernel_fp16`) and `conv` (`gen_conv2d_fp16`/`gen_conv2d_dw_fp16`: the direct/depthwise conv program with the fused-activation epilogue and the CNA deconvolution fields; `gen_conv2d_int8`/`gen_conv2d_dw_int8`: the int8 direct program, its `+1` CBUF bank slack and int32 writer, and the depthwise int8-out requant with the BS-ALU bias)), `matmul/` (plan — including `Plan::canonical_geom`, the M-independent pin the resident bf16 weight uses —, layout, bos, run, context + the int8/int4/tf32 one-shots, the resident int4 `I4Context`, the native bf16 stream (`bf16.rs`) *and* its resident-weight extension (`Bf16Context`/`Bf16Weight`/`resident_plan`); `Plan::pinned` is the `mm_plan_init_pin` port the fused FFN/MLP need, and `run`'s `alloc_cube`/`compute_kacc_cube`/`compute_kacc_from`/`compute_cpu_from` + `layout::scatter_bias_cube` are the cross-op cube path those entries drive), `attn/` (flash attention + the fast host softmax), `ops/` (the activation/elementwise family: LUT builders, refs, the DPU LUT model, the EW conv-main ops; `reduce` (PPU global pools + feature reduce + cumsum), `softmax`, `norm` (the per-row scale, RMSNorm, LayerNorm, `square_prescale_k`), `normvision` (BatchNorm/GroupNorm/InstanceNorm/L2), `ffn` (geglu, the block, the cube-resident fused pair, the encoder MLP), `encoder` (the pre-norm block), `conv` (the fp16 CNA conv: planner, host cube scatter, OC/spatial/channel tiling, `ConvContext`, the deconvolution route, the reference; plus the int8 half: the int32-raw direct conv with its tiler and multicore `ConvInt8Pool`, the int8-out depthwise requant with its host model, the int8 cube index math) and `conv_transpose` (both routes + the scatter-add reference), `pool` (the PPU MaxPool/AveragePool family with the int8/uint8 route, the plan classes and the references), `resize` (nearest/bilinear upsample as a depthwise transposed conv, the kernel builder and the half-pixel references), `sam` and `siglip` (the two model encoders: the `*_extract.py` blob loaders, the device-free host references, the one-shot entries and the resident prepacked contexts, plus their geometry/weight structs and the `f16_from_f64` exact narrow shared with the reference paths)), `hw`, `knobs`, `error`; `src/bin/` has the parity dump, the dtype/attention/activation/reduce/norm-FFN board self-tests (`activation_selftest`: `--kind`, `--n`, `--shape M K N`, `--all`, `--ew`, `--dump-lut`, `--dump-gen`, `--write-in`/`--run-in`/`--model-in`/`--cross`/`--ew-in` for the C A/B; `reduce_selftest`: `--pool`, `--feature`, `--cumsum`, `--softmax`, `--shape C H W`, `--reps`, and the `--io` raw-file exchange for the C A/B; `ops_selftest`: `--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, `--norm-shape M H`/`--vision-shape N C P`/`--ffn-shape M H I`/`--encoder-shape T D H DFF`, `--reps`, and its own `--io` exchange; `conv_selftest`: `--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`, the per-family shape flags, `--reps` and its `--io`; `encoders_selftest`: `--write-blob DIR`, `sam`/`siglip` with `--ref`/`--npu`/`--ctx N`/`--reps R`/`--out`/`--hidden`/`--ref-in`/`--ref-out`, and the `--io` mode for the M9 A/B) |
-| `crates/burn-rocket/src/ext.rs` | the `RocketOps` Burn backend extension, the global NPU engine (`init`, `WeightId`, `burn_rocket::stats`) and the `Tensor`-level helpers (`pack`/`matmul`/`attention`, `attention_window`/`_block`, `attention_causal_window`, `attention_causal_block`/`_window`) |
-| `crates/burn-rocket/src/masks.rs` | host-built additive attention masks (causal, bidirectional band, causal sliding window, query-chunk band, query-chunk causal and causal-window) with unit tests |
-| `crates/burn-rocket/src/host.rs` | thin delegation to the driver's fused host kernels (`rocket_npu::plan::host`); the math and its tests live in `crates/rocket-npu/src/plan/host.rs` |
 | `crates/rocket-npu/src/plan/` | the driver-owned block plan and its host glue: `block` (`BlockPlan`/`DenseSpec` — one pre-norm decoder block with its attention schedule (`chunk_plan`) and the `Backend` trait for the matmul + attention primitives; the Burn plan ops and Clef's engine are backends of it), `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer, with unit tests) and `exec` (their chunked values-level forms over plain `&[f32]` slices, the rayon `CHUNK = 8192` fan-outs a plan replay uses) |
 | `crates/rocket-npu/tools/c-oracle/` | host-side C oracle (planner + regcmd dump for every matmul dtype, the PPU pool program and the average reciprocal, the conv plan/direct/dw/act programs and the int8 direct/depthwise programs), the `parity.py` dtype+pool+conv+int8conv parity harness, the board A/B benches used to validate the port (`ab_board.c` + `ab_compare.py` for the reduce/softmax, norm/vision/FFN/encoder, conv/transpose, int8-conv/pool/resize and – M9 – `sam|sam_ref|siglip|siglip_ref` raw-file A/B), and `build.sh` for the oracle itself |
 | `crates/rocket-npu/src/bin/` | `regcmd_dump` (planner/emitter parity, including `recip`/`emit-pool`, `conv`/`emit-conv`/`emit-conv-act` and `emit-conv-int8`/`emit-conv-dw-int8`), `selftest` (fp16 matmul), `attn_selftest` (attention: the chained A/B by default, `--oneshot` for the stateless entries vs the f64 ref, `--mha` for the encoder pair, `--host-sm 0|1` for the softmax placement, `--sm-ab` for the host-vs-on-NPU arm report, `--rowmajor-ab` for the row-handoff-vs-cube bit-identity gate, `--sat` for the planted score-saturation refusal, and an `--io flash|mha` raw-file mode for the C A/B), `int8_selftest` (`--dense`/`--prepacked-dense`/`--gw-one-shot`/`--prepacked-gw`), `int4_selftest` (`--dense`/`--prepacked`/`--gw-one-shot G`/`--prepacked-gw G`, plus `--kt-cap`), `int16_selftest`, `bf16_selftest` (the streaming engine vs the resident-weight extension and an f64 reference over an `M = 4/64/256/512` ladder, `--stream`/`--canon`/`--resident`/`--f16`/`--no-ref`/`--threads`/`--reps`, plus `[M K N]` for one shape), `tf32_selftest` (no args = the built-in shape list, vs a tf32-rounded f64 reference), `activation_selftest`, `reduce_selftest` (`--pool`/`--feature`/`--cumsum`/`--softmax`/`--shape C H W`/`--reps`, plus the `--io` raw-file mode), `ops_selftest` (`--norm`/`--vision`/`--ffn`/`--encoder`/`--all`, per-family `--*-shape`, `--reps`, plus its own `--io` raw-file mode), `conv_selftest` (`--conv`/`--dw`/`--act`/`--conv1d`/`--transpose`/`--int8`/`--int8-mt`/`--int8-dw`/`--pool`/`--resize`/`--all`, `--shape`/`--dw-shape`/`--conv1d-shape`/`--transpose-shape`, `--reps`, plus its own `--io` raw-file mode covering `conv_int8`, `conv_dw_int8`, the three pools and the two upscales), `encoders_selftest` (`--write-blob DIR`, `sam`/`siglip` with `--ref`/`--npu`/`--ctx N`/`--reps`/`--out`/`--hidden`/`--ref-in`/`--ref-out`, plus the `--io` mode covering `sam_ref`/`sam_npu`/`sam_ctx`/`siglip_ref`/`siglip_npu`/`siglip_ctx`), `q8_bench` (Q8_0-native projection probe: resident f16 `Context` vs group-wise `I8Context` at qwen3's shapes, `--reps`/`--threads`/`--groups 32,128,512`/`--rows`/`--only`, log §20) |
-| `crates/burn-rocket/examples/probe.rs` | low-level driver probe (open device, pack, matmul, verify vs CPU) |
-| `Cargo.toml` | workspace root + package `rocket-inference`: features `cpu` (default), `npu` (aarch64-gated path dep on `crates/burn-rocket`), `gpu*`; `wgpu_probe` bin behind `gpu` |
-| `src/main.rs`, `src/cli.rs` | dispatch (`serve`/`embed`/`bench`/`gen`/`decide`/`tokenize`/`gemm`), shared flag parser, per-stage placement resolution, usage/help |
+| `examples/probe.rs` | low-level driver probe (open device, pack, matmul, verify vs CPU); `required-features = ["npu"]` |
+| `Cargo.toml` | workspace root + package `rocket-inference`: features `cpu` (default), `flex` (the backend-extension catalog), `npu` (implies `flex`; the extension in `src/rocket/`), `gpu*`; bins `plan_selftest`/`vision_attn_bench`/`causal_attn_bench`/`rope_bench` and the `probe` example behind `npu`, `wgpu_probe` behind `gpu` |
+| `src/main.rs`, `src/cli.rs` | `src/main.rs` is the thin wrapper over `rocket_inference::run()`; `src/cli.rs` owns dispatch/usage (`serve`/`embed`/`bench`/`gen`/`decide`/`tokenize`/`gemm`), the shared flag parser and per-stage placement resolution |
 | `src/family.rs` | the six families, checkpoint detection (`config.json` `model_type`, a d3 package's `decision_config.json`, a GGUF arch) and the per-family stage-support predicates |
 | `src/commands/` | the family-agnostic commands (`embed`, `bench`, `gen`, `decide`, `tokenize`, `gemm`) and the shared embedding input assembly (`embed_input`) |
 | `src/decision/` | vllm-sr d3 family: `request` (the `d3_server.py` contract), `format` (answer records), `load` (package + readout + model name), `model` (prepare/run/respond, media guards), `mrope`, `vision/` (the tower and the image/video splice) |
@@ -2083,7 +2094,7 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 | `src/bin/wgpu_probe.rs` | Vulkan/wgpu GPU probe (`gpu-*` features) |
 | `src/bin/vision_attn_bench.rs` | vision-tower attention/softmax microbenchmark (`fused-f16/bf16`, `npu`, `npu-chunk`, `matmul`, `attn-batch`, `softmax`; `npu` feature, log-gemma §18.4/§19/§20) |
 | `src/bin/causal_attn_bench.rs` | causal block attention probe (P2a): the chunked NPU path (`util/causal.rs` compiled from the same source) vs the dense masked op and `attn::flash_attn_ref`, `--window`/`--ref`/`--reps` (`npu` feature) |
-| `src/bin/rope_bench.rs` | RoPE probe (P2c): `burn_rocket::rope_apply` (fused host kernel) vs `RopeCache::apply` (composite) vs an `ops::activation::ew_mul`/`ew_add` composition on the NPU, at qwen3's q/k shapes, `--tokens`/`--dtypes`/`--layers`/`--reps`/`--skip-npu` (`npu` feature, log §21) |
+| `src/bin/rope_bench.rs` | RoPE probe (P2c): `rocket_inference::rocket::rope_apply` (fused host kernel) vs `RopeCache::apply` (composite) vs an `ops::activation::ew_mul`/`ew_add` composition on the NPU, at qwen3's q/k shapes, `--tokens`/`--dtypes`/`--layers`/`--reps`/`--skip-npu` (`npu` feature, log §21) |
 | `data/` | bench/embedding/media fixtures (`bench_text.txt`, `cat.jpeg`, audio/video samples) |
 | `docs/experiments/experiment-log.md` | Qwen3-Embedding + intent measurements: §1-8 dev-host, §9 board A/B, §10 NPU, §11 extension-ops refactor + CPU-loading fix, §12 serving robustness, §13 Vulkan, §14 intent model, §15-18 bf16/maintenance + production A/B, §19 tiled attention (M5b), §20 Q8_0-native int8 (P2b), §21 RoPE on the NPU (P2c) |
 | `docs/experiments/experiment-log-gemma.md` | EmbeddingGemma 2 + Gemma 4 measurements (multimodal parity, Q8/NPU, QAT mobile, NPU prefill) |
@@ -2160,7 +2171,8 @@ NPU prefill (log §11): `--npu` packs the used text projections into resident
 fp16 NPU weights and runs prefill matmuls + `attention_causal_window` on the
 NPU, while decode keeps the CPU f32 copies (`layers::set_prefill_mode` wraps
 only `GenRoot::prefill`; NPU matmuls pad M to 256). Mask builders live in
-`burn-rocket/src/masks.rs` with host unit tests (`cargo test -p burn-rocket`).
+`src/rocket/masks.rs` with host unit tests (`cargo test -p rocket-inference
+--no-default-features --features npu`).
 Board measurement pending an idle board: the model is deployed at
 `/root/models/gemma-4-E2B-it/` and the merged aarch64 npu binary at
 `/root/rocket-inference/` (the old `/root/rocket-inference-gemma/` artifact is
@@ -2171,8 +2183,8 @@ video input.
 
 NPU round (2026-10-07, log §9): the `npu` feature packs all 218 text projections
 into resident fp16 NPU weights (0.25 GiB; registered by `ParamId`, `lin()`
-routes them to `burn_rocket::matmul`) and runs attention on the NPU through the
-new `burn_rocket::attention_window` band-mask op. `--npu` combines with
+routes them to `rocket_inference::rocket::matmul`) and runs attention on the NPU through the
+new `rocket_inference::rocket::attention_window` band-mask op. `--npu` combines with
 `--quant q8` (validated deployment config). Board (4 A76 threads, 2587-token
 text, busy board): q8 CPU 34.5 s / 94 s user CPU -> q8+npu 21.4 s / 63 s
 (1.61x faster, 33 % less CPU); numerics vs HF f32 0.9996-0.9999 (text/image/
@@ -2266,10 +2278,12 @@ The binary is self-contained (the driver is statically linked Rust); the model l
 `/root/models/qwen3-embedding-0.6b/` on the board. On the board run from
 `/root/rocket-inference` (the bench uses the relative `data/bench_text.txt`).
 
-Library-only builds: `cargo check -p burn-rocket` (the `npu` feature is the default)
-compiles the extension on any host (no linking); `cargo build --release -p burn-rocket
---target aarch64-unknown-linux-gnu` builds the library, and `--example probe` adds the
-driver probe. `--no-default-features` gives the no-Burn crate (helpers and masks only).
+Extension-only builds: `cargo check -p rocket-inference --features npu` compiles the
+extension on any host (no linking); `cargo build --release -p rocket-inference
+--target aarch64-unknown-linux-gnu --no-default-features --features npu --example probe`
+adds the low-level driver probe, and `--bin plan_selftest` the device gate.
+`--no-default-features` drops the CubeCL CPU backend and the extension (Burn on flex
+is still linked); it is the portable CPU build.
 
 Container image: one Dockerfile serves both architectures, chosen by the build
 platform — `docker build -f Dockerfile .` (context = repo
@@ -2291,7 +2305,7 @@ without pushing. The image CMD is the unified server, identical on both architec
 
 The `bench` summary prints `stages: attention/mlp/norms` and, with `--npu`, an
 `npu breakdown: calls/convert/npu/flex+overhead` line — check these before profiling.
-The NPU counters live in `src/ext.rs` (`burn_rocket::stats`), the stage counters in the
+The NPU counters live in `src/rocket/ext.rs` (`rocket_inference::rocket::stats`), the stage counters in the
 example's `src/qwen3_embedding/model.rs` (`stage_stats`).
 
 ## Environment facts
@@ -2404,16 +2418,255 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   DRM-BO/cgroup caution, see "C-library parity port" above. The deployed service's
   flags need no change.
 
+## In-crate NPU extension (`src/rocket`, formerly `crates/burn-rocket`)
+
+Path note (2026-11-30, A2): the extension moved from the separate `burn-rocket` crate
+(`crates/burn-rocket`) into the app crate as `src/rocket/`. Dated bullets in this file
+and the experiment logs that name `crates/burn-rocket`, `burn_rocket::*` or
+`-p burn-rocket` describe the same code before the move; the current spellings are
+`src/rocket/`, `rocket_inference::rocket::*` (internally `crate::rocket`) and
+`cargo … -p rocket-inference --features npu`. The module is `pub` under the `npu`
+feature, so the test bins and `plan_selftest` drive the public API.
+
+### API surface
+
+- **Burn backend extension** (`#[backend_extension(Flex)]`, the `npu` feature): ordinary
+  `Tensor`s in and out, no FFI in model code. Call `rocket_inference::rocket::init` once
+  before any op:
+
+  ```rust,ignore
+  use rocket_inference::rocket;
+
+  rocket::init(5)?;                             // once, before any op
+
+  let qkv = rocket::pack3(wq, wk, wv);          // [N, K] f32 weights, pack-and-drop
+  let qkv_out = rocket::matmul(x, &qkv);        // [.., M, K] @ [N, K]^T -> [.., M, N]
+
+  let out = rocket::attention(
+      q, k, v, 16, 8, 128, scale, None, true,   // n_head, n_kv_heads, head_dim, scale, softcap, causal
+  );
+
+  // bidirectional band attention (encoders): |q - kv| <= window, window < 0 = no mask
+  // (a no-mask block may have n_k != n_q, which is how full layers are chunked)
+  let out = rocket::attention_window(q, k, v, 4, 2, 256, 1.0, None, 512);
+
+  // causal attention over a query chunk against its key prefix (decoders): the
+  // mask/score matrix is [n_q, n_kv], not the model's whole [n, n]
+  let out = rocket::attention_causal_block(
+      qc, kc, vc, 16, 8, 128, scale, None, q_start, kv_start,
+  );
+  // ... and with a sliding window (t - window < j <= t)
+  let out = rocket::attention_causal_block_window(
+      qc, kc, vc, 16, 8, 128, scale, None, 512, q_start, kv_start,
+  );
+  ```
+
+  `pack`/`pack2`/`pack3` consume f32/f16 weights and keep fp16 resident copies in NPU
+  memory (`WeightId` handles, valid until `rocket::release_weight`; the server uses that
+  to unload idle deferred towers, otherwise they live for the process lifetime), and
+  bf16 weights pack the same way via an exact bf16->f16 conversion. `release_weight` is
+  unsafe to call while any caller still holds the id (its BOs are freed). Fused packs
+  concatenate several weights that share one input along N, so one matmul produces all
+  their outputs (the app packs q|k|v and gate|up that way). Matmuls are chunked above
+  `ROCKET_MATMUL_CHUNK_M` rows (env, default 8192, `0` disables) to bound the per-call
+  input buffer; rows are independent, so chunking is bit-identical.
+
+  The per-shape scratch cache is bounded: `M` is keyed by capacity classes (≤25 %
+  padding, live rows planned per call so padded rows are never computed), the
+  streaming-weight and CPU-accumulation BOs are allocated lazily, and
+  `ROCKET_SCRATCH_MB` (default 1024, `0` = unlimited) caps the cache with
+  free-before-allocate LRU. A served request keeps its own shape set; the next
+  request's trim drops earlier sets (`rocket::trim_scratch`, run by the app after each
+  request; `ROCKET_TRIM=0` disables it). `ROCKET_M_BUCKET=0` restores exact-`M` slots,
+  and `ROCKET_MEM_LOG=1` prints the live split (weights / matmul BO+host / attention
+  BO+host).
+
+  Causal decoding attention has a chunked entry too: `attention_causal_block` (and
+  `attention_causal_block_window` for a sliding layer) takes `q_start`/`kv_start` as the
+  chunk's absolute positions, so one call covers a query chunk against just its key
+  prefix and the additive mask and score matrix stay `[n_q, n_kv]`. That is what lets
+  a causal model run 30k-token prompts without the dense `[n, n]` f16 mask (~1.8 GiB at
+  30k) — see the app's NPU causal path, which chunks at `ROCKET_CAUSAL_CHUNK`
+  (default 1024, `0` = dense).
+
+- **Low-level driver API** (`rocket_npu::Device`, `rocket_npu::matmul::Context`,
+  `rocket_npu::matmul::Weight`, `rocket_npu::attn::Attention` and its stateless
+  `flash_attn`/`flash_attn_mt`/`flash_attn_ref`/`mha_self`/`mha_self_ref` siblings,
+  the `rocket_npu::ops` families — activation/elementwise, reduce/softmax, the
+  transformer and vision norms, the gated FFN, the encoder block and the fp16
+  convolution family (direct/depthwise/1D, the conv→activation fusion and the
+  transposed conv) — each with its device-free `*_ref`,
+  `f16` helpers, driver/counter helpers) for callers that do not want Burn tensor
+  routing. The `RocketCtx`/`RocketFaCtx` compatibility wrappers expose the old
+  surface. See `examples/probe.rs` for a runnable smoke test.
+
+- The module is three files: `ext.rs` (the `RocketOps` trait, the global engine,
+  `WeightId` + its registries, the wrappers above and `stats`), `masks.rs` (the host
+  additive masks the block ops build, unit tested on any host) and `host.rs` (thin
+  delegation to the driver's fused host kernels, `rocket_npu::plan::host`; the math
+  and its tests live in `crates/rocket-npu/src/plan/host.rs`).
+
+The ops are **inference-only**: the extension macro generates no autodiff and calling
+them with an autodiff context panics inside Burn. The driver contexts are not
+thread-safe; the extension routes every call through one global engine behind a mutex
+(`rocket::stats()` reports accumulated convert/NPU time). Resident weights use the
+canonical tiling (`M >= 4`; `ROCKET_CTX_CANONICAL=0` restores the legacy `M >= 256`
+padding). The planner's default is the **CBUF weight-streaming** plan
+(`ROCKET_MM_STREAM=0` restores the whole-tile plan): one task covers a whole N slice
+with the weights cycling through the banks the input tile leaves, and a resident
+weight is packed on the streamed max-tile plan so it still serves every `M`. The KACC
+EW stride is the tile's own row count, so every M tile accumulates on the NPU.
+
+### Plan ops (the block seam, P1/P2/V1)
+
+`plan_register`/`plan_run` run one qwen3 decoder block per extension call, and
+`gemma_plan_register`/`gemma_plan_run` do the same for one **EmbeddingGemma 2 text
+block** (`TextLayer::forward`: pre-norm bidirectional attention with qk-norms, the
+GELU-gated MLP, the PLE residual sub-block and `x * layer_scalar`). A qwen3 plan holds
+four resident `WeightId`s (q|k|v, o, gate|up, down), the four RMSNorm gammas, the block
+geometry and the causal chunk width, and `plan_run` replays the block's per-op sequence
+(`rms_norm -> q|k|v -> qk-norm -> rope -> causal attention -> o -> residual ->
+rms_norm -> gate|up -> silu*up -> down -> residual`) with the same kernels the
+individual ops use, so it is **bit-identical** to the per-op path. The Gemma
+registration takes the ids as a `[9]` f32 tensor (Burn has no tensor-of-handles and the
+op arity is at the extension limit) and the seven norm gammas + layer scalar as one
+`params` tensor (`[5*hidden + 2*head_dim + 1]`); `gemma_plan_run` takes the block's
+per-layer input and the attention chunk width per call and replays
+`rms_norm -> q|k|v -> qk-norm -> v-norm -> rope -> bidirectional attention (sliding band
+or none, whole-sequence or per query chunk) -> o -> residual -> gelu MLP -> residual ->
+PLE gate/gelu/projection/norm -> residual -> layer scalar`, with
+`rocket_npu::plan::host::gelu_mul`, `rocket_npu::plan::exec::{rms_norm_values,
+rope_values}` (scale-free for `v`) and `attention_values`. Activations are f32 (the f32
+NPU body); a plan lives for the process lifetime, like the weights, and the two
+families have separate id spaces.
+
+The block itself is **not** in this module: both registrations build a
+`rocket_npu::plan::DenseSpec` and store the driver's `BlockPlan`, and the run ops
+replay it through `EngineOps`, a zero-sized `rocket_npu::plan::Backend` that maps
+`WeightSlot` -> the resident fp16 ids and `AttnCall` -> `matmul_values` /
+`attention_values` with the `MaskMode` mapping (`Causal`/`CausalBlock`,
+`CausalWindow`/`CausalBlock{window}`, `Window`/`WindowBlock`, `None`/`NoneBlock`; the
+non-block variants apply when the call's `whole` flag is set). `EngineOps` locks the
+global engine per op because the values-level helpers lock it themselves and
+`std::sync::Mutex` is not reentrant. The registration validates the weight slots'
+`(K, N)` against the resident registry, so a mismatched pack fails at load; the qwen3
+op keeps its `causal_chunk` beside the block (`rocket_plan_run` carries no chunk
+width), the Gemma op takes the chunk per run (`chunk.max(1)`, the model's schedule)
+and its `--plan`/`ROCKET_PLAN` plumbing is unchanged. Both wrappers build a **single
+unprefixed record** with `capture_rows = 0` for the driver's multi-record call
+(`PlanRecord`, `Prefix`, `PlanOutput.kv`); that API is for direct driver consumers
+(the Clef engine, R2b), not for Burn tensors. Clef is that consumer: its `Dense`
+backend serves the plan's two dense slots (the fused q|k|v weight and `o`), and
+`engine_layer_forward_multi` replays one `BlockPlan` per layer (`Mlp::None`, causal,
+`chunk: 0`) between its norms, router and expert stream (`--plan off`, or the
+`ROCKET_CLEF_PLAN=0` alias of it, keeps the legacy per-op path). `Backend`'s two
+kernels have defaults (the same `plan::exec` functions), so `EngineOps` is unchanged.
+
+**Vision plan ops (V1a)**: `vision_plan_register`/`vision_plan_run` do the same for one
+**vision-tower block** of Gemma 4 / EmbeddingGemma 2 (`VisionLayer::forward`). `ids` is
+`[7]` f32 (`qkv_fused, q, k, v, o, gate_up, down`, `0` = absent — exactly one of the
+fused q|k|v weight and the three per-projection ones, so both `--npu` pack forms
+register) and `params` is `[4*hidden + 2*head_dim]` (`input_norm | post_attn_norm |
+pre_ffn_norm | post_ffn_norm | q_norm | k_norm`); every present id and its `(K, N)` is
+validated against the fp16 registry at load. The plan is `attn_scale` 1.0,
+`AttnMask::None`, `v_norm = Some([])`, `RopeSpec::Axial`, `Mlp::GeluFused`, both
+post-norms, no PLE, `layer_scalar` 1.0; `vision_plan_run` takes `x` `[1, P, hidden]` and
+the tower's `[4, P, head_dim/4]` axial tables (`cos_x | sin_x | cos_y | sin_y`) and
+replays one whole-sequence attention call (`chunk: 0`). Vision plans are a third id
+space, and `stats()` reports `vision_plan_calls`/`vision_plan_values`. The mask kind
+needs no special case: `attention_window(…, -1)` is `MaskMode::None` and the plan's
+`whole` single record maps to the same program. `release_vision_plan(plan)` drops a
+registered vision block (its gammas and slots) — the idle unload of a deferred tower is
+the caller, since a reload registers a fresh plan per layer. The tower wiring (V1b):
+`src/gemma/vision.rs` `VisionLayer::register_plan` (called from `pack_vision_npu` after
+`pack_npu` under `--plan`) and the plan branch of `VisionLayer::forward` (NPU attention,
+f32 activations, glue on); the block's norms go through
+`gemma::layers::{rms_norm, rms_norm_noscale}` so the per-op path runs the same fused
+kernel the executor does — without that the two arms are not bit-identical (flex's
+`RmsNorm` divides by `sqrt(..)` instead of multiplying by the reciprocal).
+
+`stats()` reports `plan_calls`/`plan_values`, `gemma_plan_calls`/`gemma_plan_values`
+and `vision_plan_calls`/`vision_plan_values`. The gate is `src/bin/plan_selftest.rs`
+(build `-p rocket-inference --target aarch64-unknown-linux-gnu --no-default-features
+--features npu --bin plan_selftest`): a plan run against the equivalent public-op
+composition on the device, bit equality. Board `RESULT: PASS`: qwen3 0 differing of
+13,312 and 1,082,368 values (dense and chunked attention paths), EmbeddingGemma 2
+geometry 0 differing of 6,656 (s=13, dense) and 279,040 (s=545, chunk 512, ragged
+tail), sliding and full; `plan_selftest vision [p]` is the tower gate
+(768/12/12x64/3072, theta 10,000): 0 differing of 9,984 at p=13 and 811,776 at p=1057,
+for the fused and the separate q|k|v form. `PlanOutput.moved` is the documented
+crossing count (every value a norm/activation/matmul/attention call wrote, plus the
+input rows and each attention call's q/k/v slices; in-place transforms add nothing; a
+capture adds the rows it copies).
+
+### Features
+
+| feature | effect |
+|---|---|
+| `default` | `cpu` — the CubeCL/LLVM CPU backend (JIT; do not use for aarch64 cross-builds) |
+| `flex` | `burn/extension`: the backend-extension catalog hook (`#[backend_extension(Flex)]`); the feature name must stay exactly `flex` |
+| `npu` | the app's NPU path, including this module (`src/rocket/`); implies `flex`. It compiles on any host and only opens `/dev/accel/accel0` at run time on aarch64 |
+| `cpu` | `burn/cpu` + autotune/fusion (the dev-host default) |
+| `gpu`, `gpu-spirv`, `gpu-wgsl`, `gpu-autotune` | the Vulkan probe (`src/bin/wgpu_probe.rs`) |
+
+`--no-default-features` drops the CubeCL CPU backend and the extension (Burn on flex
+is still linked, because the `burn` dependency always enables its `flex` feature).
+`--no-default-features --features npu` is the board/extension build.
+
+### Building
+
+There is no external driver archive to build. `rocket-npu` is a workspace member and
+compiles on any host (device access is runtime-only):
+
+```sh
+# the extension, on any host (no linking, no device)
+cargo check -p rocket-inference --features npu
+# the app's tests that cover the extension (masks, host kernels, pack/scratch logic)
+cargo test -p rocket-inference --no-default-features --features npu
+# aarch64 build of the device gate and the low-level probe
+cargo build --release -p rocket-inference --target aarch64-unknown-linux-gnu \
+    --no-default-features --features npu --bin plan_selftest --example probe
+```
+
+`plan_selftest` and `examples/probe.rs` are `required-features = ["npu"]`; the app
+itself builds with `--no-default-features --features npu` (aarch64) or
+`--no-default-features` (flex CPU on any target).
+
+### Missing surface
+
+The extension exposes the driver's surface; there is no separate C ABI to match. The
+RK3588 functional surface of `librocketnpu` is covered (fp16 one-shot/streaming/
+resident/segmented/multi-fd/fp32-out and batched matmul, dense and group-wise int8 and
+int4 including the resident contexts, `int16_exact`, the bf16 stream **and** the
+resident-weight extension the C library does not have, tf32, activation/elementwise,
+reduce/softmax, transformer and vision norms, the FFN family, the encoder block, the
+fp16 and int8 convolution families, PPU pooling, upsample, the SAM/SigLIP encoders,
+masked GQA attention with the chained/tiled/row-major forms and both softmax
+placements, and the device/BO/submit primitives).
+
+Not exposed yet: the `*_ref_fp16` host references of the remaining non-matmul families,
+the `_planes`/transposed variants, RK3576 entries (including the RK3576 int8 LUT
+activation), the public `rocket_stream_*` aliases, the non-fp16 batch wrappers, the
+RK3576-specific convolution and pooling entries (the part's own conv encoder, the
+packed-image datapath, the int8 pooling entry with its zero point and the prepacked/
+cube handles), the C ABI, and graph execution (the RK3576-only graph runner). The
+dtype surfaces themselves are complete: fp16, int8 and int4 have resident weights,
+bf16 has the stream *and* a resident-weight extension, tf32 is one-shot (the C has no
+resident variant either), and `int16_exact` is one-shot in both libraries. Start from
+`crates/rocket-npu/src/lib.rs` ("Surface covered and deliberately missing") for the
+full per-family list; the C-vs-Rust gates are the `crates/rocket-npu/src/bin/*_selftest`
+binaries and `tools/c-oracle/parity.py`.
+
 ## NPU offload (`--npu`, aarch64)
 
-- `burn-rocket` (`crates/burn-rocket`) = the pure-Rust `rocket-npu` driver plus the `RocketOps`
-  Burn backend extension. `npu` is the crate's **default** feature; `--no-default-features`
-  gives the no-Burn crate and `--no-default-features --features flex` the Burn dependency
-  without the extension (feature-graph check). `npu` implies `flex` (required because
-  Burn's `#[backend_extension(Flex)]` reads `feature = "flex"` in the consuming crate) and
-  `dep:rocket-npu`. Build the example with `--no-default-features --features npu`;
-  aarch64 only: the dep is target-gated in `Cargo.toml`.
-- Call `burn_rocket::init(threads)` once, then `pack`/`pack2`/`pack3` (weights ->
+- The extension lives in the app crate (`src/rocket`, `rocket_inference::rocket`;
+  formerly the `burn-rocket` crate — see the section above for its API surface,
+  features and missing surface). It is the pure-Rust `rocket-npu` driver plus the
+  `RocketOps` Burn backend extension. `npu` implies `flex` (required because Burn's
+  `#[backend_extension(Flex)]` reads `feature = "flex"` in the consuming crate); the
+  crate compiles on any host and only opens the device on aarch64 at run time. Build
+  the app with `--no-default-features --features npu` for the board.
+- Call `rocket_inference::rocket::init(threads)` once, then `pack`/`pack2`/`pack3` (weights ->
   `WeightId`s), `matmul` and `attention` — the model calls these directly. All ops share
   one global engine behind a mutex (the driver contexts are not thread-safe), so NPU calls
   serialize. `attention_window(q, k, v, h, kv, d, scale, softcap, window)` (added
@@ -2449,7 +2702,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   `trim_scratch`; host q/k/v/score/prob matrices shrink when the working shape
   drops more than 4x. Emb2's full layers use the same `--attn-chunk` (default
   1024): `chunk >= s` leaves a layer unchunked, so keep it below the 8k class.
-  Library surface: `burn_rocket::{mem_stats, trim_scratch, clear_scratch}` plus
+  Library surface: `rocket_inference::rocket::{mem_stats, trim_scratch, clear_scratch}` plus
   the `RocketCtx`/`RocketFaCtx` methods.
 - Matmul scratch policy (2026-10-21): `Context` caches per-shape scratch under
   `M` **capacity classes** (`M_CLASSES` in `matmul/context.rs`, ≤25 % padding) while
@@ -2475,7 +2728,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   unaligned M is still refused by the planner). The int8
   ctx owns its own fds (created lazily at the first int8 pack).
 - Fused CPU glue (2026-10-08 emb2, extended to qwen3 2026-10-09):
-  `burn_rocket::{gelu_mul, silu_mul, rms_norm, rms_norm_noscale, rope_apply}` are host
+  `rocket_inference::rocket::{gelu_mul, silu_mul, rms_norm, rms_norm_noscale, rope_apply}` are host
   rayon kernels (single pass where flex runs several serial scalar passes); the NPU
   loaders turn them on (`util/glue.rs`, shared by emb2/gemma4/qwen3), `ROCKET_GLUE=0`
   restores the composite ops, `ROCKET_GLUE=1` forces the kernels in CPU modes.
@@ -2554,7 +2807,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   projection tensors by that key after `load_from` has taken the rest.
 - Reverting the board NPU clock: `rmmod rocket && modprobe rocket` (or reboot) restores
   the stock 200 MHz in-tree module; nothing in `/lib/modules` was modified.
-- **Plan seam (P1, 2026-11-29, `plan-layer`)**: `burn_rocket::{plan_register, plan_run}`
+- **Plan seam (P1, 2026-11-29, `plan-layer`)**: `rocket_inference::rocket::{plan_register, plan_run}`
   are the first coarse-granularity ops — one extension call per qwen3 decoder block
   instead of eight. A plan holds the block's four resident `WeightId`s (q|k|v, o,
   gate|up, down), the four RMSNorm gammas, the geometry and the causal chunk width;
@@ -2567,13 +2820,14 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   `--plan off` or `ROCKET_PLAN=0` selects the per-op path, `ROCKET_PLAN=1` turns
   `auto` on, and an explicit `--plan on|off` wins over the environment).
   `ROCKET_PLAN_LOG=1` prints one line per block. Gate:
-  `crates/burn-rocket/src/bin/plan_selftest` (build
-  `-p burn-rocket --target aarch64-unknown-linux-gnu --bin plan_selftest`) compares a
+  `src/bin/plan_selftest.rs` (build
+  `-p rocket-inference --target aarch64-unknown-linux-gnu --no-default-features
+  --features npu --bin plan_selftest`) compares a
   plan run against the equivalent public-op composition on the device — board
   `RESULT: PASS`, at the qwen3 geometry 0 differing of 13,312 (dense) and 1,082,368
   (chunked s=1,057) values, and on the small fixture 0 of 1,792 / 270,592. The gate
   binary runs the qwen3 geometry by default (shape args select others).
-  `burn_rocket::stats()` gained `plan_calls`/`plan_values` (the f32 activator traffic
+  `rocket_inference::rocket::stats()` gained `plan_calls`/`plan_values` (the f32 activator traffic
   the executor still pays). Real-checkpoint gate (board, once refinery stopped):
   `ROCKET_PLAN=0` vs `1` on `embed --device npu --dtype f32` is **byte-identical** at
   13 and 2,777 tokens (chunked attention included, repeated in swapped order), with
@@ -2586,7 +2840,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   order). `ROCKET_GLUE=0` keeps the composite form and never registers a plan.
   Details: log §22.
 - **Plan seam (P2, 2026-11-30, `plan-layer`): EmbeddingGemma 2 text backbone.** The
-  second family on the seam: `burn_rocket::{gemma_plan_register, gemma_plan_run}` cover one
+  second family on the seam: `rocket_inference::rocket::{gemma_plan_register, gemma_plan_run}` cover one
   `TextLayer::forward` per extension call — pre-norm bidirectional attention with
   qk-norms and a sliding band (512) or no mask, the GELU-gated MLP, the PLE residual
   sub-block and `x * layer_scalar`. The op takes the nine resident `WeightId`s as a
@@ -2654,7 +2908,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   and each mask's key range — previously `plan_chunks`/`gemma_chunks`) and the
   two-primitive `Backend` trait (`matmul(WeightSlot, ..)` + `attention(AttnCall)`, where
   `WeightSlot` is an opaque caller-owned id and `AttnCall.whole` marks the dense call).
-  `burn-rocket` keeps its ABI, registries, wrappers and `stats()`: the two register ops
+  The extension keeps its ABI, registries, wrappers and `stats()`: the two register ops
   build a `DenseSpec` (and now validate the weight slots' `(K, N)` against the resident
   fp16 registry, so a mismatched pack fails at load, not mid-run) and the run ops replay
   the stored `BlockPlan` through `EngineOps`, a zero-sized `Backend` that locks the
@@ -2663,8 +2917,8 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   attention outputs, the input rows and each attention call's q/k/v slices; in-place
   transforms add nothing, so the in-place RoPE term is gone (qwen3 s=13 452,608 ->
   412,672 per block) while the Gemma block's three normalized sub-block outputs are now
-  counted. Gates (host): fmt, clippy clean on `rocket-npu`/`burn-rocket`/the app,
-  `rocket-npu` 286 tests, `burn-rocket` 16, app 388 (26 ignored), release cross-builds.
+  counted. Gates (host): fmt, clippy clean on `rocket-npu`/the extension/the app,
+  `rocket-npu` 286 tests, the extension 16, app 388 (26 ignored), release cross-builds.
   Board (`/root/rocket-plan/`, services left running): `plan_selftest` qwen3 13 tokens
   0 differing of 13,312 / chunked 1,082,368 and gemma 6,656 / 279,040 (sliding and full)
   PASS; qwen3 `--device npu --dtype f32` default vs `ROCKET_PLAN=0` and emb2
@@ -2688,7 +2942,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   Host: `rocket-npu` 290 tests (mock-backend coverage: two records never cross-attend and
   record 0's keys equal its solo run, a 5-row prefix gives `n_kv = 5 + rows` with
   `q_start = pos0`, the prefixed chunk schedule, capture equality/refusals/`moved`, the
-  `whole` table), `burn-rocket` 16, app 388 (26 ignored), fmt/clippy clean host +
+  `whole` table), the extension 16, app 388 (26 ignored), fmt/clippy clean host +
   aarch64, release cross-builds of `rocket-inference` and `plan_selftest`. Board
   (`/root/rocket-plan/`, services left running): `plan_selftest 1024 13` 0 differing of
   13,312 / 1,082,368 and `plan_selftest gemma 13 512 0|1` 0 of 6,656 / 279,040 PASS;
@@ -2725,7 +2979,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   (152-token sample: attn 7.55 s vs legacy qkv 2.96 + oproj 2.08 + attn 1.90 s).
   `rocket-npu` is now a direct dependency of the app crate (the plan types build on every
   target; the device still only opens on aarch64). Gates: `rocket-npu` 290 tests,
-  `burn-rocket` 16, app 390 (two new: the in-memory f32 slot backend replays
+  the extension 16, app 390 (two new: the in-memory f32 slot backend replays
   **bit-identically** to the legacy engine layer at s = 1/17/300 and on a prefixed
   2-record call; the driver RoPE kernel matches `Rope::apply_at`), fmt and the documented
   host+aarch64 clippy clean, release cross-builds. Board (`/root/rocket-r2b/`, pack
@@ -2827,7 +3081,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   in-place, so `moved` is unchanged.
   Burn side: `rocket_vision_plan_register(ids [7], params [4*hidden + 2*head_dim], …)` /
   `rocket_vision_plan_run(x [1,P,hidden], rope [4,P,head_dim/4], plan)` (public
-  `burn_rocket::vision_plan_register`/`vision_plan_run`, `stats()` gained
+  `rocket_inference::rocket::vision_plan_register`/`vision_plan_run`, `stats()` gained
   `vision_plan_calls`/`vision_plan_values`, a third plan id space). `ids` is
   `qkv_fused, q, k, v, o, gate_up, down` with `0` = absent: **exactly one** of the fused
   q|k|v weight and the three separate ones, with `o`/`gate_up`/`down` required; every
@@ -2842,7 +3096,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   are the same program (the `NoneBlock` form only appears for a chunked/blocked call).
   Gate: `plan_selftest vision [p]` (synthetic weights at the tower geometry: hidden 768,
   12/12 heads of 64, inter 3072, theta 10,000, eps 1e-6) compares the plan against
-  `VisionLayer::forward`'s public-op composition (`burn_rocket::{rms_norm,
+  `VisionLayer::forward`'s public-op composition (`rocket_inference::rocket::{rms_norm,
   rms_norm_noscale, matmul, gelu_mul, attention_window}` plus `AxialRope::apply`'s
   slice/mul/sub/cat rope written in the bin, **not** the driver helper), **both**
   attention forms; board (`/root/rocket-v1a/`, services running, `taskset -c 0-3`):
@@ -2864,7 +3118,7 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   takes the plan when `attn == VisionAttn::Npu`, the activations are f32 and the glue is
   on, and returns `(out, LayerTiming { attn: whole block, kernel: 0, mlp: 0 })`, so under
   the plan `ROCKET_VISION_LOG`'s `attn` covers the entire block and `kernel`/`mlp` read 0.
-  New public op `burn_rocket::release_vision_plan(plan)` (the engine drops the block's
+  New public op `rocket_inference::rocket::release_vision_plan(plan)` (the engine drops the block's
   gammas/slots); `VisionTower::take_npu_weights` calls it on an idle unload, so a reload
   does not grow the plan map (16 blocks ≈ 205 KiB per cycle).
   `pack_vision_npu` takes `Option<PlanSwitch>` and prints one line after the
@@ -2886,8 +3140,8 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   unchanged (the wrappers call `norm.forward`). `set_npu_glue(true)` moved to the top of
   `load_model`'s NPU branch (before the eager tower pack) so an eager tower registers with
   the same kernels a deferred one would.
-  Gates (host): fmt, clippy host + aarch64 `npu` (app, `rocket-npu`, `burn-rocket`),
-  `cargo test -p rocket-inference` 394, `-p rocket-npu` 295, `-p burn-rocket` 18, aarch64
+  Gates (host): fmt, clippy host + aarch64 `npu` (app, `rocket-npu`, the extension),
+  `cargo test -p rocket-inference` 394, `-p rocket-npu` 295, the extension 18, aarch64
   release cross-build (`sha256 1c85176d…`). Board (`/root/rocket-v1b/`,
   `/root/models/embeddinggemma-2`, services running, `taskset -c 0-3`, load 4.8-7.1):
   image `data/cat.jpeg` (2394 patches)
@@ -3027,8 +3281,8 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   register a custom `Backend` — `DispatchTensorKind`/`DispatchDevice` are closed enums,
   so a wrapper around `Flex` is not expressible on 0.22-pre.4):
   - `#[backend_extension(Flex)]` routes through `Dispatch`; `burn/extension` must be on,
-    and the catalog cfg is read in the *consuming* crate, so `burn-rocket` must keep a
-    cargo feature named exactly `flex` (`npu = ["flex"]`).
+    and the catalog cfg is read in the *consuming* crate, so `rocket-inference` must
+    keep a cargo feature named exactly `flex` (`npu = ["flex"]`).
   - Extension args may be owned/borrowed tensor primitives, `#[extension_type]` values or
     plain `Clone+Send+Sync+'static` args — **no `Vec`/`Option` of tensors**, which is why
     the fused packing is `pack2`/`pack3`. Plain `u64` returns pass through untouched. An
@@ -3194,11 +3448,15 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
 
 ```sh
 B=$CARGO_TARGET_DIR/release/rocket-inference
-# library compile checks (npu is the default; no linking on the host)
-cargo check -p burn-rocket
-# no-Burn and flex-only variants
-cargo check -p burn-rocket --no-default-features
-cargo check -p burn-rocket --no-default-features --features flex
+# extension compile check (any host; no linking, no device)
+cargo check -p rocket-inference --features npu
+# the extension + app tests under the NPU feature (masks, host kernels, scratch/pack)
+cargo test -p rocket-inference --no-default-features --features npu
+# portable CPU build without the extension
+cargo check -p rocket-inference --no-default-features
+# the plan-seam device gate and the low-level probe (board binaries)
+cargo build --release -p rocket-inference --target aarch64-unknown-linux-gnu \
+    --no-default-features --features npu --bin plan_selftest --example probe
 # driver unit tests (planner, capacity classes, emitters, layout)
 cargo test -p rocket-npu
 # dtype parity vs the C oracle: plan + every regcmd word, all six dtypes, plus the
@@ -3228,6 +3486,10 @@ diff /tmp/opencode/c-gen.txt /tmp/opencode/rust-gen.txt     # BYTE-IDENTICAL (10
 # clippy must be clean on both targets (the driver has aarch64-only device paths)
 cargo clippy -p rocket-npu --all-targets -- -D warnings
 cargo clippy -p rocket-npu --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
+# ... and the in-crate extension / app (host and aarch64 `npu`)
+cargo clippy -p rocket-inference --no-default-features --features npu --all-targets -- -D warnings
+cargo clippy -p rocket-inference --no-default-features --features npu --all-targets \
+    --target aarch64-unknown-linux-gnu -- -D warnings
 # reduce + softmax on the board (cores 0-3): pools, feature reduce, cumsum and the
 # softmax family vs the fp64 references; the wide LM-head shape runs only with headroom
 cargo build --release -p rocket-npu --target aarch64-unknown-linux-gnu --bin reduce_selftest
@@ -3801,7 +4063,7 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   `K=768 N=2048` slots refilled by `rewrite_weight_gw`, `NpuDense` = resident q|k|v `N=5120`
   and `o` weights packed once at load ~0.9 GB BOs on a 3-worker context, `NpuFailure` ->
   `OpFailure` panic payload, `npu_engine`), `int8.rs` (quantizer mirror of
-  `burn_rocket::host::quantize_row_groups`, `emu_matmul_gw`, the 14 `M_CLASSES` + 512-row
+  `rocket_inference::rocket::host::quantize_row_groups`, `emu_matmul_gw`, the 14 `M_CLASSES` + 512-row
   chunking that keep the driver's per-exact-shape scratch cache small), `attn.rs` (blocked
   causal GQA with `gemm`, 128-row query blocks, no `[S,S]`; scores/AV on the NPU is a
   follow-up), `pipeline.rs` (`ClefDevice`, `EngineKind::{Cpu,Emu,Npu}`, `load_kind`),
@@ -4229,9 +4491,10 @@ RK3588 image (`--device auto` is NPU-first there; `--device cpu` forces the flex
 path) and `:latest-amd64` is an x86-64-v3 (AVX2) flex-only CPU image
 (`.github/workflows/build-images.yml`).
 
-Burn inference for the RK3588 (Rock 5B+) built on the [`burn-rocket`](crates/burn-rocket)
-library: one binary, family-agnostic commands, `flex` CPU backend by default
-with per-stage RK3588 NPU offload. The model family is detected from the
+Burn inference for the RK3588 (Rock 5B+) built on Burn and the in-crate NPU extension
+(`src/rocket/`, `rocket_inference::rocket`): one binary, family-agnostic commands,
+`flex` CPU backend by default with per-stage RK3588 NPU offload. The model family is
+detected from the
 checkpoint (`config.json` `model_type`, a d3 package's `decision_config.json`,
 or the GGUF architecture) and `--family` overrides it.
 

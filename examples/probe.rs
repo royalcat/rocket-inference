@@ -2,8 +2,8 @@
 //! against a CPU reference and print timing/counters.
 //!
 //! Build (dev host, cross); the pure-Rust driver needs no archive or C toolchain:
-//!   cargo build --release -p burn-rocket --example probe --features npu \
-//!       --target aarch64-unknown-linux-gnu
+//!   cargo build --release -p rocket-inference --no-default-features --features npu \
+//!       --example probe --target aarch64-unknown-linux-gnu
 //! then scp `$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/examples/probe` to the board.
 
 use half::f16;

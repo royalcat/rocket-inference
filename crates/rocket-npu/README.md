@@ -23,8 +23,9 @@ board self-tests compare against.
 
 ## Use it
 
-Most users reach this crate through [`burn-rocket`](../burn-rocket/README.md), which
-exposes it as Burn tensor ops. To use the driver directly:
+Most users reach this crate through the app's in-crate NPU extension
+([`src/rocket/`](../../src/rocket), `rocket_inference::rocket` in the repository root),
+which exposes it as Burn tensor ops. To use the driver directly:
 
 ```rust,ignore
 let dev = rocket_npu::Device::open()?;

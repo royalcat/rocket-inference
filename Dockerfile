@@ -2,9 +2,9 @@
 #
 # rocket-inference — the merged inference app (Qwen3-Embedding-0.6B, Qwen3.5-0.8B
 # intent, EmbeddingGemma 2, Gemma 4 E2B-it; Rust/Burn, flex backend) for the
-# openviking stack on rock-5b-plus. Built on the burn-rocket NPU extension at the
-# repo's src/rocket/ (see the repo root). The default command is the Qwen3
-# embedding server.
+# openviking stack on rock-5b-plus. Built on the in-crate NPU extension
+# (`src/rocket/`, formerly the `burn-rocket` crate; see the repo root). The
+# default command is the Qwen3 embedding server.
 #
 # One Dockerfile, two architectures; the build platform picks the branch:
 #   arm64/aarch64 — the pure-Rust `npu` feature offloads to the RK3588 NPU

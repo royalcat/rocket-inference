@@ -1,6 +1,8 @@
 # Experiment log: Qwen3-Embedding-0.6B on Burn
 
 > **Path note (2026-11-17):** the app moved to the repo root and the library to `crates/burn-rocket`. Commands and paths below are quoted as they were run: `examples/rocket-inference/X` is now `X`, `tools/c-oracle` is `crates/rocket-npu/tools/c-oracle`.
+>
+> **Path note (2026-11-30, A2):** the extension crate was folded into the app as `src/rocket/`; `burn_rocket::*` is now `rocket_inference::rocket::*`, and `-p burn-rocket` commands are `-p rocket-inference --no-default-features --features npu`. Older crate paths and command lines below are the same code before that move.
 
 > Layout note (2026-10-06): the repository was inverted — `burn-rocket` is now the
 > root crate and this app lives in `examples/rocket-inference/` (renamed from
@@ -764,15 +766,18 @@ amax scaling — but streaming-only, no resident-weight variant, so prefill-shap
 tf32 (the only 4-byte-input path, half-rate). bf16 on the NPU would run at fp16 speed;
 the flex CPU penalty above does not apply there.
 
-`npu` is now the burn-rocket crate's default feature: the archive builds through
-`build.rs` (cross for aarch64, native for host link checks), so no non-NPU build is
-needed for `cargo check` to work. `--no-default-features` gives the FFI-only crate (no
-Burn, no archive) and `--no-default-features --features flex` the Burn dependency without
-the extension (feature-graph check); both remain available for secondary targets.
+`npu` was then the burn-rocket crate's default feature: the archive built through
+`build.rs` (cross for aarch64, native for host link checks), so no non-NPU build was
+needed for `cargo check` to work. `--no-default-features` gave the FFI-only crate (no
+Burn, no archive) and a `flex`-only feature selection the Burn dependency without the
+extension (feature-graph check); both remained available for secondary targets. (The
+current app's features are `flex` and `npu`; `npu` implies `flex`, and
+`--no-default-features` is the portable CPU build.)
 
 Checks: `cargo check` matrix (burn-rocket default / `--no-default-features` / `flex`;
-example flex / default cpu / aarch64 npu / gpu-wgsl probe), `cargo test -p burn-rocket`
-(11 unit tests + doctests) and the parity suite above.
+example flex / default cpu / aarch64 npu / gpu-wgsl probe), the then-separate
+extension crate's tests (11 unit tests + doctests; `cargo test -p rocket-inference
+--no-default-features --features npu` today) and the parity suite above.
 
 ## 16. Native bf16 round: model-native weights + the NPU bf16 path (2026-10-09)
 
@@ -1237,7 +1242,8 @@ bit-identical by construction; the change is the seam, not the math.
   per-chunk `MaskMode::CausalBlock` (keys `[0, q1)`) and a `cat`. A unit test pins
   the schedule against the app's (`ext::plan_tests`).
 
-Gate: the new `crates/burn-rocket/src/bin/plan_selftest.rs` runs a synthetic
+Gate: the new `crates/burn-rocket/src/bin/plan_selftest.rs` (now
+`src/bin/plan_selftest.rs`) runs a synthetic
 block twice on the board's NPU — once through the plan, once through the
 equivalent series of public ops — and requires **bit equality**. It runs the
 qwen3 geometry by default (hidden 1024, 16/8 heads of 128, inter 3072), and the
@@ -1387,7 +1393,8 @@ the env: `NPU: plan seam on 28/28 blocks (--plan auto, chunk 1024)` and
 Gates (host): `cargo fmt --all -- --check`, clippy clean on the host and on
 `aarch64 --no-default-features --features npu`, `cargo test -p rocket-inference
 --no-default-features` 388 pass (26 ignored; +5: four `util::plan` precedence tests and
-one CLI family-scope/default-line test), `cargo test -p burn-rocket` 24 pass.
+one CLI family-scope/default-line test), the then-separate extension crate's 24 tests
+pass (now `cargo test -p rocket-inference --no-default-features --features npu`).
 
 Board identity gates (binary in `/root/rocket-plan/`, cores 0-3, no `--plan` and no env
 unless stated; `--text "Hello."`), all `cmp`-identical to the per-op arm:
@@ -1468,7 +1475,7 @@ Gates (host): `cargo fmt --all -- --check`; clippy clean on `rocket-npu --all-ta
 `rocket-inference --no-default-features`; `cargo test -p rocket-npu` **286** pass
 (+10 block tests: the two schedules, the qwen3 and Gemma op order/offsets with a
 counting mock, the `Mlp::None` stop, the layer scalar, the `moved` accounting and the
-geometry/run-input refusals); `cargo test -p burn-rocket` 16 pass;
+geometry/run-input refusals); the then-separate extension crate's 16 tests pass;
 `cargo test -p rocket-inference --no-default-features` 388 pass (26 ignored); release
 cross-builds of `rocket-inference` (aarch64 + `npu`) and `plan_selftest`.
 

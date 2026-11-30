@@ -1,6 +1,8 @@
 # EmbeddingGemma 2 — experiment log
 
 > **Path note (2026-11-17):** the app moved to the repo root and the library to `crates/burn-rocket`. Commands and paths below are quoted as they were run: `examples/rocket-inference/X` is now `X`, `tools/c-oracle` is `crates/rocket-npu/tools/c-oracle`.
+>
+> **Path note (2026-11-30, A2):** the extension crate was folded into the app as `src/rocket/`; `burn_rocket::*` is now `rocket_inference::rocket::*`, and `-p burn-rocket` commands are `-p rocket-inference --no-default-features --features npu`. Older crate paths and command lines below are the same code before that move.
 
 Dev host: 32-thread x86_64, f32, `flex` backend, release build
 (`cargo build --release -p rocket-inference --no-default-features`),
@@ -345,7 +347,8 @@ into resident fp16 NPU weights and runs the prefill pass on the NPU:
 - attention through the new `burn_rocket::attention_causal_window` op: causal
   for full layers, causal + sliding window (`t - window < j <= t`) for sliding
   layers. The mask builders moved to `burn-rocket/src/masks.rs` and are unit
-  tested on any host (`cargo test -p burn-rocket`: causal, band and
+  tested on any host (then the separate extension crate's tests, now `cargo test -p
+  rocket-inference --no-default-features --features npu`: causal, band and
   causal-window semantics);
 - **decode stays on the CPU**: `layers::set_prefill_mode` is set only around
   `GenRoot::prefill`, and the CPU f32 copies are kept (`keep_cpu`), because NPU
@@ -2838,7 +2841,7 @@ cargo clippy -p rocket-inference --no-default-features
 cargo clippy -p rocket-inference --target aarch64-unknown-linux-gnu --no-default-features --features npu
 cargo test -p rocket-inference --no-default-features    # 393
 cargo test -p rocket-npu                                # 295
-cargo test -p burn-rocket                               # 18
+cargo test -p rocket-inference --no-default-features --features npu  # extension (was `-p burn-rocket`, 18)
 cargo build --release -p rocket-inference --target aarch64-unknown-linux-gnu \
     --no-default-features --features npu
 
