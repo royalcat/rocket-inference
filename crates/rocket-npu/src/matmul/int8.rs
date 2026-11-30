@@ -240,8 +240,12 @@ pub struct I8Context {
     /// Canonical tile height of the per-channel layout (see [`plan_for`]).
     canon_mt: usize,
     scratches: HashMap<(usize, usize, usize, usize), Vec<Worker>>,
+    /// LRU order of `scratches`' keys: least recently used first.
     order: VecDeque<(usize, usize, usize, usize)>,
 }
+
+/// Most per-shape scratch sets one context caches, independent of bytes.
+const MAX_SHAPES: usize = 32;
 
 impl I8Context {
     pub fn new(nthreads: usize) -> Result<I8Context> {
@@ -281,7 +285,19 @@ impl I8Context {
         }
     }
 
-    fn build(&self, m: usize, k: usize, n: usize, group: usize) -> Result<Vec<Worker>> {
+    /// The per-worker geometry of a shape: `(n0, nsub, plan)` and no buffer objects.
+    ///
+    /// Packing and rewriting a resident weight need only this (the weight owns its BOs
+    /// and the scatter is driven by the plan), so they must not create a scratch entry
+    /// for the pack's nominal M — that entry would pin a request-sized set of BOs for
+    /// the process lifetime just to validate a layout.
+    fn plans(
+        &self,
+        m: usize,
+        k: usize,
+        n: usize,
+        group: usize,
+    ) -> Result<Vec<(usize, usize, Plan)>> {
         if m == 0 || !m.is_multiple_of(4) {
             return Err(Error::shape("int8/m"));
         }
@@ -292,7 +308,7 @@ impl I8Context {
             return Err(Error::shape("int8/group"));
         }
         let nstep = fanout_step(n, self.threads, 32);
-        let mut workers = Vec::with_capacity(self.threads);
+        let mut out = Vec::with_capacity(self.threads);
         for t in 0..self.threads {
             let n0 = t * nstep;
             if n0 >= n {
@@ -302,6 +318,19 @@ impl I8Context {
             let plan = plan_for(self.canon_mt, m, k, nsub, group)?;
             let kt_per_group = if group == 0 { 0 } else { group / plan.kt };
             debug_assert!(group == 0 || kt_per_group * plan.kt == group);
+            out.push((n0, nsub, plan));
+        }
+        if out.is_empty() {
+            return Err(Error::shape("int8/split"));
+        }
+        Ok(out)
+    }
+
+    fn build(&self, m: usize, k: usize, n: usize, group: usize) -> Result<Vec<Worker>> {
+        let plans = self.plans(m, k, n, group)?;
+        let mut workers = Vec::with_capacity(plans.len());
+        for (t, (n0, nsub, plan)) in plans.into_iter().enumerate() {
+            let kt_per_group = if group == 0 { 0 } else { group / plan.kt };
             let tiles = plan.nmt * plan.nnt * plan.nkt;
             let slots = tiles.clamp(1, BATCH);
             let guard = self.devs[t].alloc_bo(4096)?;
@@ -330,9 +359,6 @@ impl I8Context {
                 in_zeroed: false,
             });
         }
-        if workers.is_empty() {
-            return Err(Error::shape("int8/split"));
-        }
         Ok(workers)
     }
 
@@ -358,11 +384,38 @@ impl I8Context {
         self.order.clear();
     }
 
+    /// Evict the least recently used cached shapes until at most `budget` bytes of
+    /// scratch remain (`budget == 0` clears everything).
+    ///
+    /// The serving policy behind this is the analogue of
+    /// [`Context::trim_to_budget`](crate::matmul::Context::trim_to_budget): a request
+    /// whose shape set does not fit gets its oldest sets dropped first, while what does
+    /// fit stays reusable. The resident per-expert weights are not part of the cache
+    /// and are never touched.
+    pub fn trim_to_budget(&mut self, budget: usize) {
+        while self.scratch_bytes() > budget {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.scratches.remove(&old);
+        }
+    }
+
+    /// Mark a cached shape as recently used (the LRU tail).
+    fn touch(&mut self, key: &(usize, usize, usize, usize)) {
+        if let Some(i) = self.order.iter().position(|k| k == key) {
+            self.order.remove(i);
+        }
+        self.order.push_back(*key);
+    }
+
     fn scratch(&mut self, m: usize, k: usize, n: usize, group: usize) -> Result<&mut Vec<Worker>> {
         let key = (m, k, n, group);
-        if !self.scratches.contains_key(&key) {
+        if self.scratches.contains_key(&key) {
+            self.touch(&key);
+        } else {
             let workers = self.build(m, k, n, group)?;
-            if self.scratches.len() >= 32
+            if self.scratches.len() >= MAX_SHAPES
                 && let Some(old) = self.order.pop_front()
             {
                 self.scratches.remove(&old);
@@ -391,33 +444,26 @@ impl I8Context {
         if b.len() != n * k {
             return Err(Error::shape("int8/pack"));
         }
-        let workers = self.scratch(m, k, n, group)?;
+        let plans = self.plans(m, k, n, group)?;
         // Each worker scatters its own N-slice into its own BO, so the slices are
         // independent: pack them on one thread per worker (load time).
         let packed: Vec<Result<(Bo, Sig)>> = thread::scope(|scope| {
-            let handles: Vec<_> = workers
-                .iter_mut()
-                .map(|w| {
+            let handles: Vec<_> = plans
+                .into_iter()
+                .enumerate()
+                .map(|(t, (n0, nsub, plan))| {
+                    let dev = self.devs[t].clone();
                     scope.spawn(move || -> Result<(Bo, Sig)> {
-                        let wt_sz = w.plan.nnt * w.plan.nkt * w.plan.wt_slot + CBUF_BANK_SIZE;
-                        let mut bo = w.dev.alloc_bo(wt_sz)?;
+                        let wt_sz = plan.nnt * plan.nkt * plan.wt_slot + CBUF_BANK_SIZE;
+                        let mut bo = dev.alloc_bo(wt_sz)?;
                         bo.prep(0)?;
                         {
                             let words = i8_words(&mut bo);
                             words.fill(0);
-                            scatter_weight_slice(&w.plan, words, &b[w.n0 * k..], k);
+                            scatter_weight_slice(&plan, words, &b[n0 * k..], k);
                         }
                         bo.fini()?;
-                        let sig = Sig {
-                            n0: w.n0,
-                            nsub: w.nsub,
-                            kt: w.plan.kt,
-                            nt: w.plan.nt,
-                            nkt: w.plan.nkt,
-                            nnt: w.plan.nnt,
-                            wt_slot: w.plan.wt_slot,
-                            wt_bytes: bo.len(),
-                        };
+                        let sig = sig_from(&plan, n0, nsub, bo.len());
                         Ok((bo, sig))
                     })
                 })
@@ -484,23 +530,23 @@ impl I8Context {
         if b.len() != n * k {
             return Err(Error::shape("int8/rewrite"));
         }
-        let workers = self.scratch(m, k, n, group)?;
-        if workers.len() != w.bos.len() {
+        let plans = self.plans(m, k, n, group)?;
+        if plans.len() != w.bos.len() {
             return Err(Error::tiling("int8/weight-workers"));
         }
-        for (i, worker) in workers.iter().enumerate() {
-            if w.sig[i] != sig_of(worker, w.bos[i].len()) {
+        for (i, (n0, nsub, plan)) in plans.iter().enumerate() {
+            if w.sig[i] != sig_from(plan, *n0, *nsub, w.bos[i].len()) {
                 return Err(Error::tiling("int8/weight-layout"));
             }
         }
         let results: Vec<Result<()>> = thread::scope(|scope| {
-            let handles: Vec<_> = workers
+            let handles: Vec<_> = plans
                 .iter()
                 .zip(w.bos.iter_mut())
-                .map(|(wk, bo)| {
+                .map(|((n0, _nsub, plan), bo)| {
                     scope.spawn(move || -> Result<()> {
                         bo.prep(0)?;
-                        scatter_weight_slice(&wk.plan, i8_words(bo), &b[wk.n0 * k..], k);
+                        scatter_weight_slice(plan, i8_words(bo), &b[n0 * k..], k);
                         bo.fini()
                     })
                 })
@@ -898,15 +944,15 @@ fn scatter_weight_slice(plan: &Plan, words: &mut [i8], b: &[i8], k: usize) {
     }
 }
 
-fn sig_of(worker: &Worker, wt_bytes: usize) -> Sig {
+fn sig_from(plan: &Plan, n0: usize, nsub: usize, wt_bytes: usize) -> Sig {
     Sig {
-        n0: worker.n0,
-        nsub: worker.nsub,
-        kt: worker.plan.kt,
-        nt: worker.plan.nt,
-        nkt: worker.plan.nkt,
-        nnt: worker.plan.nnt,
-        wt_slot: worker.plan.wt_slot,
+        n0,
+        nsub,
+        kt: plan.kt,
+        nt: plan.nt,
+        nkt: plan.nkt,
+        nnt: plan.nnt,
+        wt_slot: plan.wt_slot,
         wt_bytes,
     }
 }

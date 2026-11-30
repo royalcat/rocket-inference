@@ -101,11 +101,33 @@ pub fn trim_after_requests() -> bool {
 /// and host combined; resident weights are never part of it.
 pub fn keep_scratch_mib() -> usize {
     static MIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIB.get_or_init(|| keep_scratch_mib_env().unwrap_or(64))
+}
+
+/// `ROCKET_KEEP_MB` as written (unset when the environment does not say).
+fn keep_scratch_mib_env() -> Option<usize> {
+    std::env::var("ROCKET_KEEP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// The Clef thinker engine's NPU scratch budget, MiB.
+///
+/// `ROCKET_CLEF_KEEP_MB` when set, else an explicit `ROCKET_KEEP_MB`, else **128**:
+/// the measured working set of a short/medium request is ~98 MiB of dense qkv/o
+/// scratch plus ~29 MiB per expert context, so 128 keeps the common case fully while
+/// the LRU still evicts a large batch's older shapes. The global default (64) is below
+/// the common working set, which is why the engine used to clear its whole cache after
+/// every request and re-allocate ~184 MiB of BOs on the next one. `0` clears
+/// everything.
+pub fn clef_keep_scratch_mib() -> usize {
+    static MIB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIB.get_or_init(|| {
-        std::env::var("ROCKET_KEEP_MB")
+        std::env::var("ROCKET_CLEF_KEEP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(64)
+            .or_else(keep_scratch_mib_env)
+            .unwrap_or(128)
     })
 }
 

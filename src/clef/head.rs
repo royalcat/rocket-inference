@@ -504,6 +504,18 @@ impl LmHeadFile {
             .clone();
         Ok(Self { file, info })
     }
+
+    /// Give back this mapping's resident pages after a request has read its rows.
+    ///
+    /// The whole shard that holds `lm_head` is mapped (5.2 GB on the shipped
+    /// checkpoint) and every request reads the option tokens' rows, so without this
+    /// the touched pages of the ~623 MB tensor stay resident for the process lifetime
+    /// (the thread's shards are released per layer; this mapping is separate and was
+    /// the one shared-memory growth `htop` showed). The page cache keeps the pages, so
+    /// the next request only minor-faults the rows it reads.
+    pub fn release(&self) {
+        self.file.release();
+    }
 }
 
 impl LmHeadRows for LmHeadFile {

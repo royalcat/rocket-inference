@@ -207,9 +207,7 @@ impl ExpertWorker for NpuWorker {
     }
 
     fn trim(&mut self, keep_bytes: usize) {
-        if self.ctx.scratch_bytes() > keep_bytes {
-            self.ctx.clear_scratch();
-        }
+        self.ctx.trim_to_budget(keep_bytes);
     }
 
     fn bo_bytes(&self) -> usize {
@@ -349,9 +347,7 @@ impl Dense for NpuDense {
 
     fn trim(&self, keep_bytes: usize) {
         let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
-        if ctx.scratch_bytes() > keep_bytes {
-            ctx.clear_scratch();
-        }
+        ctx.trim_to_budget(keep_bytes);
     }
 
     fn matmul_slot(

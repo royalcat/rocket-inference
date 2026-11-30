@@ -653,7 +653,12 @@ impl ClefModel {
         let logits = self.pool.install(|| {
             self.head
                 .forward(&out.final_normed, ids, &spans, &self.lm_head)
-        })?;
+        });
+        // The head read lm_head rows through its own mapping of the shard; give the
+        // pages back before answering (the answer was computed, so even a head error
+        // leaves nothing to read again).
+        self.lm_head.release();
+        let logits = logits?;
         assemble(req, &encoded, &logits)
     }
 
@@ -772,6 +777,9 @@ impl ClefModel {
                 }
             }
         }
+        // The head ran per record through lm_head's own shard mapping; release its
+        // pages once for the whole batch (a record whose head failed read nothing more).
+        self.lm_head.release();
         // The head ran after the per-layer samples: fold its resident pages in, so the
         // reported peaks cover the whole request (the head's mmapped weights are the
         // file-backed part).

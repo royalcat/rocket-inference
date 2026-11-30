@@ -67,6 +67,7 @@ With a BF16 checkpoint the program runs on the CPU and prints a `hint:` line tha
 | Shorter prompts | `--max-tokens 4096` | longer states are cut to fit |
 | Free tower memory when idle | `--unload-idle 300` (default; `0` keeps them). `ROCKET_CLEF_TOWER_RELEASE=1` frees them after every request | the next media request reopens/repacks the tower (5–6 s) |
 | Attention projections on the CPU | `ROCKET_CLEF_ATTN_DEVICE=cpu` | −0.9 GiB of NPU buffers; one record measured 63.5 s with the same top choice |
+| Reuse NPU scratch between requests | `ROCKET_CLEF_KEEP_MB=128` (default; `0` frees it after each request) | keeps the common working set instead of re-allocating ~180 MiB of buffers every request |
 | Exact BF16 answers | `--device cpu` with the BF16 checkpoint | about 21 s per 300 tokens on an 8-thread dev host; not measured on the board |
 
 ## Timing and memory
@@ -75,7 +76,7 @@ With a BF16 checkpoint the program runs on the CPU and prints a `hint:` line tha
 |---|---|---|
 | 300-token text record | about 21 s | about 52 s |
 | 800-token text record | not measured | about 103 s |
-| RAM | under 1 GiB | about 0.7–0.9 GiB, plus about 0.9 GiB of NPU buffers |
+| RAM | under 1 GiB | about 0.7–0.9 GiB, plus about 0.9 GiB of NPU weights and up to ~0.25 GiB of reused scratch |
 
 Each pass costs a fixed ~30 s floor on the board, because every expert in a layer gets
 used. Batching helps: several records share one pass.

@@ -810,6 +810,11 @@ pub struct Backbone {
     /// The per-layer block plans (R2b): one per layer when the installed engine serves
     /// the plan's weight slots; empty keeps the legacy per-op layer path.
     plans: Vec<Option<BlockPlan>>,
+    /// The batch forward's rayon pool, kept across requests: building a pool spawns one
+    /// thread per worker, and a fresh pool per batch paid that (and its arenas) every
+    /// time. Keyed by the requested thread count, so a caller that changes `--threads`
+    /// rebuilds it once.
+    batch_pool: std::sync::Mutex<Option<(usize, std::sync::Arc<rayon::ThreadPool>)>>,
 }
 
 impl Backbone {
@@ -823,6 +828,7 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
+            batch_pool: std::sync::Mutex::new(None),
         })
     }
 
@@ -836,6 +842,7 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
+            batch_pool: std::sync::Mutex::new(None),
         })
     }
 
@@ -853,6 +860,7 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
+            batch_pool: std::sync::Mutex::new(None),
         })
     }
 
@@ -864,6 +872,7 @@ impl Backbone {
             engine: None,
             cache: None,
             plans: Vec::new(),
+            batch_pool: std::sync::Mutex::new(None),
         }
     }
 
@@ -1196,6 +1205,26 @@ impl Backbone {
         self.forward_batch_media(&recs, opts, max_batch_tokens)
     }
 
+    /// The batch forward's pool, kept across requests and rebuilt only when the
+    /// requested thread count changes (a fresh pool per batch spawned/reaped one thread
+    /// per worker every request).
+    fn batch_pool(&self, threads: usize) -> Result<std::sync::Arc<rayon::ThreadPool>> {
+        let threads = threads.max(1);
+        let mut slot = self.batch_pool.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((n, pool)) = slot.as_ref()
+            && *n == threads
+        {
+            return Ok(std::sync::Arc::clone(pool));
+        }
+        let pool = std::sync::Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()?,
+        );
+        *slot = Some((threads, std::sync::Arc::clone(&pool)));
+        Ok(pool)
+    }
+
     /// [`Backbone::forward_batch`] with per-record media features (each record keeps its
     /// own position stream, splice and DeepStack rows; a text-only record next to media
     /// records keeps plain positions).
@@ -1205,9 +1234,7 @@ impl Backbone {
         opts: &ForwardOpts,
         max_batch_tokens: usize,
     ) -> Result<BatchForward> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(opts.threads.max(1))
-            .build()?;
+        let pool = self.batch_pool(opts.threads)?;
         let mut outs: Vec<Option<Result<BackboneOut>>> = (0..records.len()).map(|_| None).collect();
         let live: Vec<usize> = (0..records.len())
             .filter(|&i| {

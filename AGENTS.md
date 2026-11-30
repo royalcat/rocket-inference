@@ -4285,6 +4285,30 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   **1,022 MiB** (the peak is in layers 0-2, where the taps are still live, so the win
   is below the per-image arithmetic and scales with the batch's media count).
 
+- **Shared-memory leak round (2026-11-30, clef-omni "Shared-memory leak: the lm_head
+  mapping")**: a long-serving Clef `serve` grew `htop` SHR steadily. The owner was the
+  **`LmHeadFile` mmap**, not a device BO (`RssShmem` stayed 0): `ClefHead::forward` reads
+  `thinker.lm_head.weight` rows through a whole-shard mapping of
+  `model-00007-of-00008.safetensors` (5.2 GB file; the BF16 `[152064, 2048]` tensor is
+  622.8 MB) and nothing ever released it, while the two `ShardStore` mappings of the same
+  shard are `madvise(DONTNEED)`ed per layer. Board: one 2,548-token / 120-option request
+  grew that mapping 1,484 -> 18,352 kB and `RssFile` 15.1 -> 32.2 MB, and it never shrank.
+  Fix: `LmHeadFile::release()` (`SafeFile::release`, `madvise`) called once per request
+  after the head in `answer_inner`/`answer_encoded_inner`; the page cache keeps the pages.
+  Same round, allocation cleanups: (1) `I8Context::trim_to_budget` (LRU; the old
+  all-or-nothing Clef trim re-allocated ~184 MiB of BOs every request at the 64 MiB
+  budget) and a dedicated `ROCKET_CLEF_KEEP_MB` (default **128**; an explicit
+  `ROCKET_KEEP_MB` still wins, `0` clears), (2) scratch-free pack/rewrite
+  (`I8Context::plans` returns the geometry without BOs; build-time attention pack scratch
+  97.6 -> 0 MiB, expert slots 100 -> 13.7 MiB, `npu_bo` at build 1125 -> 941 MiB), (3) the
+  expert stream's record buffers are pooled across requests (the threads still are per
+  request) and the batch forward reuses one rayon pool on `Backbone`. Board gate
+  (AutoRound, `--device auto`, `taskset -c 0-3`, container stopped and restored): the
+  `LmHeadFile` mapping is 0 kB after each request, `RssFile` flat at 8.98 MB, two
+  responses byte-identical to the production image and to each other; live `npu BOs`
+  1,127 MiB then 1,136 MiB (one more small LRU class). `npu_bo` in the request line stays
+  the build-time figure; `ROCKET_MEM_LOG=1` prints the live set.
+
 - **Step 0 (shard streaming, 2026-11-14)**: `serve`/`decide` for Clef work directly from the
   AutoRound checkpoint (`-hf moeshawky/clef-omni-int8-autoround`, no `:quant` = snapshot
   download of the thinker shards, or `--model-dir <dir>`); no repack. `src/clef/autoround_store.rs`

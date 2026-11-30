@@ -182,7 +182,8 @@ partials, the host applies `a_scale * w_scale` and sums in f32.
 | `ROCKET_CLEF_DEPTH=N` | read-ahead buffers (default 8 x 4.57 MiB). |
 | `ROCKET_CLEF_CONSUMERS=N` | NPU expert consumers (1-6, default 3 = one per core). |
 | `ROCKET_PHASE_LOG=1|2` | one `clef phases [...]` line per request (2 adds a line per layer). |
-| `ROCKET_KEEP_MB` | scratch budget kept after a request (default 64; the contexts' per-shape scratch is dropped above it). |
+| `ROCKET_CLEF_KEEP_MB=N` | the thinker engine's NPU scratch budget kept after a request (default 128; an explicit `ROCKET_KEEP_MB` wins over the default, `0` clears). The per-shape sets are evicted least-recently-used until the budget fits. |
+| `ROCKET_KEEP_MB` | global scratch budget for the other engines (default 64; also the fallback for `ROCKET_CLEF_KEEP_MB` when set explicitly). |
 | `CLEF_PACK_NO_DIRECT=1` | read the pack buffered (+ fadvise) instead of O_DIRECT. |
 
 ### Board usage
@@ -1629,3 +1630,79 @@ env -u ROCKET_PLAN ROCKET_CLEF_PLAN=0 taskset -c 0-3 ./rocket-inference decide \
   --pack-dir /mnt/nvme/models/clef-pack-g128 --request "$REQ" --out alias0_152.json
 cmp default_152.json off_152.json && cmp default_152.json alias0_152.json
 ```
+
+## Shared-memory leak: the lm_head mapping (2026-11-30)
+
+`htop`'s SHR on a long-serving `serve -hf moeshawky/clef-omni-int8-autoround` process
+climbed steadily. The cause was not a device BO — the RK3588 kernel keeps DRM BOs out of
+`RssShmem` (the sample read 0 throughout) — but the **`LmHeadFile` mmap**.
+
+`ClefHead::forward` reads `thinker.lm_head.weight` rows for every option token through
+`LmHeadFile` (`src/clef/head.rs`), which maps the whole shard that holds the tensor
+(`model-00007-of-00008.safetensors`, 5.2 GB; the tensor is BF16 `[152064, 2048]` = 622.8 MB
+at file offset 3,329,558,016). The two `ShardStore` mappings of the same shard are
+`madvise(DONTNEED)`ed per layer (`release_resident`) and read 0 kB, but the head's mapping
+had no release call, so every request's rows (and the kernel's 64 KiB fault-around window)
+stayed resident for the process lifetime; the ceiling is the whole 623 MB tensor.
+
+Board evidence (pid of the live `home-llm-gateway-decision-1`, `smaps` of the shard-7
+mappings, one 2,548-token / 120-option request):
+
+| | before | after the request |
+|---|---|---|
+| `LmHeadFile` mapping rss | 1,484 kB | **18,352 kB** |
+| two `ShardStore` mappings | 0 / 16 kB | 0 / 16 kB |
+| `RssFile` / `RssShmem` | 15,124 / 0 kB | 32,184 / 0 kB |
+
+**Fix**: `LmHeadFile::release()` (the existing `SafeFile::release`, a `madvise(DONTNEED)`)
+called once per request after the head stage in `ClefModel::answer_inner` and
+`answer_encoded_inner`. The page cache keeps the pages; the next request minor-faults only
+the rows it reads. Tower shards already had this in `VisionTower::trim`/`AudioTower::trim`.
+
+## Scratch churn and pack scratch (same round)
+
+Four changes, all numerical no-ops:
+
+1. **`I8Context` LRU budget** (`matmul::int8::I8Context::trim_to_budget`): the cache was
+   capped at 32 shapes with insertion-order eviction and no byte budget, and Clef's trims
+   were all-or-nothing (`if scratch_bytes() > keep { clear_scratch() }`). With
+   `ROCKET_KEEP_MB=64`, the measured build-time scratch (97.6 MiB dense + 3x28.5 MiB
+   expert) was above every per-context budget, so **every request re-allocated, zeroed and
+   freed ~184 MiB of GEM BOs**. `trim_to_budget` keeps the least recently used shapes that
+   fit and evicts only the rest; `NpuWorker::trim`/`NpuDense::trim` use it.
+2. **Clef's own budget**: `ROCKET_CLEF_KEEP_MB` (else an explicit `ROCKET_KEEP_MB`, else
+   128 MiB). 128 fits the common working set (98 dense + 29 per expert context), so a
+   short/medium request no longer reallocates; `0` clears everything.
+3. **Scratch-free pack/rewrite**: `pack_weight`/`rewrite_weight` only need the per-worker
+   plan (n0, nsub, plan) for their scatter, but they called `scratch()` and so allocated a
+   full request-sized scratch set for the pack's nominal M, pinned for the process life.
+   `I8Context::plans()` returns the geometry without BOs and both paths use it. Build-time
+   device footprint: attention pack scratch 97.6 -> 0 MiB, expert slots 100 -> 13.7 MiB
+   (the weights alone), `npu_bo` at build 1125 -> 941 MiB.
+4. **Buffer/thread reuse**: the expert stream is still per request (its queues and threads
+   must be torn down to cancel speculation), but its `depth + consumers + converters`
+   record buffers are pooled in `PackEngine` and reused; a unit test counts allocations
+   (`a_second_request_reuses_the_expert_buffers`). The batch forward's rayon pool is
+   cached on `Backbone` (keyed by the thread count) instead of built per batch.
+
+**Board gate** (candidate host process on `/mnt/nvme/models/clef-omni-int8-autoround`,
+`--device auto`, `taskset -c 0-3`, the 2,548-token / 120-option probe; the live container
+was stopped for the run and restored healthy afterwards):
+
+| | before any request | after request 1 | after request 2 |
+|---|---|---|---|
+| `LmHeadFile` mapping rss | 576 kB | **0 kB** | **0 kB** |
+| `RssFile` | 46,584 kB | 8,980 kB | 8,980 kB |
+| `RssShmem` | 0 | 0 | 0 |
+| live `npu BOs` (`ROCKET_MEM_LOG=1`) | — | 1,127 MiB | 1,136 MiB |
+
+`peak_file_mib` during request 1 was 64.7 MiB (the head's rows) and the mapping went back
+to 0 afterwards. Both responses are **byte-identical** to the production container binary
+and to each other. `npu_bo` in the request line is the build-time figure (941 MiB); the
+live device set is the stderr `npu BOs ...` line. The 1,127 -> 1,136 MiB delta is one more
+small shape class retained by the LRU; the budgets cap the set (<= 128 MiB dense, <= 128/3
+per expert context, each a single shape minimum when one shape exceeds it).
+
+Reproduce: the probe body needs `"model"` and `"state"` plus the questions; 120 `choice`
+criteria over diverse vocabulary gave the file growth above. The live BO line needs
+`ROCKET_MEM_LOG=1`.
