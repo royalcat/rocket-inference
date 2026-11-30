@@ -1491,3 +1491,139 @@ stands at 1.39x / 1.12x).
 Left for R2: a Clef backend (`I8Context` projections + the host blocked attention)
 driving the same `BlockPlan` with `Mlp::None`, its router/expert mix running between
 blocks.
+
+## 26. Plan seam assessment: Qwen3.5 families (2026-11-30)
+
+The Qwen3.5-0.8B backbone serves two families — `intent` (the query planner, generated)
+and `decision` (d3, one prefill per question through
+`IntentModel::forward_last_normed`) — so one assessment covers both. **No code
+changed**; this section is the structural check against what `BlockPlan` can express,
+plus the numbers earlier rounds already measured. It closes the "port the remaining
+block-shaped models" question after V1a/V1b (the vision tower) and V2 (Gemma 4), and it
+sits here because §14 holds the intent numbers it quotes.
+
+### 26.1 The layer split: 18 Gated DeltaNet + 6 gated full attention
+
+Both families are 24-layer hybrid decoders whose `layer_types` are 18 ×
+`linear_attention` + 6 × `full_attention`, the full ones at indices 3, 7, … (log
+§14.1; d3-lite/nano share the intent model's Qwen3.5 backbone):
+
+| mixer | layers | what it computes | `BlockPlan`? |
+|---|---|---|---|
+| Gated DeltaNet | 18 (75 %) | a causal depthwise conv (k = 4), then `chunk_gated_delta_rule` at prefill / `recurrent_gated_delta_rule` at decode with a per-layer conv state and recurrent state, a gated RMSNorm and `out_proj` | **no**: a recurrence, not a pre-norm attention + MLP block. It stays family code, the same way Clef's router and expert mix do |
+| gated full attention | 6 (25 %) | a pre-norm block: 8 q / 2 kv heads of **head_dim 256**, zero-centered RMSNorm (`1 + w`) on the block and on q/k, **partial RoPE over 64 dims**, a `q_proj` that emits `[query, gate]` per head with `sigmoid(gate)` multiplying the attention output before `o_proj`, then the SwiGLU MLP shared with the GDN layers | nearly — four gaps and two conditions, §26.2 |
+
+The count that matters for the seam: with the fused NPU packs a layer issues four
+extension matmuls (fused q-k-v, `o`, gate-up, down; the GDN layers run `qkvz`, `out`,
+gate-up, down), so a 24-layer **prefill** is **96 NPU projection calls of which 24
+(25 %) sit in the six full-attention layers**. A plan can replace only those 24; the
+other 72 are in layers it cannot describe.
+
+Two placement facts sharpen the bound:
+
+- **The backbone attention is host-side in every configuration.** `npu` switches only
+  the projections (`proj3`/`proj_sel`); `GatedAttention::forward` calls flex's
+  `attention()` at prefill and an explicit matmul/softmax at decode. d3 has no
+  `--text-attn-device` (and rejects the vision/decode stage flags), and the intent
+  family's table says its mixer attention is CPU-only. A Qwen3.5 `Backend::attention`
+  would therefore be a *host* kernel — and every plan registered today binds the
+  resident fp16/int8 registry (the register ops validate each id's `(K, N)`), so
+  there is no plan path without `--npu` text.
+- **Intent's decode does not touch the NPU.** Under `--device auto` decode runs from
+  the f16 CPU copies (a single-token NPU matmul is 2.5x slower), and `npu` becomes
+  true only at `s > 1`, `--decode-device npu` or `--pure-npu`.
+
+### 26.2 What the six full layers need that `DenseSpec` does not have
+
+1. **Attention output gate (hard).** `q_proj` is `[hidden → 8 × 256 × 2]`: per head,
+   `[query, gate]`, and the gate multiplies the attention output. `DenseSpec` has no
+   gate slot, and the packed `qkv_fused` is `npu_pack3(q_proj, k_proj, v_proj)`, i.e.
+   its N axis is `[h0 q, h0 g, h1 q, h1 g, … (4096), k (512), v (512)]`.
+   `Qkv::Fused` splits a row as `[q (heads × head_dim), k, v]`, so it would read
+   `h0 q, h0 g, h1 q, …` as the query rows and lose the real second half: the weight
+   cannot be registered at all. `Qkv::Separate` cannot help either — the gate shares
+   the `q_proj` weight. `Backend::attention` cannot work around it (it receives q/k/v
+   values, never the gate), so this needs a `DenseSpec` gate slot or an
+   `Qkv::QkvGate`-style variant, plus the `sigmoid(gate) * attn_out` step before `o`.
+2. **Per-step KV append (hard, intent only).** `PlanOutput.kv` is a **cold-pass,
+   first-N** capture: `capture_rows` requires `pos0 == 0`, no prefix and
+   `rows ≤ record 0`. A decode call is one row on top of a prefix, so the row it just
+   computed cannot come back. The plan's `Prefix` is row-major
+   `[rows, kv_heads*head_dim]` while `IntentCache.kv` is `[b, kv, s, d]`, so a warm
+   schema also has to settle which layout holds the cache. d3 sets `keep_kv = false`
+   (nothing is retained between questions), so only intent needs this.
+3. **Zero-centered RMSNorm (hook).** `gamma = 1 + w` is expressible as the gamma
+   vector, and every norm in the block — input, q, k, v, pre-ffn — goes through
+   `Backend::rms_norm`. The formula matches (`x * (ms + eps)^-0.5 * gamma`), but the
+   reduction does not: `zc_norm3` composes `mul → mean_dim → sqrt → recip` while the
+   plan's `rms_norm_row` sums the row in order, so bit-exactness needs the override
+   (the hook Clef already uses for its f64-accumulated norm). No new API.
+4. **Partial RoPE (hook — and the zeroed-tail shortcut does not work).** `rope_row`
+   pairs `(j, j + head_dim/2)` over the *full* head from a `[rows, head_dim/2]` table.
+   The app slices the first 64 of 256 dims and rotate-halves that 64-wide view, i.e.
+   it pairs `(j, j + 32)` for `j < 32`. A tail of `cos 1 / sin 0` is the identity *for
+   the pair it feeds*, but the pair is the wrong one: dims 0..32 would rotate `x[j]`
+   against `x[j + 128]` instead of `x[j + 32]`, and dims 32..64 would pass through
+   unrotated. Expressible only as a `Backend::rope` override whose table carries the
+   real cos/sin in the first 32 columns (the rest unused) — an existing hook, no new
+   API.
+
+Two conditions rather than gaps: `Mlp::Silu` takes the **fused** gate-up weight (the
+`--npu` loader packs `gateup_fused`, so the block depends on that pack; there is no
+separate-gate/up SiLU arm — `Mlp::Gelu` is the separate-weight GELU form), and the mask
+is `AttnMask::None` for d3's bidirectional full layers (the vision tower already runs
+that form) while intent keeps `AttnMask::Causal`.
+
+### 26.3 Value: measured context and the ceiling
+
+Measured, on the board — all quoted from earlier rounds, **no new runs**:
+
+| family / gate | number |
+|---|---|
+| qwen3, 28/28 layers, NPU attention inside the seam (P3, idle board) | 65.30 / 64.79 / 66.09 s → 46.54 / 47.47 / 47.02 s = **1.39x** |
+| emb2 text, 24/24 layers, same run | `forward` 24.34 → 21.65 s (median) = **1.12x** |
+| Clef, 48/48 layers, dense attention sub-block only (`Mlp::None`; NPU int8 projections + host attention, R2b) | `cmp`-identical JSON, 59.2 → 54.3 s, 141.2 → 136.8 s, 167.0 → 161.0 s (**1.02-1.09x**, read as parity: the expert stream dominates) |
+| d3-lite, text 5 q / 6,546 tok (2026-11-01 window) | 113 s NPU (111-116) vs 197 s CPU; 347 MiB anon + 966.0 MiB BO after the memory round; 147.3 s compute / 160.2 s wall in the later contended window |
+| d3-lite, image 1,029 tok / video 1,720 tok | 46.3 s / 40.8 s NPU |
+| d3-lite, one 128-token question with the model resident | 1.98 s |
+| intent, 166-token prompt / 32 tokens | prefill 2.94 s + decode 8.71 s = **11.65 s** (3.7 tok/s); CPU f32 89.96 s (decode 82.05 s); `--pure-npu` 1.5 tok/s |
+
+Estimated — the layer split and the gaps above are code facts, the percentages are not:
+
+- **Decision.** At most 25 % of the layers and 25 % of the projection calls are
+  candidates. Amdahl on the most generous assumption — the six full layers are 25 % of
+  the wall *and* deliver qwen3's 1.39x — caps the pass at `1 / (0.75 + 0.25/1.39)` =
+  **1.075x**, and both premises fail: the GDN chunked delta-rule math, the shared MLP
+  and the glue are in the other 75 %, and the full layers' attention stays host-side,
+  which is not where qwen3's 1.39x came from. The closest precedent is Clef, whose plan
+  covers the *same kind* of sub-block on **all 48** layers and measured 1.02-1.09x; a
+  quarter of the layer count cannot beat that ceiling, so **~1.01-1.02x** — a few
+  percent at most.
+- **Intent.** It is decode-bound (8.71 s of the 11.65 s) and decode runs on the CPU, so
+  the seam's device path is not even active there. Prefill is 25 % of the run (2.94 s)
+  and only its six full layers are candidates, so the absolute ceiling is the same
+  Amdahl share (≈ 7 % of the prefill) ≈ **1.5-2 % of the total**. It gains nothing worth
+  the port.
+
+These families have no per-op phase timer (`ROCKET_PHASE_LOG` is Gemma 4's), so the
+seam's share was not measured directly; the estimate above is structural, bracketed by
+the three measured family numbers.
+
+### 26.4 Verdict: not ported
+
+`Family::supports_plan` stays `qwen3 | embeddinggemma | clef` and `--plan on|off` stays
+rejected for intent and decision (`--plan auto` is accepted as the generic default and
+registers nothing, printing no seam line). Re-open only if **decision latency** starts
+to matter, and then in this order, gated on the six full layers:
+
+1. the attention output gate — a `DenseSpec` gate slot or an `Qkv` variant that keeps
+   the per-head `[q, gate]` layout — and the `sigmoid(gate)` before `o`;
+2. the `Backend::rms_norm` (zc rounding) and `Backend::rope` (partial rotary) overrides
+   for the bit-identity gate; both hooks already exist;
+3. intent only: a suffix K-V capture on `PlanOutput` if its decode ever moves to the
+   NPU.
+
+Any real d3 win would more likely come from elsewhere — moving the six bidirectional
+full layers' attention to the NPU is a *placement* change with its own numerics gate
+(the op already supports the unmasked form), not a seam question — and intent's levers
+are the parked decode ones in the root `AGENTS.md`.

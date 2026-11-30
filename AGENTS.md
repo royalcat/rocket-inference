@@ -2927,6 +2927,30 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   single-fd multi-job submit, a vectorized de-tile, the parked CPU `sdot` int4 kernel.
   Details: log-gemma §28.
 
+- **Plan seam (V3, 2026-11-30, `plan-layer`): Qwen3.5 (intent/decision) assessed, not
+  ported.** Both families run the same 24-layer hybrid: **18 Gated DeltaNet + 6 gated
+  full attention** (indices 3, 7, …). `BlockPlan` describes a pre-norm attention + MLP
+  block, so the 18 GDN layers — a conv plus a chunked delta-rule recurrence with conv and
+  recurrent state — are out by construction; only the 6 full layers are candidates, i.e.
+  **24 of the 96 NPU projection calls a prefill issues (25 %)**. Two things `DenseSpec`
+  cannot express: the **attention output gate** (`q_proj` emits `[query, gate]` per head
+  and `sigmoid(gate)` multiplies the attention output; the packed `qkv_fused`'s N axis is
+  `[h0 q, h0 g, h1 q, h1 g, … , k, v]`, which `Qkv::Fused`'s `[q | k | v]` split reads as
+  gates among the queries, and `Backend::attention` never sees the gate) and, for intent
+  only, a **per-step KV append** (`capture_rows` is cold-pass first-N; d3 sets
+  `keep_kv = false`). Two existing hooks cover exactness: `Backend::rms_norm` (zc `1 + w`
+  and the reduction order) and `Backend::rope` (partial RoPE over 64 of 256 dims — a
+  zeroed cos/sin tail is **not** an identity here: the plan pairs `(j, j + head_dim/2)`
+  while the app pairs `(j, j + 32)`). Verdict: not ported; `--plan on|off` stays rejected.
+  Estimated ceiling (no new runs; the layer split and the gaps are code facts): a few
+  percent on d3's prefill — Amdahl caps it at 1.075x even if the 6 layers were 25 % of the
+  wall and got qwen3's 1.39x, and Clef's all-48-layer sub-block plan measured 1.02-1.09x,
+  so a quarter of that share is ~1.01-1.02x — and ~1.5-2 % on intent, which is decode-bound
+  on the CPU (8.71 of 11.65 s) and gains nothing. Measured context: d3-lite text 113 s NPU
+  vs 197 s CPU at 6,546 tokens, image 46.3 s, a 128-token resident request 1.98 s; intent
+  2.94 s prefill + 8.71 s decode. Re-open only if decision latency matters: gate, then the
+  two hooks, then intent's K/V append. Details: experiment-log §26.
+
 ## Vulkan GPU probe (closed, negative; log §13)
 
 - The board's GPU is reachable only through **Mesa panvk** (armbian 26.8.3 trixie, Mesa
