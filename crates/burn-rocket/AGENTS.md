@@ -111,7 +111,10 @@ global engine per op because the values-level helpers lock it themselves and
 `(K, N)` against the resident registry, so a mismatched pack fails at load; the qwen3
 op keeps its `causal_chunk` beside the block (`rocket_plan_run` carries no chunk width),
 the Gemma op takes the chunk per run (`chunk.max(1)`, the model's schedule) and its
-`--plan`/`ROCKET_PLAN` plumbing is unchanged.
+`--plan`/`ROCKET_PLAN` plumbing is unchanged. Both wrappers build a **single unprefixed
+record** with `capture_rows = 0` for the driver's multi-record call (`PlanRecord`,
+`Prefix`, `PlanOutput.kv`); that API is for direct driver consumers (the Clef engine,
+R2b), not for Burn tensors.
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
 bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 13,312 and
 1,082,368 values (dense and chunked attention paths), EmbeddingGemma 2 geometry

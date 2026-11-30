@@ -172,20 +172,55 @@ pub trait Backend {
     fn attention(&mut self, call: AttnCall<'_>) -> Result<Vec<f32>>;
 }
 
+/// One record's rows in a multi-record call.
+///
+/// A record is one independent sequence: its positions restart at the call's
+/// [`PlanInputs::pos0`] and attention never crosses a record boundary. The
+/// projections, norms and MLP still run over all records' rows at once.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanRecord<'a> {
+    /// The record's row count.
+    pub rows: usize,
+    /// Per-position RoPE rows `[rows, head_dim/2]`.
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+}
+
+/// Cached post-RoPE K/V rows that precede every record's suffix (a warm pass).
+///
+/// The rows are the sequence's first positions, so a prefixed call also passes
+/// `pos0 == rows`: the per-record key axis is `[prefix, record]` with
+/// `kv_start = 0` and `q_start = pos0`.
+#[derive(Clone, Copy, Debug)]
+pub struct Prefix<'a> {
+    /// `[rows, kv_heads*head_dim]` post-RoPE keys.
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub rows: usize,
+}
+
 /// One block's per-run inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct PlanInputs<'a> {
-    /// The block input `[s, hidden]`.
+    /// The block input `[s, hidden]`: the records' rows, concatenated in order.
     pub x: &'a [f32],
     /// The per-layer embedding input `[s, ple_dim]` (EmbeddingGemma 2); ignored by
     /// a block without a PLE sub-block.
     pub ple_i: Option<&'a [f32]>,
-    /// Per-position RoPE rows `[s, head_dim/2]`.
-    pub cos: &'a [f32],
-    pub sin: &'a [f32],
-    /// Query-chunk width: `0` (or `s <= chunk`) runs one whole-sequence attention
-    /// call, otherwise query blocks of `chunk` rows with a ragged tail.
+    /// The records, in row order. Their `rows` must sum to `x`'s row count.
+    pub records: &'a [PlanRecord<'a>],
+    /// The absolute position of every record's first suffix row: `0` without a
+    /// cached prefix, the prefix's row count with one (records restart here).
+    pub pos0: usize,
+    /// A cached K/V prefix shared by every record (a warm pass).
+    pub prefix: Option<Prefix<'a>>,
+    /// Query-chunk width: `0` (or a record's `rows <= chunk`) runs one whole-record
+    /// attention call, otherwise query blocks of `chunk` rows with a ragged tail.
     pub chunk: usize,
+    /// Capture record 0's first `capture_rows` post-RoPE K/V rows (a cold pass);
+    /// `0` disables it. Requires `pos0 == 0`, no prefix and at most record 0's
+    /// row count.
+    pub capture_rows: usize,
 }
 
 /// What one replay produced.
@@ -196,8 +231,12 @@ pub struct PlanOutput {
     /// The f32 elements that crossed the replay's step boundaries: every value a
     /// norm, activation, matmul or attention call wrote, plus the input rows and
     /// each attention call's `q`/`k`/`v` slices. In-place transforms (RoPE, the
-    /// residual adds, the layer scalar) allocate nothing and add nothing.
+    /// residual adds, the layer scalar) allocate nothing and add nothing; a
+    /// capture adds the K/V rows it copies.
     pub moved: u64,
+    /// `Some((k, v))` when [`PlanInputs::capture_rows`] is non-zero: record 0's
+    /// first `capture_rows` post-RoPE K/V rows, `[rows, kv_heads*head_dim]`.
+    pub kv: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 /// One attention call's row ranges `(q0, q1, k0, k1)`.
@@ -220,12 +259,32 @@ pub struct AttnChunk {
 ///   first query can still reach (the app's `causal_chunk_plan` convention);
 /// * [`AttnMask::Window`]`(w)`: `[q0 - w, q1 + w)` clamped to `s`;
 /// * [`AttnMask::None`]: the whole key axis.
+///
+/// This is [`chunk_plan_at`] over a standalone sequence (first query at position 0,
+/// `s` keys).
 pub fn chunk_plan(s: usize, chunk: usize, mask: AttnMask) -> Vec<AttnChunk> {
+    chunk_plan_at(s, chunk, mask, 0, s)
+}
+
+/// The block's query-chunk schedule over `s` rows whose first query sits at
+/// absolute position `q_base`, with `n_kv` keys on the axis.
+///
+/// `n_kv` may exceed `q_base + s`: a cached prefix precedes the rows, so a causal
+/// chunk's keys start at 0 and a band can reach back into the prefix. A key index
+/// is relative to the same axis the caller slices, and `q_base + i` is the absolute
+/// position of the chunk's query `i`.
+pub fn chunk_plan_at(
+    s: usize,
+    chunk: usize,
+    mask: AttnMask,
+    q_base: usize,
+    n_kv: usize,
+) -> Vec<AttnChunk> {
     let whole = AttnChunk {
         q0: 0,
         q1: s,
         k0: 0,
-        k1: s,
+        k1: n_kv,
     };
     if chunk == 0 || s <= chunk {
         return vec![whole];
@@ -236,10 +295,13 @@ pub fn chunk_plan(s: usize, chunk: usize, mask: AttnMask) -> Vec<AttnChunk> {
     while q0 < s {
         let q1 = (q0 + chunk).min(s);
         let (k0, k1) = match mask {
-            AttnMask::Causal => (0, q1),
-            AttnMask::CausalWindow(w) => (q0.saturating_sub(w.saturating_sub(1)), q1),
-            AttnMask::Window(w) => (q0.saturating_sub(w), (q1 + w).min(s)),
-            AttnMask::None => (0, s),
+            AttnMask::Causal => (0, q_base + q1),
+            AttnMask::CausalWindow(w) => (
+                (q_base + q0).saturating_sub(w.saturating_sub(1)),
+                q_base + q1,
+            ),
+            AttnMask::Window(w) => ((q_base + q0).saturating_sub(w), (q_base + q1 + w).min(n_kv)),
+            AttnMask::None => (0, n_kv),
         };
         out.push(AttnChunk { q0, q1, k0, k1 });
         q0 = q1;
@@ -327,6 +389,8 @@ impl BlockPlan {
     ///
     /// The op order is the model's: pre-norm, q|k|v, qk-(v-)norm, RoPE, attention,
     /// o, residual, [pre-norm, MLP, residual], [PLE, residual], layer scalar.
+    /// RoPE and attention are per record: every record rotates with its own tables
+    /// and sees only its own rows (preceded by the cached prefix, if any).
     pub fn run<B: Backend + ?Sized>(
         &self,
         backend: &mut B,
@@ -336,19 +400,53 @@ impl BlockPlan {
         let (hidden, eps) = (spec.hidden, spec.eps);
         let (h, kv, dh) = (spec.heads, spec.kv_heads, spec.head_dim);
         let qw = h * dh;
+        let kw = kv * dh;
         let half = dh / 2;
 
         if !inp.x.len().is_multiple_of(hidden) {
             return Err(Error::shape("plan").with_detail("x must be [s, hidden] rows"));
         }
         let s = inp.x.len() / hidden;
-        if inp.cos.len() != s * half || inp.sin.len() != s * half {
-            return Err(Error::shape("plan").with_detail("cos/sin must be [s, head_dim/2] rows"));
+        let total: usize = inp.records.iter().map(|r| r.rows).sum();
+        if total != s {
+            return Err(
+                Error::shape("plan").with_detail("the records must cover exactly [s, hidden] rows")
+            );
+        }
+        for (i, rec) in inp.records.iter().enumerate() {
+            if rec.rows == 0 {
+                return Err(Error::shape("plan").with_detail(format!("record {i} has no rows")));
+            }
+            if rec.cos.len() != rec.rows * half || rec.sin.len() != rec.rows * half {
+                return Err(Error::shape("plan").with_detail(format!(
+                    "record {i}: cos/sin must be [rows, head_dim/2] rows"
+                )));
+            }
+        }
+        if let Some(p) = inp.prefix {
+            if p.k.len() < p.rows * kw || p.v.len() < p.rows * kw {
+                return Err(Error::shape("plan")
+                    .with_detail("the prefix must hold [rows, kv_heads*head_dim] K/V rows"));
+            }
+            if inp.pos0 != p.rows {
+                return Err(Error::shape("plan").with_detail(
+                    "a prefixed call starts at the prefix's row count (pos0 == prefix.rows)",
+                ));
+            }
+        }
+        if inp.capture_rows > 0 {
+            let first = inp.records.first().map_or(0, |r| r.rows);
+            if inp.pos0 != 0 || inp.prefix.is_some() || inp.capture_rows > first {
+                return Err(Error::shape("plan").with_detail(
+                    "a capture needs pos0 = 0, no prefix and at most the first record's rows",
+                ));
+            }
         }
         if s == 0 {
             return Ok(PlanOutput {
                 values: Vec::new(),
                 moved: 0,
+                kv: None,
             });
         }
 
@@ -366,9 +464,34 @@ impl BlockPlan {
             Some(gamma) => rms(&v, gamma, dh, eps, &mut moved),
             None => v,
         };
-        rope_values(&mut q, inp.cos, inp.sin, s, h, dh);
-        rope_values(&mut k, inp.cos, inp.sin, s, kv, dh);
-        let attn = self.attention(backend, &q, &k, &v, s, inp.chunk, &mut moved)?;
+        let mut off = 0;
+        for rec in inp.records {
+            rope_values(
+                &mut q[off * qw..(off + rec.rows) * qw],
+                rec.cos,
+                rec.sin,
+                rec.rows,
+                h,
+                dh,
+            );
+            rope_values(
+                &mut k[off * kw..(off + rec.rows) * kw],
+                rec.cos,
+                rec.sin,
+                rec.rows,
+                kv,
+                dh,
+            );
+            off += rec.rows;
+        }
+        // A cold pass captures record 0's post-RoPE prefix rows before attention.
+        let mut kv_out = None;
+        if inp.capture_rows > 0 {
+            let n = inp.capture_rows * kw;
+            kv_out = Some((k[..n].to_vec(), v[..n].to_vec()));
+            moved += (2 * n) as u64;
+        }
+        let attn = self.attention(backend, &q, &k, &v, inp, &mut moved)?;
         drop((q, k, v));
         let o = self.mm(backend, spec.o, &attn, s, qw, &mut moved)?;
         drop(attn);
@@ -434,7 +557,11 @@ impl BlockPlan {
             }
         }
 
-        Ok(PlanOutput { values: act, moved })
+        Ok(PlanOutput {
+            values: act,
+            moved,
+            kv: kv_out,
+        })
     }
 
     /// One matmul through the backend (`moved` counts its output).
@@ -499,49 +626,88 @@ impl BlockPlan {
         }
     }
 
-    /// The attention schedule: each chunk goes to the backend with its absolute
-    /// offsets and the block's mask kind.
-    #[allow(clippy::too_many_arguments)]
+    /// The attention schedule: each record's chunks go to the backend with their
+    /// absolute offsets, the block's mask kind and — with a cached prefix — the
+    /// `[prefix, record]` key axis.
     fn attention<B: Backend + ?Sized>(
         &self,
         backend: &mut B,
         q: &[f32],
         k: &[f32],
         v: &[f32],
-        s: usize,
-        chunk: usize,
+        inp: PlanInputs<'_>,
         moved: &mut u64,
     ) -> Result<Vec<f32>> {
         let spec = &self.spec;
         let (h, kv, dh) = (spec.heads, spec.kv_heads, spec.head_dim);
         let (qw, kw) = (h * dh, kv * dh);
-        let chunks = chunk_plan(s, chunk, spec.attn_mask);
-        let whole = chunks.len() == 1;
-        let mut flat = Vec::with_capacity(s * qw);
-        for c in chunks {
-            let qc = &q[c.q0 * qw..c.q1 * qw];
-            let kc = &k[c.k0 * kw..c.k1 * kw];
-            let vc = &v[c.k0 * kw..c.k1 * kw];
-            *moved += (qc.len() + kc.len() + vc.len()) as u64;
-            let out = backend.attention(AttnCall {
-                q: qc,
-                k: kc,
-                v: vc,
-                heads: h,
-                kv_heads: kv,
-                head_dim: dh,
-                scale: spec.attn_scale,
-                mask: spec.attn_mask,
-                q_start: c.q0,
-                kv_start: c.k0,
-                whole,
-            })?;
-            if out.len() != (c.q1 - c.q0) * qw {
-                return Err(Error::shape("plan")
-                    .with_detail("an attention call must return [n_q, heads*head_dim]"));
+        let prefix = inp.prefix;
+        let shift = prefix.map_or(0, |p| p.rows);
+        // Without a prefix every record restarts at position 0; with one, the
+        // prefix occupies positions `0..shift` and every record starts at `pos0`.
+        let q_base = if prefix.is_some() { inp.pos0 } else { 0 };
+        let rows: usize = inp.records.iter().map(|r| r.rows).sum();
+        let mut flat = Vec::with_capacity(rows * qw);
+        // The cached prefix + one record's rows, reused across records (the same
+        // buffer shape Clef's engine keeps).
+        let mut ck = Vec::new();
+        let mut cv = Vec::new();
+        let mut off = 0;
+        for rec in inp.records {
+            let (keys, vals) = match prefix {
+                Some(p) => {
+                    let need = (p.rows + rec.rows) * kw;
+                    if ck.len() < need {
+                        ck.resize(need, 0.0);
+                        cv.resize(need, 0.0);
+                    }
+                    ck[..p.rows * kw].copy_from_slice(&p.k[..p.rows * kw]);
+                    cv[..p.rows * kw].copy_from_slice(&p.v[..p.rows * kw]);
+                    ck[p.rows * kw..need].copy_from_slice(&k[off * kw..(off + rec.rows) * kw]);
+                    cv[p.rows * kw..need].copy_from_slice(&v[off * kw..(off + rec.rows) * kw]);
+                    (&ck[..need], &cv[..need])
+                }
+                None => (
+                    &k[off * kw..(off + rec.rows) * kw],
+                    &v[off * kw..(off + rec.rows) * kw],
+                ),
+            };
+            let chunks = chunk_plan_at(
+                rec.rows,
+                inp.chunk,
+                spec.attn_mask,
+                q_base,
+                shift + rec.rows,
+            );
+            // Only the whole of a single, unprefixed record may use a backend's
+            // dense mask form.
+            let whole = inp.records.len() == 1 && prefix.is_none() && chunks.len() == 1;
+            for c in chunks {
+                let qc = &q[(off + c.q0) * qw..(off + c.q1) * qw];
+                let kc = &keys[c.k0 * kw..c.k1 * kw];
+                let vc = &vals[c.k0 * kw..c.k1 * kw];
+                *moved += (qc.len() + kc.len() + vc.len()) as u64;
+                let out = backend.attention(AttnCall {
+                    q: qc,
+                    k: kc,
+                    v: vc,
+                    heads: h,
+                    kv_heads: kv,
+                    head_dim: dh,
+                    scale: spec.attn_scale,
+                    mask: spec.attn_mask,
+                    q_start: q_base + c.q0,
+                    kv_start: c.k0,
+                    whole,
+                })?;
+                if out.len() != (c.q1 - c.q0) * qw {
+                    return Err(Error::shape("plan")
+                        .with_detail("an attention call must return [n_q, heads*head_dim]"));
+                }
+                *moved += out.len() as u64;
+                flat.extend_from_slice(&out);
             }
-            *moved += out.len() as u64;
-            flat.extend_from_slice(&out);
+            off += rec.rows;
         }
         Ok(flat)
     }
@@ -660,6 +826,10 @@ mod tests {
     struct Mock {
         widths: Vec<(u64, usize)>,
         steps: Vec<Step>,
+        /// The `k`/`v` slices each attention call received, for the record and
+        /// prefix wiring checks.
+        ks: Vec<Vec<f32>>,
+        vs: Vec<Vec<f32>>,
         /// The attention output width (`heads*head_dim`).
         qw: usize,
     }
@@ -669,6 +839,8 @@ mod tests {
             Self {
                 widths,
                 steps: Vec::new(),
+                ks: Vec::new(),
+                vs: Vec::new(),
                 qw,
             }
         }
@@ -687,10 +859,14 @@ mod tests {
             assert_eq!(a.len(), m * k, "mock matmul activation shape");
             let n = self.width(w.0);
             self.steps.push(Step::Matmul { slot: w.0, m, k });
-            // A value that depends on the slot and the row, not on `m`, so a
-            // chunked and a dense block see the same per-row inputs.
+            // A value that depends on the activation row and the slot, not on the
+            // row's position in the call, so a record produces the same rows alone
+            // and inside a multi-record batch.
             Ok((0..m * n)
-                .map(|i| (i % n) as f32 * 0.25 + w.0 as f32)
+                .map(|i| {
+                    let (row, col) = (i / n, i % n);
+                    a[row * k + col % k] * 0.5 + w.0 as f32
+                })
                 .collect())
         }
 
@@ -707,6 +883,8 @@ mod tests {
                 mask: call.mask,
                 whole: call.whole,
             });
+            self.ks.push(call.k.to_vec());
+            self.vs.push(call.v.to_vec());
             Ok((0..n_q * self.qw)
                 .map(|i| (i % self.qw) as f32 * 0.5)
                 .collect())
@@ -803,14 +981,45 @@ mod tests {
         )
     }
 
-    fn inputs<'a>(x: &'a [f32], cos: &'a [f32], sin: &'a [f32], chunk: usize) -> PlanInputs<'a> {
+    /// Identity RoPE tables for `rows` positions (`head_dim/2 == 2` in both
+    /// fixtures).
+    fn identity_rope(rows: usize) -> (Vec<f32>, Vec<f32>) {
+        (vec![1.0; rows * 2], vec![0.0; rows * 2])
+    }
+
+    /// One record over `x`'s rows, no prefix: the Burn wrappers' shape.
+    fn plan_inputs<'a>(
+        x: &'a [f32],
+        records: &'a [PlanRecord<'a>],
+        chunk: usize,
+    ) -> PlanInputs<'a> {
         PlanInputs {
             x,
             ple_i: None,
-            cos,
-            sin,
+            records,
+            pos0: 0,
+            prefix: None,
             chunk,
+            capture_rows: 0,
         }
+    }
+
+    /// The recorded attention calls as `(n_q, n_kv, q_start, kv_start, whole)`.
+    fn attn_calls(mock: &Mock) -> Vec<(usize, usize, usize, usize, bool)> {
+        mock.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Attn {
+                    n_q,
+                    n_kv,
+                    q_start,
+                    kv_start,
+                    whole,
+                    ..
+                } => Some((*n_q, *n_kv, *q_start, *kv_start, *whole)),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -980,9 +1189,14 @@ mod tests {
         let mut mock = qwen_mock();
         let s = 3;
         let x = vec![0.1f32; s * 8];
-        let (cos, sin) = (vec![1.0f32; s * 2], vec![0.0f32; s * 2]);
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
         let out = plan
-            .run(&mut mock, inputs(&x, &cos, &sin, 1024))
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
             .expect("the block runs");
         assert_eq!(out.values.len(), s * 8);
         assert_eq!(
@@ -1030,9 +1244,14 @@ mod tests {
         let mut mock = qwen_mock();
         let s = 2; // hidden 8, q 8, k/v 4, inter 12
         let x = vec![0.1f32; s * 8];
-        let (cos, sin) = (vec![1.0f32; s * 2], vec![0.0f32; s * 2]);
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
         let out = plan
-            .run(&mut mock, inputs(&x, &cos, &sin, 1024))
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
             .expect("the block runs");
         let want = (s * 8)              // input rows
             + (s * 8)                   // input norm
@@ -1055,9 +1274,14 @@ mod tests {
         let mut mock = qwen_mock();
         let s = 5;
         let x = vec![0.1f32; s * 8];
-        let (cos, sin) = (vec![1.0f32; s * 2], vec![0.0f32; s * 2]);
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
         let _ = plan
-            .run(&mut mock, inputs(&x, &cos, &sin, 2))
+            .run(&mut mock, plan_inputs(&x, &recs, 2))
             .expect("the block runs");
         // Query chunks [0,2), [2,4), [4,5) against their causal prefixes.
         let attn: Vec<_> = mock
@@ -1085,6 +1309,363 @@ mod tests {
         );
     }
 
+    /// Two records are two independent causal sequences: one attention call each,
+    /// over its own post-RoPE K/V — never the other record's rows.
+    #[test]
+    fn a_multi_record_call_attends_within_each_record_only() {
+        let plan = BlockPlan::new(qwen_spec(AttnMask::Causal)).expect("valid spec");
+        let (s0, s1) = (3usize, 4usize);
+        // Different content per row, so a leaked row would change the K/V.
+        let x: Vec<f32> = (0..(s0 + s1) * 8)
+            .map(|i| ((i % 8) as f32 - 3.5) * 0.1 + (i / 8) as f32 * 0.01)
+            .collect();
+        let (cos0, sin0) = identity_rope(s0);
+        let (cos1, sin1) = identity_rope(s1);
+        let recs = [
+            PlanRecord {
+                rows: s0,
+                cos: &cos0,
+                sin: &sin0,
+            },
+            PlanRecord {
+                rows: s1,
+                cos: &cos1,
+                sin: &sin1,
+            },
+        ];
+        let mut mock = qwen_mock();
+        let out = plan
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
+            .expect("the block runs");
+        assert_eq!(out.values.len(), (s0 + s1) * 8);
+        assert_eq!(
+            attn_calls(&mock),
+            vec![(s0, s0, 0, 0, false), (s1, s1, 0, 0, false)]
+        );
+
+        // Record 0's keys are the rows it produces alone (the projections, norms
+        // and RoPE are per row and the mock's matmul is position independent
+        // within a call), so no other record's rows leak in.
+        let mut alone = qwen_mock();
+        let rec0 = [PlanRecord {
+            rows: s0,
+            cos: &cos0,
+            sin: &sin0,
+        }];
+        plan.run(&mut alone, plan_inputs(&x[..s0 * 8], &rec0, 1024))
+            .expect("record 0 alone runs");
+        assert_eq!(mock.ks[0], alone.ks[0]);
+        assert_eq!(mock.vs[0], alone.vs[0]);
+        assert_eq!(mock.ks[1].len(), s1 * 4);
+        assert_eq!(mock.vs[1].len(), s1 * 4);
+    }
+
+    /// A cached prefix extends every record's key axis — `[prefix, record]` with
+    /// `kv_start = 0` and `q_start = pos0` — and never changes the record's own
+    /// rows.
+    #[test]
+    fn a_cached_prefix_precedes_every_records_keys() {
+        let plan = BlockPlan::new(qwen_spec(AttnMask::Causal)).expect("valid spec");
+        let (s0, s1, p) = (3usize, 4usize, 5usize);
+        let x: Vec<f32> = (0..(s0 + s1) * 8)
+            .map(|i| (i % 8) as f32 * 0.05 - 0.2 + (i / 8) as f32 * 0.01)
+            .collect();
+        let (cos0, sin0) = identity_rope(s0);
+        let (cos1, sin1) = identity_rope(s1);
+        let recs = [
+            PlanRecord {
+                rows: s0,
+                cos: &cos0,
+                sin: &sin0,
+            },
+            PlanRecord {
+                rows: s1,
+                cos: &cos1,
+                sin: &sin1,
+            },
+        ];
+        // The fixture's KV width is `kv_heads*head_dim = 4`.
+        let (pk, pv) = (vec![0.25f32; p * 4], vec![-0.5f32; p * 4]);
+        let prefix = Prefix {
+            k: &pk,
+            v: &pv,
+            rows: p,
+        };
+        let mut mock = qwen_mock();
+        let out = plan
+            .run(
+                &mut mock,
+                PlanInputs {
+                    x: &x,
+                    ple_i: None,
+                    records: &recs,
+                    pos0: p,
+                    prefix: Some(prefix),
+                    chunk: 1024,
+                    capture_rows: 0,
+                },
+            )
+            .expect("the block runs");
+        assert_eq!(out.values.len(), (s0 + s1) * 8);
+        assert_eq!(
+            attn_calls(&mock),
+            vec![(s0, p + s0, p, 0, false), (s1, p + s1, p, 0, false)]
+        );
+        for (i, keys) in mock.ks.iter().enumerate() {
+            assert_eq!(
+                keys[..p * 4],
+                pk[..],
+                "call {i} starts with the cached keys"
+            );
+            assert_eq!(mock.vs[i][..p * 4], pv[..]);
+        }
+
+        // The record rows after the prefix are exactly the unprefixed run's.
+        let mut alone = qwen_mock();
+        let rec0 = [PlanRecord {
+            rows: s0,
+            cos: &cos0,
+            sin: &sin0,
+        }];
+        plan.run(&mut alone, plan_inputs(&x[..s0 * 8], &rec0, 1024))
+            .expect("record 0 alone runs");
+        assert_eq!(mock.ks[0][p * 4..], alone.ks[0][..]);
+        assert_eq!(mock.vs[0][p * 4..], alone.vs[0][..]);
+
+        // Chunking inside a prefixed record keeps the prefix and slices the
+        // record's own causal key range after it.
+        let mut chunked = qwen_mock();
+        plan.run(
+            &mut chunked,
+            PlanInputs {
+                x: &x,
+                ple_i: None,
+                records: &recs,
+                pos0: p,
+                prefix: Some(prefix),
+                chunk: 2,
+                capture_rows: 0,
+            },
+        )
+        .expect("the chunked block runs");
+        assert_eq!(
+            attn_calls(&chunked),
+            vec![
+                (2, p + 2, p, 0, false),
+                (1, p + 3, p + 2, 0, false),
+                (2, p + 2, p, 0, false),
+                (2, p + 4, p + 2, 0, false)
+            ]
+        );
+
+        // A prefix must hold its rows and start at `pos0`.
+        let short = vec![0.0f32; (p - 1) * 4];
+        let inp = PlanInputs {
+            x: &x,
+            ple_i: None,
+            records: &recs,
+            pos0: p,
+            prefix: Some(Prefix {
+                k: &short,
+                v: &pv,
+                rows: p,
+            }),
+            chunk: 1024,
+            capture_rows: 0,
+        };
+        let err = plan
+            .run(&mut qwen_mock(), inp)
+            .expect_err("a short prefix is refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
+        let inp = PlanInputs { pos0: p - 1, ..inp };
+        let err = plan
+            .run(&mut qwen_mock(), inp)
+            .expect_err("a prefix that does not end at pos0 is refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
+    }
+
+    /// A cold pass captures record 0's first N post-RoPE K/V rows (and only those).
+    #[test]
+    fn a_cold_pass_captures_record_zeros_prefix_rows() {
+        let plan = BlockPlan::new(qwen_spec(AttnMask::Causal)).expect("valid spec");
+        let (s0, s1) = (3usize, 4usize);
+        let x: Vec<f32> = (0..(s0 + s1) * 8)
+            .map(|i| (i % 8) as f32 * 0.05 - 0.2 + (i / 8) as f32 * 0.01)
+            .collect();
+        let (cos0, sin0) = identity_rope(s0);
+        let (cos1, sin1) = identity_rope(s1);
+        let recs = [
+            PlanRecord {
+                rows: s0,
+                cos: &cos0,
+                sin: &sin0,
+            },
+            PlanRecord {
+                rows: s1,
+                cos: &cos1,
+                sin: &sin1,
+            },
+        ];
+        let inp = |capture_rows: usize| PlanInputs {
+            x: &x,
+            ple_i: None,
+            records: &recs,
+            pos0: 0,
+            prefix: None,
+            chunk: 1024,
+            capture_rows,
+        };
+
+        let none = plan
+            .run(&mut qwen_mock(), inp(0))
+            .expect("an uncaptured run works");
+        assert!(none.kv.is_none(), "no capture without capture_rows");
+
+        let two = plan
+            .run(&mut qwen_mock(), inp(2))
+            .expect("a 2-row capture works");
+        let (k2, v2) = two.kv.expect("a capture is returned");
+        assert_eq!(k2.len(), 2 * 4);
+        assert_eq!(v2.len(), 2 * 4);
+
+        let three = plan
+            .run(&mut qwen_mock(), inp(3))
+            .expect("a 3-row capture works");
+        let (k3, v3) = three.kv.clone().expect("a capture is returned");
+        assert_eq!(k2[..], k3[..2 * 4]);
+        assert_eq!(v2[..], v3[..2 * 4]);
+
+        // The captured rows are record 0's, at its own positions: a record-0-only
+        // run captures the same K/V.
+        let mut alone = qwen_mock();
+        let rec0 = [PlanRecord {
+            rows: s0,
+            cos: &cos0,
+            sin: &sin0,
+        }];
+        let out = plan
+            .run(
+                &mut alone,
+                PlanInputs {
+                    x: &x[..s0 * 8],
+                    ple_i: None,
+                    records: &rec0,
+                    pos0: 0,
+                    prefix: None,
+                    chunk: 1024,
+                    capture_rows: 3,
+                },
+            )
+            .expect("record 0 alone runs");
+        let (k0, v0) = out.kv.expect("a capture is returned");
+        assert_eq!(k3, k0);
+        assert_eq!(v3, v0);
+
+        // `moved` counts the captured rows (2 buffers x rows x kv width).
+        assert_eq!(three.moved - two.moved, 2 * 4);
+        assert_eq!(three.moved - none.moved, 3 * 2 * 4);
+
+        // A capture needs pos0 = 0, no prefix and at most record 0's rows.
+        let (pk, pv) = (vec![0.0f32; 5 * 4], vec![0.0f32; 5 * 4]);
+        let bad = [
+            PlanInputs {
+                pos0: 1,
+                capture_rows: 1,
+                ..inp(0)
+            },
+            PlanInputs {
+                pos0: 5,
+                prefix: Some(Prefix {
+                    k: &pk,
+                    v: &pv,
+                    rows: 5,
+                }),
+                capture_rows: 1,
+                ..inp(0)
+            },
+            PlanInputs {
+                capture_rows: s0 + 1,
+                ..inp(0)
+            },
+        ];
+        for (i, inp) in bad.into_iter().enumerate() {
+            let err = plan
+                .run(&mut qwen_mock(), inp)
+                .expect_err("an invalid capture is refused");
+            assert_eq!(err.status(), crate::error::Status::Shape, "case {i}");
+        }
+    }
+
+    /// The dense mask form (`whole`) is only for one unprefixed record in one call.
+    #[test]
+    fn the_dense_mask_form_is_only_for_a_whole_single_record() {
+        let plan = BlockPlan::new(qwen_spec(AttnMask::Causal)).expect("valid spec");
+        let s = 4;
+        let x = vec![0.1f32; s * 8];
+        let (cos, sin) = identity_rope(s);
+        let rec = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
+
+        let mut mock = qwen_mock();
+        plan.run(&mut mock, plan_inputs(&x, &rec, 1024))
+            .expect("the block runs");
+        assert_eq!(attn_calls(&mock), vec![(s, s, 0, 0, true)]);
+
+        // A chunk below the record width is a block call.
+        let mut mock = qwen_mock();
+        plan.run(&mut mock, plan_inputs(&x, &rec, 2))
+            .expect("the chunked block runs");
+        assert!(attn_calls(&mock).iter().all(|c| !c.4));
+
+        // Two records are two block calls.
+        let (cos1, sin1) = identity_rope(2);
+        let two = [
+            PlanRecord {
+                rows: s,
+                cos: &cos,
+                sin: &sin,
+            },
+            PlanRecord {
+                rows: 2,
+                cos: &cos1,
+                sin: &sin1,
+            },
+        ];
+        let x2 = vec![0.1f32; (s + 2) * 8];
+        let mut mock = qwen_mock();
+        plan.run(&mut mock, plan_inputs(&x2, &two, 1024))
+            .expect("the two-record block runs");
+        assert_eq!(
+            attn_calls(&mock),
+            vec![(s, s, 0, 0, false), (2, 2, 0, 0, false)]
+        );
+
+        // One record with a cached prefix is a block call too.
+        let (pk, pv) = (vec![0.0f32; 3 * 4], vec![0.0f32; 3 * 4]);
+        let mut mock = qwen_mock();
+        plan.run(
+            &mut mock,
+            PlanInputs {
+                x: &x,
+                ple_i: None,
+                records: &rec,
+                pos0: 3,
+                prefix: Some(Prefix {
+                    k: &pk,
+                    v: &pv,
+                    rows: 3,
+                }),
+                chunk: 1024,
+                capture_rows: 0,
+            },
+        )
+        .expect("the prefixed block runs");
+        assert_eq!(attn_calls(&mock), vec![(s, 3 + s, 3, 0, false)]);
+    }
+
     #[test]
     fn a_gemma_block_replays_its_norms_post_norms_and_ple() {
         let plan = BlockPlan::new(gemma_spec()).expect("the gemma spec is valid");
@@ -1092,16 +1673,23 @@ mod tests {
         let s = 2;
         let x = vec![0.25f32; s * 8];
         let ple = vec![0.5f32; s * 4];
-        let (cos, sin) = (vec![1.0f32; s * 2], vec![0.0f32; s * 2]);
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
         let out = plan
             .run(
                 &mut mock,
                 PlanInputs {
                     x: &x,
                     ple_i: Some(&ple),
-                    cos: &cos,
-                    sin: &sin,
+                    records: &recs,
+                    pos0: 0,
+                    prefix: None,
                     chunk: 512,
+                    capture_rows: 0,
                 },
             )
             .expect("the block runs");
@@ -1153,9 +1741,14 @@ mod tests {
         let mut mock = qwen_mock();
         let s = 2;
         let x = vec![0.1f32; s * 8];
-        let (cos, sin) = (vec![1.0f32; s * 2], vec![0.0f32; s * 2]);
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
         let out = plan
-            .run(&mut mock, inputs(&x, &cos, &sin, 1024))
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
             .expect("the block runs");
         assert_eq!(out.values.len(), s * 8);
         let slots: Vec<u64> = mock
@@ -1180,13 +1773,20 @@ mod tests {
         let s = 2;
         let x = vec![0.25f32; s * 8];
         let ple = vec![0.5f32; s * 4];
-        let (cos, sin) = (vec![1.0f32; s * 2], vec![0.0f32; s * 2]);
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
         let inp = PlanInputs {
             x: &x,
             ple_i: Some(&ple),
-            cos: &cos,
-            sin: &sin,
+            records: &recs,
+            pos0: 0,
+            prefix: None,
             chunk: 512,
+            capture_rows: 0,
         };
         let a = plan_unit
             .run(&mut gemma_mock(), inp)
@@ -1230,16 +1830,50 @@ mod tests {
         let mut mock = qwen_mock();
         let x = vec![0.1f32; 3 * 8];
         // RoPE rows must cover every position.
+        let (cos, sin) = (vec![1.0f32; 4], vec![0.0f32; 4]);
+        let recs = [PlanRecord {
+            rows: 3,
+            cos: &cos,
+            sin: &sin,
+        }];
         let err = plan
-            .run(&mut mock, inputs(&x, &[1.0; 4], &[0.0; 4], 1024))
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
             .expect_err("a short cos table is refused");
         assert_eq!(err.status(), crate::error::Status::Shape);
         assert!(err.to_string().contains("cos/sin"), "{err}");
 
+        // The records must cover the input rows, and a record needs rows.
+        let (cos, sin) = identity_rope(3);
+        let recs = [PlanRecord {
+            rows: 2,
+            cos: &cos,
+            sin: &sin,
+        }];
+        let err = plan
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
+            .expect_err("records that do not cover x are refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
+        assert!(err.to_string().contains("cover"), "{err}");
+        let empty = [PlanRecord {
+            rows: 0,
+            cos: &[],
+            sin: &[],
+        }];
+        let err = plan
+            .run(&mut mock, plan_inputs(&[], &empty, 1024))
+            .expect_err("a record without rows is refused");
+        assert_eq!(err.status(), crate::error::Status::Shape);
+
         // A PLE block needs its per-layer input.
         let plan = BlockPlan::new(gemma_spec()).expect("valid spec");
+        let (cos, sin) = identity_rope(3);
+        let recs = [PlanRecord {
+            rows: 3,
+            cos: &cos,
+            sin: &sin,
+        }];
         let err = plan
-            .run(&mut gemma_mock(), inputs(&x, &[1.0; 6], &[0.0; 6], 512))
+            .run(&mut gemma_mock(), plan_inputs(&x, &recs, 512))
             .expect_err("a missing ple_i is refused");
         assert_eq!(err.status(), crate::error::Status::Shape);
     }

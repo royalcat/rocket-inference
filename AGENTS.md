@@ -2667,6 +2667,32 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   PASS; qwen3 `--device npu --dtype f32` default vs `ROCKET_PLAN=0` and emb2
   `--attn-chunk 512` ditto are `cmp`-identical at 13/2,777 and 14/2,587 tokens. Details:
   log §25. Next: R2, a Clef backend over the same `BlockPlan` with `Mlp::None`.
+- **Plan seam (R2a, 2026-11-30, `plan-layer`): the block plan replays several records and
+  a cached K/V prefix.** `PlanInputs` gains `records: &[PlanRecord { rows, cos, sin }]`
+  (their `rows` must sum to `x`'s), `pos0`, `prefix: Option<Prefix { k, v, rows }>` and
+  `capture_rows`; `PlanOutput` gains `kv: Option<(k, v)>`. The projections, norms and MLP
+  still run over the concatenated rows; RoPE is per record with that record's tables and
+  attention is per record — one `AttnCall` sequence inside each record's row range, its
+  keys being its own post-RoPE rows preceded by the prefix (`kv_start = 0`,
+  `q_start = pos0 + chunk offset`; `pos0` must equal `prefix.rows`), never another
+  record's. `chunk_plan` is now `chunk_plan_at(s, chunk, mask, q_base, n_kv)` with the
+  schedule relative to the caller's axis, so chunked prefixed records slice
+  `[0, q1_abs)` (a band can reach back into the prefix). `capture_rows` (cold pass)
+  copies record 0's first N post-RoPE K/V rows into `PlanOutput.kv`, requires
+  `pos0 = 0`/no prefix/`N <= records[0].rows`, and adds `2*N*kv_width` to `moved`;
+  `whole` stays true only for one unprefixed record in one call. The Burn wrappers pass
+  one unprefixed record with no capture, so their outputs and counters are unchanged.
+  Host: `rocket-npu` 290 tests (mock-backend coverage: two records never cross-attend and
+  record 0's keys equal its solo run, a 5-row prefix gives `n_kv = 5 + rows` with
+  `q_start = pos0`, the prefixed chunk schedule, capture equality/refusals/`moved`, the
+  `whole` table), `burn-rocket` 16, app 388 (26 ignored), fmt/clippy clean host +
+  aarch64, release cross-builds of `rocket-inference` and `plan_selftest`. Board
+  (`/root/rocket-plan/`, services left running): `plan_selftest 1024 13` 0 differing of
+  13,312 / 1,082,368 and `plan_selftest gemma 13 512 0|1` 0 of 6,656 / 279,040 PASS;
+  qwen3 default vs `ROCKET_PLAN=0` `cmp`-identical at 3 and 2,777 tokens (plan seam
+  28/28; 46.5 s / 59.7 tok/s vs 65.3 s / 42.5 tok/s) and emb2 `--attn-chunk 512`
+  `cmp`-identical at 4 and 2,587 tokens (seam 24/24; forward 21.0 vs 23.1 s). Next: R2b,
+  the Clef engine as a `BlockPlan` backend (`Mlp::None`) using this API.
 
 ## Vulkan GPU probe (closed, negative; log §13)
 

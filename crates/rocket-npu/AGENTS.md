@@ -48,9 +48,9 @@ The parity oracle needs a host build of the C library pinned at `88cae6d`; see
 
 One `BlockPlan` is a pre-norm dense decoder block replayed in the driver: pre-attention
 RMSNorm, `Qkv::{Fused,Separate}`, the qk-(v-)norms, RoPE, the **attention schedule**
-(`chunk_plan`: whole sequence at/below the chunk width, else query chunks with the
-causal / causal-window / band / full key range), the o projection with an optional
-post-norm before the residual (EmbeddingGemma 2), a dense `Mlp::{Silu,Gelu}` or
+(`chunk_plan`/`chunk_plan_at`: whole sequence at/below the chunk width, else query
+chunks with the causal / causal-window / band / full key range), the o projection with an
+optional post-norm before the residual (EmbeddingGemma 2), a dense `Mlp::{Silu,Gelu}` or
 `Mlp::None` (Clef stops after the attention residual and runs its own router + experts),
 the PLE residual, and `x * layer_scalar`. The two device primitives come from the
 caller's `Backend` (`matmul(WeightSlot, …)` + `attention(AttnCall)`, where an `AttnCall`
@@ -58,14 +58,29 @@ is one query chunk with its absolute `q_start`/`kv_start`, the mask kind and a `
 flag for the dense mask variants) — `WeightSlot` is an opaque caller-owned id, so the
 driver never touches a registry. `PlanOutput.moved` is the documented crossing count
 (every value a norm/activation/matmul/attention call wrote, plus the input rows and each
-attention call's q/k/v slices; in-place transforms add nothing).
+attention call's q/k/v slices; in-place transforms add nothing; a capture adds the rows
+it copies).
+
+`PlanInputs` is multi-record (R2a): `records: &[PlanRecord { rows, cos, sin }]` covering
+`x`'s rows, RoPE per record with that record's tables, and attention per record — one
+`AttnCall` sequence per record, never across a record boundary — with `pos0` the first
+row's absolute position. `prefix: Option<Prefix { k, v, rows }>` is a cached post-RoPE
+K/V block that precedes every record's keys (a warm pass; `pos0` must equal `prefix.rows`,
+`kv_start = 0`, `q_start = pos0 + chunk offset`), and `capture_rows` copies record 0's
+first N post-RoPE K/V rows into `PlanOutput.kv` (a cold pass; needs `pos0 = 0`, no prefix,
+and `capture_rows <= records[0].rows`). The record keys are loop-local: a record's keys
+are its own post-RoPE rows (preceded by the prefix) and chunk key ranges come from
+`chunk_plan_at` over the combined axis. `whole` is true only for one unprefixed record in
+one call.
 
 `burn-rocket`'s plan ops register a `DenseSpec` and replay it through `EngineOps`
 (`ext.rs`), which locks the global engine per op — the engine mutex is not reentrant, so
 a block run is a sequence of short critical sections, one per op, exactly like the per-op
-path. The unit tests here pin the schedule (`chunk_plan` vs the app's
-`causal_chunk_plan` and `TextAttention::forward`) and the op order/offsets with a
-counting mock backend.
+path. Their wrappers build a single unprefixed record with `capture_rows = 0`, so their
+behaviour and counters are unchanged. The unit tests here pin the schedule (`chunk_plan`
+vs the app's `causal_chunk_plan` and `TextAttention::forward`), the op order/offsets with
+a counting mock backend, and the multi-record/prefix/capture wiring (per-record
+attention and K/V, prefix row counts and offsets, capture validation and `moved`).
 
 ## Known issues
 

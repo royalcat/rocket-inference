@@ -28,7 +28,7 @@ use burn::tensor::{DType, Tensor, TensorData};
 use half::{bf16, f16};
 use rocket_npu::plan::exec::{gelu_mul_values, rms_norm_values, rope_values, silu_mul_values};
 use rocket_npu::plan::{
-    AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, Ple, Qkv, WeightSlot,
+    AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanRecord, Ple, Qkv, WeightSlot,
 };
 
 use crate::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
@@ -2648,6 +2648,13 @@ fn plan_run_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor, id: u64) -> Fl
     let (_, cosv) = to_host_f32(cos, "plan cos");
     let (_, sinv) = to_host_f32(sin, "plan sin");
 
+    // The Burn plan ops replay one record; the driver's multi-record / cached
+    // prefix API is for direct consumers (Clef).
+    let records = [PlanRecord {
+        rows: s,
+        cos: &cosv,
+        sin: &sinv,
+    }];
     let out = plan
         .block
         .run(
@@ -2655,9 +2662,11 @@ fn plan_run_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor, id: u64) -> Fl
             PlanInputs {
                 x: &act,
                 ple_i: None,
-                cos: &cosv,
-                sin: &sinv,
+                records: &records,
+                pos0: 0,
+                prefix: None,
                 chunk: plan.causal_chunk,
+                capture_rows: 0,
             },
         )
         .unwrap_or_else(|err| panic!("NPU plan id {id} run failed: {err}"));
@@ -2861,15 +2870,22 @@ fn gemma_plan_run_impl(
 
     // `TextAttention::forward` chunks at `chunk.max(1)`; the driver's schedule
     // treats `chunk == 0` as one whole-sequence call.
+    let records = [PlanRecord {
+        rows: s,
+        cos: &cosv,
+        sin: &sinv,
+    }];
     let out = plan
         .run(
             &mut EngineOps,
             PlanInputs {
                 x: &act,
                 ple_i: Some(&ple),
-                cos: &cosv,
-                sin: &sinv,
+                records: &records,
+                pos0: 0,
+                prefix: None,
                 chunk: chunk.max(1),
+                capture_rows: 0,
             },
         )
         .unwrap_or_else(|err| panic!("NPU gemma plan id {id} run failed: {err}"));
