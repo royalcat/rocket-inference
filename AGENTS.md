@@ -2910,6 +2910,23 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   CPU text does load and prints `vision: plan seam skipped (--plan on, needs --dtype f32
   + fused glue)`. Details: log-gemma §27.
 
+- **Plan seam (V2, 2026-11-30, `plan-layer`): Gemma 4 assessed, not ported.** E2B QAT
+  mobile, `--device auto --defer-towers`, `ROCKET_PHASE_LOG=1`, shared board (services
+  running): a decode token is **466 ms** forward + 62 ms logits + 1 ms sample with **207
+  int8 calls / 12,748 jobs**. Per int8 call, worker-summed (wall = sum / 3): pack 0.052,
+  emit 0.347, submit 0.057, wait 2.703, de-tile 0.097, fan-out 0.185 ms = 3.441. Host-side
+  driver work (no wait) 0.738 × 207 = **51 ms wall (11 %)**, hardware wait 2.703 × 207 =
+  **186 ms wall (40 %)**, the remaining ~229 ms the QAT quantize/epilogue and glue. The
+  seam removes only flex's framing per `lin` (tens of µs at M = 1 → 2-10 ms/token,
+  **0.5-2 %**), never emit/fan-out/pack/de-tile/wait — those are inside `I8Context`.
+  Prefill agrees: E4B 1,073 tokens is 61.5 s = 32 s in-driver + 9.8 s quantize/epilogue +
+  ~8 s de-tile (the 66 s profile: 40.7 / 9.8 / 24.8 s summed). Blockers: KV sharing
+  (E2B: layers 15-34 read 13/14), a decode K/V capture form (`capture_rows` is cold-pass,
+  first-N only) and int8 slots; ceiling ≤ 5 % of decode. The levers that pay instead:
+  fused q|k|v and gate|up (207 → ~100 calls = 76 ms worker-summed = 25 ms wall = 5 %),
+  single-fd multi-job submit, a vectorized de-tile, the parked CPU `sdot` int4 kernel.
+  Details: log-gemma §28.
+
 ## Vulkan GPU probe (closed, negative; log §13)
 
 - The board's GPU is reachable only through **Mesa panvk** (armbian 26.8.3 trixie, Mesa

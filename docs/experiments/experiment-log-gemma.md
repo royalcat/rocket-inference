@@ -2853,3 +2853,128 @@ cmp /tmp/v_off.json /tmp/v_on.json        # silent
 # ... and --video data/test.mp4, --plan auto|off, ROCKET_PLAN=0, ROCKET_NPU_TOWERS=0
 taskset -c 0-3 ./plan_selftest vision 13  # RESULT: PASS
 ```
+
+## 28. Plan seam assessment: Gemma 4 (2026-11-30)
+
+The seam now covers qwen3, the EmbeddingGemma 2 text backbone and vision tower,
+and Clef's dense attention block. This section records whether Gemma 4 is worth
+porting before any code is written; **no code changed** for this assessment. The
+numbers are the `gen` phase counters (`ROCKET_PHASE_LOG=1`) from the V1b board
+binary (`/root/rocket-v1b/rocket-inference`, which has no Gemma 4 wiring), model
+`/mnt/nvme/models/gemma-4-E2B-it-qat-mobile` (the QAT per-channel int8 preset:
+prefill and decode on the NPU, 3 workers), `--device auto --defer-towers`,
+`taskset -c 0-3`, with the live services running. These are samples from a
+shared, loaded board: the conclusion rests on the phase counters, not on wall
+noise.
+
+### 28.1 Decode: 207 int8 calls, 466 ms per token
+
+| quantity (one decode token) | value |
+|---|---|
+| forward | 466 ms |
+| logits (tied 2-bit head, measured separately) | 62 ms |
+| sample | 1 ms |
+| int8 `I8Context` calls | 207 |
+| int8 jobs submitted | 12,748 (61.6 per call) |
+
+Per int8 call, worker-summed (the counters sum the 3 workers, so a balanced wall
+estimate is the total / 3): pack 0.052, emit 0.347, submit 0.057,
+**wait 2.703**, de-tile 0.097, fan-out 0.185 ms = 3.441 ms.
+
+- **Host-side driver work** (pack + emit + submit + de-tile + fan-out, i.e.
+  everything outside the hardware wait): 0.738 ms × 207 = **153 ms
+  worker-summed ≈ 51 ms wall ≈ 11 %** of the 466 ms forward.
+- **Hardware wait**: 2.703 ms × 207 = **559 ms worker-summed ≈ 186 ms wall ≈
+  40 %**.
+- The two together are ≈ 51 %; the remaining ≈ 229 ms is the host
+  quantize/epilogue `matmul_qat` runs around every call, the attention/glue and
+  flex's framing of the block. (12,748 jobs over 466 ms is a 36.6 µs average job
+  slot. The balance estimate is a floor: the 2026-11-13 round measured the
+  slowest worker ~25 % above the mean.)
+
+### 28.2 The seam removes flex's framing, not the int8 context's phases
+
+A plan op replaces a block's per-op sequence with one extension call and replays
+it over plain `f32` slices through the driver's host kernels. For Gemma 4 the
+only term that changes is flex's framing around each `lin` — the `RocketOps`
+dispatch, the engine lock, the tensor argument marshalling — a few tens of µs at
+M = 1, i.e. **2-10 ms/token ≈ 0.5-2 %** of 466 ms. Emit/fan-out/pack/submit/
+de-tile/wait live inside `I8Context::matmul`, below the seam, and stay. The
+≈ 229 ms remainder would barely move either: a QAT-capable plan still runs the
+same activation quantize and per-channel epilogue (its Burn registrations bind
+the resident **fp16** registry, or a family-owned backend calls `I8Context` with
+the int8 weights — either way the arithmetic is the same).
+
+The seams that paid did so because the work *was* host-side: qwen3 1.39x, the
+emb2 text backbone 1.12x, the emb2 vision block 1.34x (the P1/P2/V1b rounds in
+the root `AGENTS.md`; log-gemma §27), each replacing 4-8 device crossings per
+block plus flex's single-threaded scalar glue. Gemma 4 decode has 207 small
+calls whose cost is already half inside the int8 context, and its glue is thin.
+
+### 28.3 Prefill is the same story
+
+| profile | wall | in-driver matmul | host quantize/epilogue | int8 de-tile |
+|---|---|---|---|---|
+| E2B, 16-token prompt | 1.9 s | 0.8 s | 0.2 s (convert) | 0.1 s summed |
+| E4B, 1,073 tokens (66 s profile) | 66 s | 40.7 s | 9.8 s | 24.8 s summed |
+| E4B, 1,073 tokens (after P2/P3) | 61.5 s | 32.0 s | — | 25.4 s summed (~8 s wall) |
+
+The E2B run submits 311 calls / 16,998 jobs; its worker-summed int8 phases are
+emit 0.1 s, wait 0.8 s, de-tile 0.1 s, fan-out 0.1 s. The E4B rows are the
+2026-11-13 rounds recorded in the root `AGENTS.md` (the double-buffered batches
+and the blocked de-tile are what moved 66 → 61.5 s).
+
+At prefill the big terms are the in-driver matmul (32 s of the 61.5 s), the host
+quantize/epilogue (9.8 s) and the de-tile (~8 s wall), none of which a plan
+changes; flex's framing of ~342 calls is ~10-30 ms, i.e. **0.02-0.05 %** of the
+pass. The plan seam's prefill value for qwen3/emb2/Clef came from host glue that
+Gemma 4 does not have on this path.
+
+### 28.4 Verdict: not ported
+
+A Gemma 4 plan needs three things `DenseSpec` cannot express today:
+
+- **KV sharing**: E2B's layers 15-34 read layer 13/14's full-length K/V. The plan
+  builds K/V from the block's own q|k|v, and its `Prefix` is positioned *before*
+  the record (`pos0 == prefix.rows`), so "keys at the same positions as my
+  queries, produced by another layer" has no form.
+- **Decode K/V append**: `capture_rows` only works on a cold pass (`pos0 == 0`,
+  no prefix) and copies the *first* N rows, so a one-row call on top of a KV
+  prefix cannot return the row it just computed.
+- **QAT int8 weights**: see §28.2 — new int8 slots in the Burn registries or a
+  family-owned `Backend` (the Clef route), plus the same host epilogue.
+
+The rest of the block is already covered (`Mlp::Gelu`, qk-norms,
+`post_attn_norm`/`post_ffn_norm`, the PLE residual, `layer_scalar`, and
+`RopeSpec::Slice` carrying precomputed p-RoPE tables), so the surface above buys
+a ceiling of **≤ 5 %** of decode against a 40 % hardware-wait floor.
+
+The levers that would pay instead, in order:
+
+1. **Fused q|k|v and gate|up** (207 → ~100 calls, one activation quantize per
+   group instead of one per projection): about half of the five per-call fixed
+   terms, 0.738 ms × ~103 ≈ 76 ms worker-summed ≈ 25 ms wall ≈ **5 %** of the
+   forward; the E4B round estimated -0.1 s/token for the same change. The QAT
+   adapter sees the three tensors one at a time, so it needs buffering.
+2. **Single-fd multi-job submit** to balance the 3 cores per job rather than per
+   call (the slowest worker ran ~25 % above the mean); the kernel-scheduling
+   microbenchmark comes first.
+3. **A vectorized de-tile** (25.4 s worker-summed, ~8 s wall at 1,073 tokens).
+4. The parked **CPU `sdot` int4 decode kernel** (est. 3+ tok/s) — the only lever
+   that removes the 40 % NPU wait by not using the NPU for decode at all.
+
+The seam is not on that list. Re-open this only if a Gemma 4 plan is wanted for a
+reason other than speed (e.g. one shared executor across families).
+
+### 28.5 Reproduce
+
+```sh
+# board (cores 0-3, services running); the phase line prints the per-token
+# forward/logits/sample times and the int8 pack/emit/submit/wait/de-tile/fan-out
+# counters when gen exits
+cd /root/rocket-v1b
+ROCKET_PHASE_LOG=1 taskset -c 0-3 ./rocket-inference gen \
+    --model-dir /mnt/nvme/models/gemma-4-E2B-it-qat-mobile \
+    --device auto --defer-towers --text "What is the capital of France?" \
+    --max-new-tokens 16
+```
