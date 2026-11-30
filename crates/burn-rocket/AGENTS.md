@@ -95,9 +95,10 @@ takes the block's per-layer input and the attention chunk width per call and rep
 `rms_norm -> q|k|v -> qk-norm -> v-norm -> rope -> bidirectional attention (sliding
 band or none, whole-sequence or per query chunk) -> o -> residual -> gelu MLP ->
 residual -> PLE gate/gelu/projection/norm -> residual -> layer scalar`, with
-`crate::host::gelu_mul`, `rms_norm_values` (scale-free for `v`), `rope_values` and
-`attention_values`. Activations are f32 (the f32 NPU body); a plan lives for the process
-lifetime, like the weights, and the two families have separate id spaces.
+`rocket_npu::plan::host::gelu_mul`, `rocket_npu::plan::exec::{rms_norm_values, rope_values}`
+(scale-free for `v`) and `attention_values`. Activations are f32 (the f32 NPU body); a
+plan lives for the process lifetime, like the weights, and the two families have
+separate id spaces.
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
 bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 1,792 and
 270,592 values (dense and chunked attention paths), EmbeddingGemma 2 geometry

@@ -27,6 +27,9 @@
 //!   with its multicore pool and the int8-out depthwise requant, the PPU
 //!   MaxPool/AveragePool family (int8/uint8 included) and the integer-factor
 //!   upsample.
+//! - [`plan`] — the host glue a driver-level block plan replays: the fused
+//!   elementwise/norm/RoPE kernels ([`plan::host`]) and their chunked
+//!   values-level forms over plain slices ([`plan::exec`]).
 //! - [`knobs`], [`hw`], [`error`] — diagnostics, the RK3588 profile, typed failures.
 //!
 //! The crate is inference-only and targets the RK3588 only. Failure payloads carry
@@ -310,6 +313,7 @@ pub mod hw;
 pub mod knobs;
 pub mod matmul;
 pub mod ops;
+pub mod plan;
 pub mod regcmd;
 
 mod log;

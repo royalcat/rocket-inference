@@ -24,6 +24,7 @@ missing"). Start there rather than re-deriving it.
 | `src/matmul/` | planner (`plan`), cube layout, BO scratch, `run`, resident `Context`, int8/int4/tf32 one-shots, bf16 stream and resident bf16 |
 | `src/attn/` | flash attention (per-head, chained, tiled long-context, row-major handoff) and the fast host softmax |
 | `src/ops/` | activation/elementwise, reduce/softmax, norms, FFN, encoder, conv, conv-transpose, pool, resize, SAM and SigLIP |
+| `src/plan/` | host glue for a driver-level block plan: `host` (fused gelu/silu·up, RMSNorm row, RoPE row, group-wise int8 row quantizer — moved from `burn-rocket`, unit tested here) and `exec` (the chunked values-level forms over plain slices) |
 | `src/hw.rs`, `src/knobs.rs`, `src/error.rs` | hardware constants, `ROCKET_*` environment knobs, typed errors |
 | `src/bin/` | board self-tests and probes: `regcmd_dump`, `selftest`, `attn_selftest`, `int8/int4/int16/bf16/tf32_selftest`, `activation_selftest`, `reduce_selftest`, `ops_selftest`, `conv_selftest`, `encoders_selftest`, `q8_bench`, `expert_bench` |
 | `tools/c-oracle/` | host C oracle + `parity.py` (plan/program byte-parity) and the board A/B scripts (`ab_board.c`, `ab_compare.py`); see its README |
@@ -31,7 +32,7 @@ missing"). Start there rather than re-deriving it.
 ## Commands
 
 ```sh
-cargo test -p rocket-npu                         # 269 host tests: planner, emitters, layout, refs
+cargo test -p rocket-npu                         # 276 host tests: planner, emitters, layout, refs, plan glue
 cargo build -p rocket-npu --bin regcmd_dump
 python3 crates/rocket-npu/tools/c-oracle/parity.py                          # must print RESULT: PASS
 python3 crates/rocket-npu/tools/c-oracle/parity.py --env ROCKET_MM_STREAM=0 # legacy matrix

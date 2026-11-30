@@ -26,6 +26,7 @@ use burn::backend::tensor::FloatTensor;
 use burn::backend::{Backend, Dispatch, Flex, TensorMetadata, backend_extension};
 use burn::tensor::{DType, Tensor, TensorData};
 use half::{bf16, f16};
+use rocket_npu::plan::exec::{gelu_mul_values, rms_norm_values, rope_values, silu_mul_values};
 
 use crate::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
 use crate::{
@@ -1334,36 +1335,6 @@ fn gelu_mul_impl(a: FlexTensor, b: FlexTensor) -> FlexTensor {
     floats_tensor(out, dims, out_dtype)
 }
 
-/// Fused `gelu_approximate(a) * b` over equal-length f32 slices, one rayon pass
-/// (the same `gelu_mul` kernel the tensor op runs; the Gemma MLP/PLE gate).
-fn gelu_mul_values(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    use rayon::prelude::*;
-    const CHUNK: usize = 8192;
-
-    debug_assert_eq!(gate.len(), up.len());
-    let mut out = vec![0f32; gate.len()];
-    out.par_chunks_mut(CHUNK)
-        .zip(gate.par_chunks(CHUNK))
-        .zip(up.par_chunks(CHUNK))
-        .for_each(|((o, g), u)| crate::host::gelu_mul(g, u, o));
-    out
-}
-
-/// Fused `silu(a) * b` (`a * sigmoid(a) * b`) over equal-length f32 slices, one
-/// rayon pass (the same `silu_mul` kernel the tensor op runs).
-fn silu_mul_values(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    use rayon::prelude::*;
-    const CHUNK: usize = 8192;
-
-    debug_assert_eq!(gate.len(), up.len());
-    let mut out = vec![0f32; gate.len()];
-    out.par_chunks_mut(CHUNK)
-        .zip(gate.par_chunks(CHUNK))
-        .zip(up.par_chunks(CHUNK))
-        .for_each(|((o, g), u)| crate::host::silu_mul(g, u, o));
-    out
-}
-
 /// Fused `silu(a) * b` (`a * sigmoid(a) * b`): one rayon pass, same dtype rules
 /// as [`gelu_mul_impl`].
 fn silu_mul_impl(a: FlexTensor, b: FlexTensor) -> FlexTensor {
@@ -1374,20 +1345,6 @@ fn silu_mul_impl(a: FlexTensor, b: FlexTensor) -> FlexTensor {
     assert_eq!(dims, bdims, "silu_mul inputs must share a shape");
     let out = silu_mul_values(&av, &bv);
     floats_tensor(out, dims, out_dtype)
-}
-
-/// Weighted RMSNorm over rows of width `d` of an f32 slice, one pass per row in
-/// one rayon fan-out (the same `rms_norm_row` kernel the tensor op runs). An
-/// empty `weight` is the scale-free form.
-fn rms_norm_values(x: &[f32], weight: &[f32], d: usize, eps: f32) -> Vec<f32> {
-    use rayon::prelude::*;
-
-    debug_assert!(weight.is_empty() || weight.len() == d);
-    let mut out = vec![0f32; x.len()];
-    out.par_chunks_mut(d)
-        .zip(x.par_chunks(d))
-        .for_each(|(o, row)| crate::host::rms_norm_row(row, weight, eps, o));
-    out
 }
 
 /// Fused weighted RMSNorm over the last dim: one pass per row instead of the
@@ -1411,29 +1368,6 @@ fn rms_norm_noscale_impl(x: FlexTensor, eps: f64) -> FlexTensor {
         .expect("rms_norm_noscale needs at least one dim");
     let out = rms_norm_values(&xv, &[], d, eps as f32);
     floats_tensor(out, dims, out_dtype)
-}
-
-/// Rotate-half RoPE over `x` `[S, H, D]` in place, with the per-position
-/// `cos`/`sin` `[S, D/2]` rows (the same `rope_row` kernel the tensor op runs).
-fn rope_values(x: &mut [f32], cos: &[f32], sin: &[f32], s: usize, h: usize, d: usize) {
-    use rayon::prelude::*;
-
-    assert_eq!(d % 2, 0, "rope: the head dim must be even");
-    let half = d / 2;
-    x.par_chunks_mut(d)
-        .enumerate()
-        .for_each_init(Vec::new, |src, (row, xrow)| {
-            let si = (row / h) % s;
-            src.clear();
-            src.extend_from_slice(xrow);
-            crate::host::rope_row(
-                src,
-                &cos[si * half..(si + 1) * half],
-                &sin[si * half..(si + 1) * half],
-                half,
-                xrow,
-            );
-        });
 }
 
 /// Fused rotate-half RoPE: one pass instead of slice/mul/sub/add/cat chains.
