@@ -2,18 +2,18 @@
 //! against a CPU reference and print timing/counters.
 //!
 //! Build (dev host, cross); the pure-Rust driver needs no archive or C toolchain:
-//!   cargo build --release -p burn-rocket --example probe --features npu \
-//!       --target aarch64-unknown-linux-gnu
+//!   cargo build --release -p rocket-inference --no-default-features --features npu \
+//!       --example probe --target aarch64-unknown-linux-gnu
 //! then scp `$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/examples/probe` to the board.
 
-use burn_rocket::{RocketCtx, f32_to_f16};
 use half::f16;
+use rocket_inference::rocket::{RocketCtx, f32_to_f16};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "driver: {:?}, big cores: {}",
-        burn_rocket::driver_name(),
-        burn_rocket::num_big_cores()
+        rocket_inference::rocket::driver_name(),
+        rocket_inference::rocket::num_big_cores()
     );
 
     let args: Vec<String> = std::env::args().collect();
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = f32_to_f16(&a32);
     let b = f32_to_f16(&b32);
 
-    burn_rocket::reset_submit_counters();
+    rocket_inference::rocket::reset_submit_counters();
     let w = ctx.pack_weight(512, k, n, &b)?;
     println!("packed resident weight [{n} x {k}]");
 
@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("worst abs error on 4 rows x {n} cols: {worst:.5}");
 
-    let (ioctls, tasks) = burn_rocket::submit_counters();
+    let (ioctls, tasks) = rocket_inference::rocket::submit_counters();
     println!("submits since reset: {ioctls} ioctls, {tasks} tasks");
     Ok(())
 }

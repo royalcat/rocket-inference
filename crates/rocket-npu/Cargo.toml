@@ -8,8 +8,5 @@ license = "GPL-3.0-or-later"
 [dependencies]
 half = "2"
 libc = "0.2"
-
-[features]
-# Reserved for host-loop acceleration experiments; the NPU paths use std threads.
-rayon = []
-
+# Host glue for the plan module (`plan::exec` fans the row kernels out on it).
+rayon = "1"

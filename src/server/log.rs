@@ -9,7 +9,7 @@ use tracing::info;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use super::AppState;
-use super::engine::Completion;
+use super::engine::{ClefPeaks, Completion};
 use crate::util::mem::rss_mib;
 
 /// Timings captured around one model call by [`AppState::compute`].
@@ -192,6 +192,8 @@ pub(crate) fn decision(state: &AppState, questions: usize, tokens: usize, timing
 
 /// `/v1/systemone` for Clef-Omni: the decision line plus the batch the request ran in.
 /// `compute_s` is the shared batch compute, `batch_tokens` the rows of the whole batch.
+/// The resident-split peak fields (`peak_file_mib`/`peak_shmem_mib`/`npu_bo_mib`) are
+/// omitted when zero, like the cache fields.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clef_decision(
     state: &AppState,
@@ -201,7 +203,7 @@ pub(crate) fn clef_decision(
     compute_s: f64,
     batch: usize,
     batch_tokens: usize,
-    peak_anon_mib: f64,
+    peaks: &ClefPeaks,
     cache_hit_rows: usize,
     cache_read_mib: f64,
     cache_write_mib: f64,
@@ -217,12 +219,24 @@ pub(crate) fn clef_decision(
     span.set_attribute("compute_s", compute_s);
     span.set_attribute("batch", as_i64(batch));
     span.set_attribute("batch_tokens", as_i64(batch_tokens));
-    span.set_attribute("peak_anon_mib", peak_anon_mib);
+    span.set_attribute("peak_anon_mib", peaks.anon_mib);
+    if peaks.file_mib > 0.0 {
+        span.set_attribute("peak_file_mib", peaks.file_mib);
+    }
+    if peaks.shmem_mib > 0.0 {
+        span.set_attribute("peak_shmem_mib", peaks.shmem_mib);
+    }
+    if peaks.npu_bo_mib > 0.0 {
+        span.set_attribute("npu_bo_mib", peaks.npu_bo_mib);
+    }
     span.set_attribute("cache_hit_rows", as_i64(cache_hit_rows));
     span.set_attribute("cache_read_mib", cache_read_mib);
     span.set_attribute("cache_write_mib", cache_write_mib);
     span.set_attribute("rss_mib", rss);
 
+    let peak_file_mib = (peaks.file_mib > 0.0).then(|| round(peaks.file_mib, 10.0));
+    let peak_shmem_mib = (peaks.shmem_mib > 0.0).then(|| round(peaks.shmem_mib, 10.0));
+    let npu_bo_mib = (peaks.npu_bo_mib > 0.0).then(|| round(peaks.npu_bo_mib, 10.0));
     info!(
         endpoint = %ENDPOINT,
         model = %state.settings.model_name,
@@ -232,7 +246,10 @@ pub(crate) fn clef_decision(
         compute_s = round(compute_s, 1000.0),
         batch,
         batch_tokens,
-        peak_anon_mib = round(peak_anon_mib, 10.0),
+        peak_anon_mib = round(peaks.anon_mib, 10.0),
+        peak_file_mib,
+        peak_shmem_mib,
+        npu_bo_mib,
         cache_hit_rows,
         cache_read_mib = round(cache_read_mib, 10.0),
         cache_write_mib = round(cache_write_mib, 10.0),

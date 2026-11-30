@@ -75,6 +75,7 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
         threads: load.npu_threads,
         text: load.placement.text,
         attn: load.placement.text_attn,
+        plan: load.plan,
     });
     let (model, cfg) = qwen3_load_model(&mut ckpt, load.dtype, load.quant_q8, npu, &device)?;
     let tokenizer = ckpt.tokenizer()?;

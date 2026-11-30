@@ -20,6 +20,7 @@ use crate::gemma::config::Emb2Config;
 use crate::gemma::embeddinggemma::model::{AudioTowers, Emb2Model, VisionTowers};
 use crate::server::telemetry;
 use crate::util::checkpoint::{AnyCheckpoint, Checkpoint};
+use crate::util::plan::PlanSwitch;
 use crate::util::rss_mib;
 
 /// NPU stages for EmbeddingGemma 2. The text backbone, the attention and the
@@ -45,6 +46,8 @@ pub struct NpuOpts {
     /// readback (and thus the speed) scales with `K / group`. 32 is the most
     /// accurate; wider groups trade accuracy for speed.
     pub i8_group: usize,
+    /// Attempt the block-plan seam (`--plan` / `ROCKET_PLAN`).
+    pub plan: PlanSwitch,
 }
 
 impl NpuOpts {
@@ -96,7 +99,7 @@ pub fn load_model(
     // load-then-pack order made that body the load-time peak).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     let applied = if let Some(opts) = npu.filter(|o| o.text) {
-        burn_rocket::init(opts.threads)
+        crate::rocket::init(opts.threads)
             .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
         // Same parameter ids, no lazy initializer: the adapter's `[1, 1]` stub then
         // matches the parameter it replaces.
@@ -168,8 +171,12 @@ pub fn load_model(
     if let Some(opts) = npu {
         // One NPU engine for the whole process: create it before the eager tower
         // pack below (the text pack re-inits idempotently).
-        burn_rocket::init(opts.threads)
+        crate::rocket::init(opts.threads)
             .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
+        // The fused glue kernels are part of the NPU placement (the text pack and
+        // the vision plan seam both rely on them), so enable them before the
+        // eager tower load can register a vision plan.
+        crate::gemma::layers::set_npu_glue(true);
         // `--quant q8` keeps the CPU-resident weights in the low-RAM format; the
         // NPU-packed text projections are packed from the full-precision model
         // weights instead (quantizing them first would only lose numerics).
@@ -201,18 +208,18 @@ pub fn load_model(
                 dtype,
                 quant_q8 && !opts.int8,
                 opts.vision,
+                Some(opts.plan),
                 crate::gemma::TowerSet::ALL,
                 device,
             )?;
         }
         if opts.text {
-            return load_npu_text(model, cfg, opts, device);
+            return load_npu_text(model, cfg, opts, dtype, device);
         }
         if opts.attn {
             model.text_mut().set_npu_attn(true);
             println!("NPU: text attention offload enabled");
         }
-        crate::gemma::layers::set_npu_glue(true);
         return Ok((model, cfg));
     }
     let _ = npu;
@@ -226,6 +233,7 @@ pub fn load_model(
             dtype,
             quant_q8,
             false,
+            None,
             crate::gemma::TowerSet::ALL,
             device,
         )?;
@@ -260,12 +268,14 @@ fn towers_available(model_dir: &Path) -> bool {
     skip_all,
     fields(vision = need.vision, audio = need.audio)
 )]
+#[allow(clippy::too_many_arguments)]
 pub fn load_towers(
     model: &mut Emb2Model,
     model_dir: &Path,
     dtype: DType,
     quant_q8: bool,
     npu_pack: bool,
+    plan: Option<PlanSwitch>,
     need: crate::gemma::TowerSet,
     device: &Device,
 ) -> Result<()> {
@@ -275,7 +285,7 @@ pub fn load_towers(
     }
     if let Some(mmproj) = find_mmproj(model_dir) {
         return load_towers_mmproj(
-            model, model_dir, &mmproj, dtype, quant_q8, npu_pack, need, device,
+            model, model_dir, &mmproj, dtype, quant_q8, npu_pack, plan, need, device,
         );
     }
     let path = model_dir.join("model.safetensors");
@@ -297,7 +307,7 @@ pub fn load_towers(
         let part = VisionTowers::new(vision_cfg, cfg.text_config.hidden_size, device);
         let (mut part, applied) =
             load_half(&mut ckpt, part, "vision", dtype, quant_q8, npu_towers)?;
-        let packed = pack_vision_npu(&mut part, device, npu_pack);
+        let (packed, seam) = pack_vision_npu(&mut part, device, npu_pack, plan);
         println!(
             "towers: loaded vision ({:?}{}, {applied} tensors) in {:.2}s (resident {:.0} MiB anon){}",
             dtype,
@@ -306,6 +316,9 @@ pub fn load_towers(
             rss_mib(),
             packed
         );
+        if let Some(line) = seam {
+            println!("{line}");
+        }
         model.set_vision_towers(part);
     }
     if need.audio {
@@ -454,6 +467,7 @@ fn load_towers_mmproj(
     dtype: DType,
     quant_q8: bool,
     npu_pack: bool,
+    plan: Option<PlanSwitch>,
     need: crate::gemma::TowerSet,
     device: &Device,
 ) -> Result<()> {
@@ -470,7 +484,7 @@ fn load_towers_mmproj(
         let part = VisionTowers::new(vision_cfg, cfg.text_config.hidden_size, device);
         let (mut part, applied) =
             load_half(&mut ckpt, part, "vision", dtype, quant_q8, npu_towers)?;
-        let packed = pack_vision_npu(&mut part, device, npu_pack);
+        let (packed, seam) = pack_vision_npu(&mut part, device, npu_pack, plan);
         println!(
             "towers: loaded vision from mmproj ({:?}{}, {applied} tensors) in {:.2}s \
              (resident {:.0} MiB anon){}",
@@ -480,6 +494,9 @@ fn load_towers_mmproj(
             rss_mib(),
             packed
         );
+        if let Some(line) = seam {
+            println!("{line}");
+        }
         model.set_vision_towers(part);
     }
     if need.audio {
@@ -540,27 +557,73 @@ fn audio_policy_suffix(quant_q8: bool) -> &'static str {
 }
 
 /// Pack the loaded vision half's projections into resident NPU memory when
-/// `--npu` is on; returns the `towers: loaded` line suffix (empty when the pack
-/// is off, or on builds without NPU support).
+/// `--npu` is on.
 ///
+/// Returns the `towers: loaded` line suffix (empty when the pack is off, or on
+/// builds without NPU support) and, when the `--plan` seam is on for the vision
+/// stage, the `vision: plan seam …` line to print after the loaded line.
 /// `ROCKET_NPU_TOWERS=0` is the A/B off-switch (default on under `--npu`): with
-/// it the tower keeps its Q8/f32 CPU weights and `lin` runs on flex.
-fn pack_vision_npu(towers: &mut VisionTowers, device: &Device, npu_pack: bool) -> String {
+/// it the tower keeps its Q8/f32 CPU weights and `lin` runs on flex, so there is
+/// nothing for a plan to name.
+fn pack_vision_npu(
+    towers: &mut VisionTowers,
+    device: &Device,
+    npu_pack: bool,
+    plan: Option<crate::util::plan::PlanSwitch>,
+) -> (String, Option<String>) {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     {
-        if npu_towers_enabled(npu_pack) {
+        let plan = plan.filter(|p| p.on);
+        if npu_pack && npu_towers_enabled(npu_pack) {
             let t0 = Instant::now();
             let (weights, bytes) = towers.pack_npu(device);
             crate::util::trim_heap();
-            return format!(
-                ", +{weights} weights packed ({:.2} GiB NPU in {:.2}s)",
-                bytes as f64 / (1u64 << 30) as f64,
-                t0.elapsed().as_secs_f64()
-            );
+            let seam = plan.map(|plan| {
+                // The plan executor's RMSNorm is the fused kernel the glue
+                // wrapper installs; with `ROCKET_GLUE=0` the per-op tower
+                // would use flex's, so a plan run would not be bit-identical.
+                if crate::gemma::layers::model_dtype() == DType::F32
+                    && crate::gemma::layers::npu_glue()
+                {
+                    let (planned, total) = towers.register_plans();
+                    format!(
+                        "vision: plan seam on {planned}/{total} layers ({})",
+                        plan.reason()
+                    )
+                } else {
+                    format!(
+                        "vision: plan seam skipped ({}, needs --dtype f32 + fused glue)",
+                        plan.reason()
+                    )
+                }
+            });
+            (
+                format!(
+                    ", +{weights} weights packed ({:.2} GiB NPU in {:.2}s)",
+                    bytes as f64 / (1u64 << 30) as f64,
+                    t0.elapsed().as_secs_f64()
+                ),
+                seam,
+            )
+        } else if let (true, Some(plan)) = (npu_pack, plan) {
+            // `ROCKET_NPU_TOWERS=0`: the tower stays on the CPU, so a plan has
+            // no resident weights to name.
+            (
+                String::new(),
+                Some(format!(
+                    "vision: plan seam skipped ({}, ROCKET_NPU_TOWERS=0 keeps the tower on the CPU)",
+                    plan.reason()
+                )),
+            )
+        } else {
+            (String::new(), None)
         }
     }
-    let _ = (towers, device, npu_pack);
-    String::new()
+    #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
+    {
+        let _ = (towers, device, npu_pack, plan);
+        (String::new(), None)
+    }
 }
 
 /// Audio `Gemma4ClippableLinear` bounds from the mmproj clip scalars.
@@ -614,6 +677,7 @@ fn load_npu_text(
     mut model: Emb2Model,
     cfg: Emb2Config,
     opts: NpuOpts,
+    dtype: DType,
     device: &Device,
 ) -> Result<(Emb2Model, Emb2Config)> {
     // The text projections were packed into resident memory while the store
@@ -623,6 +687,30 @@ fn load_npu_text(
         model.text_mut().set_npu_attn(true);
     }
     crate::gemma::layers::set_npu_glue(true);
+
+    // Plan seam (P2): one extension call per text block. The executor replays the
+    // block's per-op sequence with the same kernels, so a plan run is
+    // bit-identical; only the f32 body with NPU attention and the fused glue
+    // registers (a bf16 body or CPU attention keeps the per-op path, and a
+    // missing packed weight skips just that layer). The int8 text pack is
+    // excluded: its weights live in the int8 registry, not the resident fp16 one
+    // the plan's ids name. `--plan` (default auto) decides whether to attempt it;
+    // `ROCKET_PLAN` is the A/B override, resolved once in `util::plan`.
+    if opts.plan.on {
+        if dtype == DType::F32 && opts.attn && !opts.int8 && crate::util::glue::glue() {
+            let (planned, total) = model.text_mut().register_plans();
+            println!(
+                "text: plan seam on {planned}/{total} layers ({})",
+                opts.plan.reason()
+            );
+        } else {
+            println!(
+                "text: plan seam skipped ({}, needs --dtype f32 + NPU attention + fp16 text + fused glue)",
+                opts.plan.reason()
+            );
+        }
+    }
+
     crate::util::trim_heap();
     Ok((model, cfg))
 }
@@ -632,9 +720,9 @@ fn load_npu_text(
 #[derive(Default)]
 struct PackedText {
     /// `module path` (no `.weight`) -> resident weight.
-    weights: std::collections::HashMap<String, burn_rocket::WeightId>,
+    weights: std::collections::HashMap<String, crate::rocket::WeightId>,
     /// The PLE table's per-layer weights, in layer order.
-    ple: Vec<burn_rocket::WeightId>,
+    ple: Vec<crate::rocket::WeightId>,
     bytes: usize,
 }
 
@@ -771,11 +859,11 @@ impl ModuleAdapter for NpuPackAdapter {
 
 /// One `[N, K]` weight (already in the NPU's layout) into resident memory.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-fn pack_resident_weight(w: Tensor<2>, opts: &NpuOpts) -> burn_rocket::WeightId {
+fn pack_resident_weight(w: Tensor<2>, opts: &NpuOpts) -> crate::rocket::WeightId {
     if opts.int8 {
-        burn_rocket::pack_i8(w, opts.i8_group)
+        crate::rocket::pack_i8(w, opts.i8_group)
     } else {
-        burn_rocket::pack(w)
+        crate::rocket::pack(w)
     }
 }
 

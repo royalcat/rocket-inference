@@ -1,10 +1,10 @@
-//! Fused host-side elementwise kernels for the NPU build's CPU glue.
+//! Fused host-side elementwise kernels for the CPU glue of NPU inference.
 //!
 //! `flex` runs elementwise chains as several single-threaded scalar passes
 //! (one per op, with a libm call per element for `tanh`/`powf`), which on the
 //! board accounts for most of the non-NPU time. These kernels compute the same
-//! formulas in one (rayon-parallel) pass. Kept free of `npu`-gated code so the
-//! math is unit tested on any host (`cargo test -p burn-rocket`).
+//! formulas in one (rayon-parallel) pass. Kept free of device code so the
+//! math is unit tested on any host (`cargo test -p rocket-npu`).
 
 /// `sqrt(2/π)` — the constant Burn's `gelu_approximate` uses (f64, as there).
 const SQRT_2_OVER_PI: f64 = core::f64::consts::FRAC_2_SQRT_PI * core::f64::consts::FRAC_1_SQRT_2;
@@ -12,13 +12,13 @@ const SQRT_2_OVER_PI: f64 = core::f64::consts::FRAC_2_SQRT_PI * core::f64::const
 /// Burn's `gelu_approximate` (tanh approximation), elementwise:
 /// `0.5 x (1 + tanh(sqrt(2/π) (x + 0.044715 x^3)))`.
 #[inline]
-pub(crate) fn gelu_tanh(x: f32) -> f32 {
+pub fn gelu_tanh(x: f32) -> f32 {
     let inner = (x + x * x * x * 0.044715) * SQRT_2_OVER_PI as f32;
     (x * (inner.tanh() + 1.0)) * 0.5
 }
 
 /// `out = gelu_approximate(gate) * up`, elementwise.
-pub(crate) fn gelu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
+pub fn gelu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
     debug_assert_eq!(gate.len(), up.len());
     debug_assert_eq!(gate.len(), out.len());
     for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
@@ -28,7 +28,7 @@ pub(crate) fn gelu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
 
 /// `out = silu(gate) * up` with Burn's `silu(x) = x * sigmoid(x)`,
 /// `sigmoid(x) = 1 / (1 + exp(-x))`, elementwise (the Qwen MLP gate).
-pub(crate) fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
+pub fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
     debug_assert_eq!(gate.len(), up.len());
     debug_assert_eq!(gate.len(), out.len());
     for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
@@ -39,7 +39,7 @@ pub(crate) fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
 
 /// One row of `x * (mean(x^2) + eps)^-0.5 * weight` in f32. An empty `weight`
 /// means no scale (the value-norm form).
-pub(crate) fn rms_norm_row(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+pub fn rms_norm_row(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     debug_assert_eq!(x.len(), out.len());
     debug_assert!(weight.is_empty() || weight.len() == x.len());
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
@@ -55,10 +55,48 @@ pub(crate) fn rms_norm_row(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32])
     }
 }
 
+/// Axial 2-D RoPE for one head row of a vision tower (Gemma 4 /
+/// EmbeddingGemma 2): the head is an `[x | y]` split of `d/2`, and each half is
+/// rotated in quarter pairs against the per-patch `[d/4]` tables — the physical
+/// `H-H-W-W` layout of `AxialRope::apply`.
+///
+/// `out[0..q]` / `out[q..2q]` rotate the x half with `cos_x`/`sin_x`, and
+/// `out[2q..3q]` / `out[3q..4q]` the y half with `cos_y`/`sin_y`, `q = d / 4`.
+#[allow(clippy::too_many_arguments)]
+pub fn axial_rope_row(
+    x: &[f32],
+    cos_x: &[f32],
+    sin_x: &[f32],
+    cos_y: &[f32],
+    sin_y: &[f32],
+    d: usize,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(x.len(), d);
+    debug_assert_eq!(out.len(), d);
+    debug_assert_eq!(d % 4, 0, "axial rope: the head dim must be a multiple of 4");
+    let q = d / 4;
+    let half = d / 2;
+    debug_assert_eq!(cos_x.len(), q);
+    debug_assert_eq!(sin_x.len(), q);
+    debug_assert_eq!(cos_y.len(), q);
+    debug_assert_eq!(sin_y.len(), q);
+    for j in 0..q {
+        let (cx, sx) = (cos_x[j], sin_x[j]);
+        let (xa, xb) = (x[j], x[q + j]);
+        out[j] = xa * cx - xb * sx;
+        out[q + j] = xb * cx + xa * sx;
+        let (cy, sy) = (cos_y[j], sin_y[j]);
+        let (xc, xd) = (x[half + j], x[half + q + j]);
+        out[half + j] = xc * cy - xd * sy;
+        out[half + q + j] = xd * cy + xc * sy;
+    }
+}
+
 /// Rotate-half RoPE for one head row `x[2 * half]` with `cos`/`sin` `[half]`:
 /// `out[j] = x[j] * cos[j] - x[half + j] * sin[j]`,
 /// `out[half + j] = x[half + j] * cos[j] + x[j] * sin[j]`.
-pub(crate) fn rope_row(x: &[f32], cos: &[f32], sin: &[f32], half: usize, out: &mut [f32]) {
+pub fn rope_row(x: &[f32], cos: &[f32], sin: &[f32], half: usize, out: &mut [f32]) {
     debug_assert_eq!(x.len(), 2 * half);
     debug_assert_eq!(out.len(), 2 * half);
     debug_assert_eq!(cos.len(), half);
@@ -74,7 +112,7 @@ pub(crate) fn rope_row(x: &[f32], cos: &[f32], sin: &[f32], half: usize, out: &m
 /// One row of symmetric group-wise int8 quantization: for each `group`-wide K
 /// block, `scale = max|x| / 127` and `q = round(x / scale)` clamped to
 /// `[-127, 127]`. `srow` must have `xrow.len() / group` entries.
-pub(crate) fn quantize_row_groups(xrow: &[f32], qrow: &mut [i8], srow: &mut [f32], group: usize) {
+pub fn quantize_row_groups(xrow: &[f32], qrow: &mut [i8], srow: &mut [f32], group: usize) {
     debug_assert_eq!(xrow.len(), qrow.len());
     debug_assert_eq!(srow.len(), xrow.len() / group);
     for (g, s) in srow.iter_mut().enumerate() {
@@ -175,6 +213,71 @@ mod tests {
             assert_eq!(out[j], x1 * cos[j] - x2 * sin[j]);
             assert_eq!(out[half + j], x2 * cos[j] + x1 * sin[j]);
         }
+    }
+
+    /// `AxialRope::apply`'s quarter-pair rotation, written from the model's
+    /// tensor composition (`[x | y]` halves, each in two quarters).
+    fn axial_rope_row_reference(
+        x: &[f32],
+        cos_x: &[f32],
+        sin_x: &[f32],
+        cos_y: &[f32],
+        sin_y: &[f32],
+    ) -> Vec<f32> {
+        let d = x.len();
+        let half = d / 2;
+        let quarter = half / 2;
+        let xa = &x[0..quarter];
+        let xb = &x[quarter..half];
+        let xc = &x[half..half + quarter];
+        let xd = &x[half + quarter..d];
+        let mut out = vec![0f32; d];
+        for j in 0..quarter {
+            out[j] = xa[j] * cos_x[j] - xb[j] * sin_x[j];
+            out[quarter + j] = xb[j] * cos_x[j] + xa[j] * sin_x[j];
+            out[half + j] = xc[j] * cos_y[j] - xd[j] * sin_y[j];
+            out[half + quarter + j] = xd[j] * cos_y[j] + xc[j] * sin_y[j];
+        }
+        out
+    }
+
+    #[test]
+    fn axial_rope_row_is_the_quarter_pair_rotation() {
+        let d = 16; // quarter = 4
+        let x: Vec<f32> = (0..d).map(|i| (i as f32 - 7.5) * 0.25).collect();
+        let cx: Vec<f32> = (0..4).map(|j| (j as f32 * 0.7).cos()).collect();
+        let sx: Vec<f32> = (0..4).map(|j| (j as f32 * 0.7).sin()).collect();
+        let cy: Vec<f32> = (0..4).map(|j| ((j as f32 + 1.0) * 0.3).cos()).collect();
+        let sy: Vec<f32> = (0..4).map(|j| ((j as f32 + 1.0) * 0.3).sin()).collect();
+        let mut out = [0f32; 16];
+        axial_rope_row(&x, &cx, &sx, &cy, &sy, d, &mut out);
+        assert_eq!(
+            out.to_vec(),
+            axial_rope_row_reference(&x, &cx, &sx, &cy, &sy)
+        );
+
+        // Identity x tables leave the x half alone; y tables of (0, 1) rotate
+        // it by a quarter turn (`(a, b) -> (-b, a)`).
+        let cx = [1.0f32; 4];
+        let sx = [0.0f32; 4];
+        let cy = [0.0f32; 4];
+        let sy = [1.0f32; 4];
+        axial_rope_row(&x, &cx, &sx, &cy, &sy, d, &mut out);
+        assert_eq!(&out[..8], &x[..8]);
+        for j in 0..4 {
+            assert_eq!(out[8 + j], -x[12 + j]);
+            assert_eq!(out[12 + j], x[8 + j]);
+        }
+
+        // A (cos, sin) pair rotates each quarter pair without changing its
+        // magnitude (up to f32 rounding).
+        let a = (x[0], x[4]);
+        let (c, s) = (0.6f32, 0.8f32);
+        let mut one = [0f32; 16];
+        axial_rope_row(&x, &[c; 4], &[s; 4], &[c; 4], &[s; 4], d, &mut one);
+        let (a0, a1) = (one[0], one[4]);
+        assert!((a0 * a0 + a1 * a1 - (a.0 * a.0 + a.1 * a.1)).abs() < 1e-5);
+        assert!((a1 - (a.1 * c + a.0 * s)).abs() < 1e-6);
     }
 
     /// Deterministic pseudo-random f32 in [-1, 1] (xorshift, no deps).

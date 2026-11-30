@@ -11,6 +11,7 @@ pub mod http;
 pub mod hub;
 pub mod kv_cache;
 pub mod mem;
+pub mod plan;
 pub mod proj;
 pub mod quant;
 pub mod rope;

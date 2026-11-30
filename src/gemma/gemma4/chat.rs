@@ -264,8 +264,8 @@ pub fn generate_with_media(
 
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     {
-        burn_rocket::i8_phase_reset();
-        burn_rocket::stats_reset();
+        crate::rocket::i8_phase_reset();
+        crate::rocket::stats_reset();
     }
 
     // A media prefix depends on the soft-token splice, not just on ids: never
@@ -362,8 +362,8 @@ pub fn generate_with_media(
     stats.prefill_s = t0.elapsed().as_secs_f64();
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if std::env::var_os("ROCKET_PHASE_LOG").is_some() {
-        let st = burn_rocket::stats();
-        let p = burn_rocket::i8_phase_stats();
+        let st = crate::rocket::stats();
+        let p = crate::rocket::i8_phase_stats();
         eprintln!(
             "prefill {:.1}s: in-driver matmul {:.1}s, host convert {:.1}s, calls {}; int8 (worker-summed s): pack {:.1} emit {:.1} submit {:.1} wait {:.1} detile {:.1} fanout {:.1}, jobs {}",
             stats.prefill_s,
@@ -531,8 +531,8 @@ fn decode_loop(
     let stages_before = gen_stage_stats();
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     {
-        burn_rocket::i8_phase_reset();
-        burn_rocket::stats_reset();
+        crate::rocket::i8_phase_reset();
+        crate::rocket::stats_reset();
     }
     let (mut t_forward, mut t_logits, mut t_sample) = (0.0f64, 0.0f64, 0.0f64);
     let started = std::time::Instant::now();
@@ -646,14 +646,14 @@ fn decode_loop(
         );
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         {
-            let st = burn_rocket::stats();
+            let st = crate::rocket::stats();
             eprintln!(
                 "ext per token: in-driver matmul {:.0} ms, host convert (quantize+epilogue) {:.0} ms, calls {:.0}",
                 st.npu_s / n * 1e3,
                 st.convert_s / n * 1e3,
                 st.calls as f64 / n
             );
-            let p = burn_rocket::i8_phase_stats();
+            let p = crate::rocket::i8_phase_stats();
             let c = p.calls.max(1) as f64;
             eprintln!(
                 "int8 npu calls/token {:.0}, jobs/token {:.0}; per call (ms, worker-summed): \

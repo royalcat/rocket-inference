@@ -202,6 +202,7 @@ pub fn npu_opts(load: &ResolvedLoad) -> Option<Emb2NpuOpts> {
         vision_attn: load.placement.vision_attn,
         int8: load.npu_dtype == NpuDtype::Int8,
         i8_group: load.int8_group,
+        plan: load.plan,
     })
 }
 
@@ -226,6 +227,7 @@ pub fn maybe_load_towers(
             load.dtype,
             load.quant_q8 && load.npu_dtype != NpuDtype::Int8,
             load.placement.vision,
+            Some(load.plan),
             need,
             device,
         )?;

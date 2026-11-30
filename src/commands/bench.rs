@@ -74,6 +74,7 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
         threads: load.npu_threads,
         text: load.placement.text,
         attn: load.placement.text_attn,
+        plan: load.plan,
     });
     let (model, cfg) = qwen3_load_model(&mut ckpt, load.dtype, load.quant_q8, npu, &device)?;
     let tokenizer = ckpt.tokenizer()?;
@@ -98,7 +99,7 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
     qwen3_stage_reset();
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if load.placement.any_npu() {
-        burn_rocket::stats_reset();
+        crate::rocket::stats_reset();
     }
     let mut times = Vec::new();
     for i in 0..=args.reps.max(1) {
@@ -127,7 +128,7 @@ fn run_qwen3(load: &ResolvedLoad, args: &Args) -> Result<()> {
     println!("stages over all runs: attention {attn:.2}s, mlp {mlp:.2}s, norms {norms:.2}s");
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if load.placement.any_npu() {
-        let s = burn_rocket::stats();
+        let s = crate::rocket::stats();
         println!(
             "npu breakdown over all runs: {} calls, convert {:.2}s, npu {:.2}s, \
              flex+overhead {:.2}s",
@@ -168,7 +169,7 @@ fn run_emb2(load: &ResolvedLoad, args: &Args) -> Result<()> {
         );
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if load.placement.any_npu() {
-            let st = burn_rocket::stats();
+            let st = crate::rocket::stats();
             println!(
                 "  npu: calls={} convert={:.2}s npu={:.2}s flex+overhead={:.2}s",
                 st.calls,

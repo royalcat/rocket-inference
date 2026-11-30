@@ -6,7 +6,7 @@
 //! int32 over one K-group and the sum runs over the groups in order in f32. The activation
 //! is quantized per row per `group` with `scale = max(max|x| / 127, 1e-12)` and
 //! `q = clamp(round_half_away(x / scale), -127, 127)` (a mirror of
-//! `burn_rocket::host::quantize_row_groups`, which is crate-private there). The emulation
+//! `crate::rocket::host::quantize_row_groups`, which is crate-private there). The emulation
 //! below does exactly that on the CPU, so the integer part is bit-identical and only the
 //! f32 order can differ from the device when the driver splits a group over several
 //! K-tiles (`kt < group`).

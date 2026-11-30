@@ -162,14 +162,17 @@ fn run_clef(args: Args, load: &ResolvedLoad) -> Result<()> {
         &load.model_dir,
         crate::clef::pipeline::default_threads(),
         device,
+        load.plan,
     )?;
     if let Some(opts) = &load.kv_cache {
         model.install_kv_cache(opts);
     }
     println!(
-        "clef model opened in {:.1}s ({:.0} MiB anon)",
-        started.elapsed().as_secs_f64(),
-        rss_mib()
+        "{}",
+        crate::clef::pipeline::opened_line(
+            started.elapsed().as_secs_f64(),
+            model.backbone.engine_bo_bytes()
+        )
     );
     let model_name = args
         .model_name

@@ -53,6 +53,29 @@ line and any `hint:` lines before it loads.
 Short inputs are dominated by load time (a 9-token request is 6–10 s as a one-shot command), so
 serve once and reuse the process.
 
+## Plan seam (`--plan`)
+
+Each text layer and each vision-tower block runs as one extension call instead
+of the per-op sequence. `--plan auto` is the default and turns the seam **on**
+for embeddinggemma; `--plan off` selects the per-op path. `ROCKET_PLAN=1`/`=0`
+overrides `auto` for A/Bs, and an explicit `--plan on|off` wins over the
+environment. Registration needs the f32 body, NPU attention and the fused glue;
+anything else prints `text: plan seam skipped (...)` / `vision: plan seam
+skipped (...)` and keeps the per-op path. The output is bit-identical, and the
+startup output shows the resolved switch as a `plan:` line.
+
+Board, 2,587 tokens, `--device npu --dtype f32 --attn-chunk 512`, three samples
+per arm: `forward` per-op 23.22 / 24.34 / 24.51 s vs plan 21.21 / 22.48 / 21.65 s
+— **1.12×** — all six vectors byte-identical. Under the plan the per-op stage
+timers (`attn`/`mlp`/`norms`) read 0: that work is inside `forward` minus
+`ple`. Details: [`../experiments/experiment-log.md`](../experiments/experiment-log.md) §24.
+
+The vision tower is on the same switch: a 2394-patch image's tower is 19.00 s
+per-op vs 14.22 s under the plan (median of three interleaved samples, **1.34×**,
+`cmp`-identical vectors), and `ROCKET_VISION_LOG`'s `attn` then covers the whole
+block (`kernel`/`mlp` read 0). Details:
+[`../experiments/experiment-log-gemma.md`](../experiments/experiment-log-gemma.md) §27.
+
 ## One-shot commands
 
 ```sh

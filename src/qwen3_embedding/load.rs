@@ -13,6 +13,7 @@ use burn::tensor::TensorData;
 
 use crate::qwen3_embedding::model::{Qwen3Config, Qwen3Embedding};
 use crate::util::checkpoint::{AnyCheckpoint, Checkpoint};
+use crate::util::plan::PlanSwitch;
 use crate::util::rss_mib;
 
 /// NPU stages for qwen3: the projections and the attention are independent.
@@ -22,6 +23,8 @@ pub struct NpuOpts {
     pub threads: usize,
     pub text: bool,
     pub attn: bool,
+    /// Attempt the block-plan seam (`--plan` / `ROCKET_PLAN`).
+    pub plan: PlanSwitch,
 }
 
 pub fn load_model(
@@ -63,12 +66,13 @@ pub fn load_model(
                 dtype,
                 opts.threads,
                 opts.attn,
+                opts.plan,
                 device,
                 t0,
             );
         }
         // Attention only (or an empty set): the projections stay on the CPU.
-        burn_rocket::init(opts.threads)
+        crate::rocket::init(opts.threads)
             .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
         crate::util::glue::set_glue(true);
         npu_attn = opts.attn;
@@ -190,12 +194,13 @@ fn load_npu_projections(
     dtype: DType,
     npu_threads: usize,
     npu_attn: bool,
+    plan: PlanSwitch,
     device: &Device,
     t0: Instant,
 ) -> Result<(Qwen3Embedding, Qwen3Config)> {
     use crate::util::proj::{FusedGroup, Proj, ProjKind};
 
-    burn_rocket::init(npu_threads)
+    crate::rocket::init(npu_threads)
         .map_err(|e| anyhow::anyhow!("NPU context creation failed: {e}"))?;
     crate::util::glue::set_glue(true);
 
@@ -203,11 +208,11 @@ fn load_npu_projections(
     let mut bytes = 0usize;
 
     /// One `pack2`/`pack3` call for the group's parts (output-column order).
-    fn pack_group(parts: Vec<Tensor<2>>) -> burn_rocket::WeightId {
+    fn pack_group(parts: Vec<Tensor<2>>) -> crate::rocket::WeightId {
         let mut it = parts.into_iter();
         match (it.next(), it.next(), it.next(), it.next()) {
-            (Some(a), Some(b), Some(c), None) => burn_rocket::pack3(a, b, c),
-            (Some(a), Some(b), None, None) => burn_rocket::pack2(a, b),
+            (Some(a), Some(b), Some(c), None) => crate::rocket::pack3(a, b, c),
+            (Some(a), Some(b), None, None) => crate::rocket::pack2(a, b),
             _ => unreachable!("fused groups have 2 or 3 members"),
         }
     }
@@ -216,7 +221,7 @@ fn load_npu_projections(
         for kind in [ProjKind::O, ProjKind::Down] {
             let (k, n, data) = read_projection(ckpt, layer, kind, dtype)?;
             bytes += k * n * 2;
-            let id = burn_rocket::pack(Tensor::<2>::from_data(data, (device, dtype)));
+            let id = crate::rocket::pack(Tensor::<2>::from_data(data, (device, dtype)));
             *model.projection_mut(layer, kind) = Proj::Npu(id);
         }
         let groups: [(FusedGroup, &[ProjKind]); 2] = [
@@ -242,6 +247,34 @@ fn load_npu_projections(
         model.set_npu_attn(true);
         println!("NPU: attention offload enabled (n_head=16, n_kv=8, head_dim=128)");
     }
+
+    // Plan seam (P1): one extension call per decoder block. The executor replays
+    // the block's per-op sequence with the same kernels, so it is bit-identical;
+    // it is only registered for the f32 body with full offload, and anything else
+    // (bf16 body, CPU attention, a cached K/V prefix) keeps the per-op path.
+    // `--plan` (default auto) decides whether to attempt it; `ROCKET_PLAN` is
+    // the A/B override, resolved once in `util::plan`.
+    if plan.on {
+        if dtype == DType::F32 && npu_attn && crate::util::glue::glue() {
+            let chunk = crate::util::causal::causal_chunk();
+            let mut planned = 0usize;
+            for layer in 0..cfg.num_hidden_layers {
+                if model.register_layer_plan(layer, chunk) {
+                    planned += 1;
+                }
+            }
+            println!(
+                "NPU: plan seam on {planned}/{} blocks ({}, chunk {chunk})",
+                cfg.num_hidden_layers,
+                plan.reason()
+            );
+        } else {
+            println!(
+                "NPU: plan seam skipped ({}, needs --dtype f32 + NPU attention + fused glue)",
+                plan.reason()
+            );
+        }
+    }
     if dtype == DType::F32 {
         model.embed_table_to_f16();
     } else {
@@ -254,7 +287,7 @@ fn load_npu_projections(
         cfg.num_hidden_layers * ProjKind::ALL.len(),
         if dtype == DType::F32 {
             "resident fp16".to_string()
-        } else if burn_rocket::bf16_stream_mode() {
+        } else if crate::rocket::bf16_stream_mode() {
             "native bf16 via the bf16 stream".to_string()
         } else {
             "native bf16 packed resident fp16".to_string()

@@ -305,7 +305,7 @@ fn zc_norm4(x: Tensor<4>, w: &Tensor<1>, eps: f64) -> Tensor<4> {
 /// A resident NPU weight handle when the NPU feature is on; `Option<()>`
 /// otherwise, so the same struct fields compile on every target.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub type NpuId = Option<burn_rocket::WeightId>;
+pub type NpuId = Option<crate::rocket::WeightId>;
 #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
 pub type NpuId = Option<()>;
 
@@ -314,7 +314,7 @@ pub type NpuId = Option<()>;
 fn proj_sel(cpu: &Proj, id: &NpuId, x: Tensor<3>, npu: bool) -> Tensor<3> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu && let Some(id) = id {
-        return burn_rocket::matmul(x, id);
+        return crate::rocket::matmul(x, id);
     }
     #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
     let _ = (id, npu);
@@ -342,7 +342,7 @@ fn proj_sel(cpu: &Proj, id: &NpuId, x: Tensor<3>, npu: bool) -> Tensor<3> {
 fn proj3(p: &Proj, x: Tensor<3>, npu: bool) -> Tensor<3> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu && let Proj::Npu(id) = p {
-        return burn_rocket::matmul(x, id);
+        return crate::rocket::matmul(x, id);
     }
     #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
     let _ = npu;
@@ -367,7 +367,7 @@ fn proj3(p: &Proj, x: Tensor<3>, npu: bool) -> Tensor<3> {
         Proj::Npu(id) => {
             // No CPU copy was retained and the caller asked for NPU: run it on
             // the NPU even for a tiny M (padded to 256 rows by the extension).
-            burn_rocket::matmul(x, id)
+            crate::rocket::matmul(x, id)
         }
     }
 }
@@ -580,7 +580,7 @@ pub struct DeltaNet {
     pub out_proj: Proj,    // [value_dim, hidden]
     pub out_fused: NpuId,
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub qkvz_fused: Option<burn_rocket::WeightId>,
+    pub qkvz_fused: Option<crate::rocket::WeightId>,
     pub conv_w: Tensor<2>, // [conv_dim, kernel]
     pub dt_bias: Tensor<1>,
     pub a_log: Tensor<1>,
@@ -674,7 +674,7 @@ impl DeltaNet {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         let (mixed, z) = if npu {
             if let Some(id) = &self.qkvz_fused {
-                let fused = burn_rocket::matmul(x.clone(), id); // [b,s,conv_dim+value_dim]
+                let fused = crate::rocket::matmul(x.clone(), id); // [b,s,conv_dim+value_dim]
                 let qkv = fused.clone().slice(s![.., .., 0..self.conv_dim]);
                 let z = fused.slice(s![.., .., self.conv_dim..self.conv_dim + self.value_dim]);
                 (qkv, z)
@@ -756,7 +756,7 @@ pub struct GatedAttention {
     pub v_proj: Proj,
     pub o_proj: Proj, // [n_heads*head_dim, hidden]
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub qkv_fused: Option<burn_rocket::WeightId>,
+    pub qkv_fused: Option<crate::rocket::WeightId>,
     pub o_fused: NpuId,
     pub q_norm_w: Tensor<1>,
     pub k_norm_w: Tensor<1>,
@@ -808,7 +808,7 @@ impl GatedAttention {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         let (q_raw, k_raw, v_raw) = if npu {
             if let Some(id) = &self.qkv_fused {
-                let fused = burn_rocket::matmul(x.clone(), id); // [b,s,nh*d*2 + 2*kv*d]
+                let fused = crate::rocket::matmul(x.clone(), id); // [b,s,nh*d*2 + 2*kv*d]
                 let q = fused.clone().slice(s![.., .., 0..nh * d * 2]);
                 let k = fused
                     .clone()
@@ -921,7 +921,7 @@ pub struct Mlp {
     pub up_proj: Proj,
     pub down_proj: Proj,
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub gateup_fused: Option<burn_rocket::WeightId>,
+    pub gateup_fused: Option<crate::rocket::WeightId>,
     pub down_fused: NpuId,
     intermediate: usize,
 }
@@ -943,7 +943,7 @@ impl Mlp {
         let n = self.intermediate;
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if npu && let Some(id) = &self.gateup_fused {
-            let gu = burn_rocket::matmul(x, id);
+            let gu = crate::rocket::matmul(x, id);
             let gate = gu.clone().slice(s![.., .., 0..n]);
             let up = gu.slice(s![.., .., n..2 * n]);
             return proj_sel(&self.down_proj, &self.down_fused, silu(gate) * up, npu);

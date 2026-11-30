@@ -1107,16 +1107,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "burn-rocket"
-version = "0.1.0"
-dependencies = [
- "burn",
- "half",
- "rayon",
- "rocket-npu",
-]
-
-[[package]]
 name = "burn-rocm"
 version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6469,7 +6459,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "burn",
- "burn-rocket",
  "burn-store",
  "crc32fast",
  "fancy-regex",
@@ -6488,6 +6477,7 @@ dependencies = [
  "opentelemetry_sdk",
  "rayon",
  "reqwest",
+ "rocket-npu",
  "rustfft",
  "serde",
  "serde_json",
@@ -6505,6 +6495,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "libc",
+ "rayon",
 ]
 
 [[package]]

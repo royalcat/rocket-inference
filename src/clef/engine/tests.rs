@@ -586,7 +586,7 @@ fn the_engine_layer_matches_the_legacy_layer() {
         let rope = Rope::new(&c, s);
         let want = layer_forward(&c, &w, &Src(reader.clone()), 0, &x, s, &rope, 1).unwrap();
         let small: LayerSmall = w.clone().into();
-        let got = engine_layer_forward(&c, &small, &eng, 0, &x, s, &rope, 1).unwrap();
+        let got = engine_layer_forward(&c, &small, &eng, 0, &x, s, &rope, 1, None).unwrap();
         assert_eq!(got.router_ids, want.router_ids, "s={s}");
         let max = got
             .hidden
@@ -598,4 +598,260 @@ fn the_engine_layer_matches_the_legacy_layer() {
         assert!(max < 1e-5 * peak, "s={s}: max |d| {max} (peak {peak})");
         eng.finish_request(s);
     }
+}
+
+/// R2b: the block-plan replay is bit-identical to the legacy engine layer when the
+/// dense backend serves the plan's slots (one fused q|k|v matmul, as the NPU dense
+/// does): same norms, RoPE, blocked causal attention, o projection and residual.
+#[test]
+fn the_plan_replay_matches_the_legacy_engine_layer() {
+    use crate::clef::model::{ExpertSource, ExpertWeights, Rope};
+    use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, RopeSpec, WeightSlot};
+
+    let c = cfg();
+    let (h, d) = (c.hidden, c.head_dim);
+    let mut r = Lcg(7);
+    let mut v = |n: usize, s: f32| -> Vec<f32> { (0..n).map(|_| r.next() * s).collect() };
+    let one_plus = |x: Vec<f32>| -> Vec<f32> { x.iter().map(|x| 1.0 + x).collect() };
+    let w = LayerWeights {
+        input_norm: one_plus(v(h, 0.1)),
+        post_norm: one_plus(v(h, 0.1)),
+        q: v(c.heads * d * h, 0.3),
+        k: v(c.kv_heads * d * h, 0.3),
+        v: v(c.kv_heads * d * h, 0.3),
+        o: v(h * c.heads * d, 0.3),
+        q_norm: one_plus(v(d, 0.1)),
+        k_norm: one_plus(v(d, 0.1)),
+        router: v(EXPERTS * h, 0.5),
+    };
+    let reader = MemReader::new(1);
+    struct Src(Arc<MemReader>);
+    impl ExpertSource for Src {
+        fn expert(&self, layer: usize, e: usize) -> Result<ExpertWeights> {
+            let rec = ExpertRecord::parse(DIMS, &self.0.recs[layer * EXPERTS + e])?;
+            Ok(dequant_expert(&rec))
+        }
+    }
+
+    /// The engine's projections as plan slots: slot 0 is one fused q|k|v weight, so
+    /// the legacy `qkv` and the plan call the identical matmul.
+    struct SlotDense {
+        w: LayerWeights,
+        cfg: TextConfig,
+    }
+
+    impl SlotDense {
+        fn fused(&self) -> Vec<f32> {
+            let mut w = self.w.q.clone();
+            w.extend_from_slice(&self.w.k);
+            w.extend_from_slice(&self.w.v);
+            w
+        }
+
+        fn split(&self, all: &[f32], s: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let (qn, kn) = (
+                self.cfg.heads * self.cfg.head_dim,
+                self.cfg.kv_heads * self.cfg.head_dim,
+            );
+            let (mut q, mut k, mut v) = (Vec::new(), Vec::new(), Vec::new());
+            for row in all.chunks(qn + 2 * kn) {
+                q.extend_from_slice(&row[..qn]);
+                k.extend_from_slice(&row[qn..qn + kn]);
+                v.extend_from_slice(&row[qn + kn..]);
+            }
+            debug_assert_eq!((q.len(), k.len(), v.len()), (s * qn, s * kn, s * kn));
+            (q, k, v)
+        }
+    }
+
+    impl Dense for SlotDense {
+        fn label(&self) -> String {
+            "f32 slot".into()
+        }
+        fn qkv(&self, _: usize, n: &[f32], s: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let all = self.matmul_slot(0, 0, n, s, self.cfg.hidden)?;
+            Ok(self.split(&all, s))
+        }
+        fn o_proj(&self, _: usize, ctx: &[f32], s: usize) -> Result<Vec<f32>> {
+            let qw = self.cfg.heads * self.cfg.head_dim;
+            self.matmul_slot(0, 1, ctx, s, qw)
+        }
+        fn matmul_slot(
+            &self,
+            _layer: usize,
+            slot: usize,
+            x: &[f32],
+            m: usize,
+            k: usize,
+        ) -> Result<Vec<f32>> {
+            match slot {
+                0 => {
+                    let w = self.fused();
+                    Ok(matmul_nt(
+                        x,
+                        m,
+                        k,
+                        &w,
+                        self.cfg.heads * self.cfg.head_dim
+                            + 2 * self.cfg.kv_heads * self.cfg.head_dim,
+                        1,
+                    ))
+                }
+                1 => Ok(matmul_nt(x, m, k, &self.w.o, self.cfg.hidden, 1)),
+                other => bail!("no slot {other}"),
+            }
+        }
+        fn supports_plan(&self) -> bool {
+            true
+        }
+    }
+
+    let eng = PackEngine::new(
+        "t".into(),
+        c.clone(),
+        reader.clone(),
+        Box::new(SlotDense {
+            w: w.clone(),
+            cfg: c.clone(),
+        }),
+        vec![Box::new(RefWorker), Box::new(RefWorker)],
+        2,
+        true,
+    );
+    let plan = BlockPlan::new(DenseSpec {
+        hidden: c.hidden,
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_dim: c.head_dim,
+        attn_scale: 1.0 / (c.head_dim as f32).sqrt(),
+        attn_mask: AttnMask::Causal,
+        eps: c.eps,
+        input_norm: w.input_norm.clone(),
+        q_norm: w.q_norm.clone(),
+        k_norm: w.k_norm.clone(),
+        v_norm: None,
+        qkv: Qkv::Fused(WeightSlot(0)),
+        o: WeightSlot(1),
+        pre_ffn_norm: None,
+        mlp: Mlp::None,
+        post_attn_norm: None,
+        post_ffn_norm: None,
+        adapter: None,
+        output_scale: 1.0,
+        rope: RopeSpec::Slice,
+    })
+    .expect("the Clef block spec is valid");
+    let small: LayerSmall = w.clone().into();
+
+    for s in [1usize, 17, 300] {
+        let x = activations(s, 21);
+        let rope = Rope::new(&c, s);
+        // Each arm is its own pass: `finish_request` drops the expert stream, as a
+        // real request boundary does (a layer never runs twice in one pass).
+        let want = engine_layer_forward(&c, &small, &eng, 0, &x, s, &rope, 1, None).unwrap();
+        eng.finish_request(s);
+        let got = engine_layer_forward(&c, &small, &eng, 0, &x, s, &rope, 1, Some(&plan)).unwrap();
+        eng.finish_request(s);
+        assert_eq!(
+            got.hidden, want.hidden,
+            "s={s}: the plan changed the output"
+        );
+        assert_eq!(got.router_ids, want.router_ids, "s={s}");
+        assert_eq!(got.router_weights, want.router_weights, "s={s}");
+        assert_eq!(got.router_margins, want.router_margins, "s={s}");
+    }
+
+    // A cached prefix (a warm pass) over two records, too: the plan's key axis is
+    // `[prefix, record]` with `kv_start = 0` and the records restart at `pos0`.
+    let (s0, s1, p) = (5usize, 7usize, 8usize);
+    let kvw = c.kv_heads * c.head_dim;
+    let x = activations(s0 + s1, 33);
+    let rope = Rope::new(&c, p + s0.max(s1));
+    let mut r = Lcg(99);
+    let pk: Vec<f32> = (0..p * kvw).map(|_| r.next() * 0.5).collect();
+    let pv: Vec<f32> = (0..p * kvw).map(|_| r.next() * 0.5).collect();
+    let prefix = || crate::clef::model::PrefixKv {
+        k: &pk,
+        v: &pv,
+        rows: p,
+    };
+    let want = engine_layer_forward_multi(
+        &c,
+        &small,
+        &eng,
+        0,
+        &x,
+        &[s0, s1],
+        &rope,
+        1,
+        Some(prefix()),
+        p,
+        None,
+        None,
+    )
+    .unwrap();
+    eng.finish_request(s0 + s1);
+    let got = engine_layer_forward_multi(
+        &c,
+        &small,
+        &eng,
+        0,
+        &x,
+        &[s0, s1],
+        &rope,
+        1,
+        Some(prefix()),
+        p,
+        None,
+        Some(&plan),
+    )
+    .unwrap();
+    eng.finish_request(s0 + s1);
+    assert_eq!(
+        got.hidden, want.hidden,
+        "prefixed: the plan changed the output"
+    );
+    assert_eq!(got.router_ids, want.router_ids, "prefixed");
+}
+
+// ---------------------------------------------------------------------------------------
+// memory accounting (R3)
+
+/// The phase peaks keep the highest sample of each resident field, and a fresh `Phases`
+/// carries no device bytes.
+#[test]
+fn the_phase_peaks_track_the_highest_sample() {
+    let mut p = Phases::default();
+    assert_eq!(p.peak_anon_mib, 0.0);
+    assert_eq!(p.peak_file_mib, 0.0);
+    assert_eq!(p.peak_shmem_mib, 0.0);
+    assert_eq!(p.bo_mib, 0.0, "no engine set it");
+    for (anon, file, shmem) in [
+        (10.0, 5.0, 0.0),
+        (12.0, 3.0, 1.0),
+        (8.0, 7.0, 0.5),
+        (12.0, 7.0, 1.0),
+    ] {
+        p.observe(Rss {
+            anon_mib: anon,
+            file_mib: file,
+            shmem_mib: shmem,
+        });
+    }
+    assert_eq!(p.peak_anon_mib, 12.0);
+    assert_eq!(p.peak_file_mib, 7.0);
+    assert_eq!(p.peak_shmem_mib, 1.0);
+    assert_eq!(p.bo_mib, 0.0);
+}
+
+/// The device total is the dense slots plus every worker's slot; the host backends report
+/// none of it.
+#[test]
+fn the_device_accounting_sums_the_slots() {
+    assert_eq!(bo_total(0, &[]), 0);
+    assert_eq!(bo_total(0, &[0, 0, 0]), 0);
+    assert_eq!(bo_total(927 << 20, &[1 << 20, 2 << 20]), 930 << 20);
+    assert_eq!(NoDense.bo_bytes(), 0, "a host backend has no device bytes");
+    // and the sums saturate instead of wrapping on a bogus input
+    assert_eq!(bo_total(usize::MAX, &[1]), usize::MAX);
 }

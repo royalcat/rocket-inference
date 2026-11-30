@@ -6,12 +6,19 @@ use crate::clef::pipeline::{ClefModel, EngineKind};
 use crate::clef::request::ClefRequest;
 use crate::clef::st::Dtype;
 use crate::clef::testutil::{autoround_dir, f32s, model_dir, read_npz_keys};
+use crate::util::plan::PlanSwitch;
 use half::f16;
 use image::RgbImage;
 use serde_json::Value;
 use std::path::PathBuf;
 
 const DUMP_DIR: &str = "/tmp/opencode/clef/dump";
+
+/// The plan switch of the tests: the family default (`--plan auto`, no
+/// environment override). The CPU and emulated engines have no plan slots.
+fn test_plan() -> PlanSwitch {
+    PlanSwitch::for_family(crate::family::Family::Clef)
+}
 
 pub(crate) fn app_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
@@ -754,7 +761,7 @@ fn pack_directories_have_no_tower() {
 /// Image requests end to end through `ClefModel` (decode -> tower -> splice/DeepStack ->
 /// thinker -> head) against the oracle's per-question probabilities.
 pub(crate) fn answers_gate(dir: PathBuf, kind: EngineKind, ids: &[&str], max_dp: f64) {
-    let model = ClefModel::load_kind(&dir, 8, kind).unwrap();
+    let model = ClefModel::load_kind(&dir, 8, kind, test_plan()).unwrap();
     assert!(model.images_supported());
     for id in ids {
         let Some(path) = dump_of(id) else { continue };

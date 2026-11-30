@@ -52,7 +52,7 @@ pub fn stage_stats_reset() {
 fn fused_rms_norm<const D: usize>(norm: &RmsNorm, x: Tensor<D>) -> Tensor<D> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if crate::util::glue::glue() {
-        return burn_rocket::rms_norm(x, norm.gamma.val(), norm.epsilon);
+        return crate::rocket::rms_norm(x, norm.gamma.val(), norm.epsilon);
     }
     norm.forward(x)
 }
@@ -61,7 +61,7 @@ fn fused_rms_norm<const D: usize>(norm: &RmsNorm, x: Tensor<D>) -> Tensor<D> {
 fn fused_silu_mul<const D: usize>(gate: Tensor<D>, up: Tensor<D>) -> Tensor<D> {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if crate::util::glue::glue() {
-        return burn_rocket::silu_mul(gate, up);
+        return crate::rocket::silu_mul(gate, up);
     }
     silu(gate) * up
 }
@@ -163,7 +163,12 @@ impl Qwen3Embedding {
 
     /// Install a fused projection-group weight on one layer (`--npu` mode).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub fn set_fused_handle(&mut self, layer: usize, group: FusedGroup, id: burn_rocket::WeightId) {
+    pub fn set_fused_handle(
+        &mut self,
+        layer: usize,
+        group: FusedGroup,
+        id: crate::rocket::WeightId,
+    ) {
         let l = &mut self.layers[layer];
         match group {
             FusedGroup::Qkv => l.self_attn.qkv_fused = Some(id),
@@ -184,6 +189,41 @@ impl Qwen3Embedding {
             ProjKind::Up => &mut l.mlp.up_proj,
             ProjKind::Down => &mut l.mlp.down_proj,
         }
+    }
+
+    /// Register one layer's decoder-block plan (the plan seam, `--plan`).
+    /// Returns `false` when the layer cannot be described as a plan (its weights
+    /// are not fully offloaded), so the caller leaves it on the per-op path.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn register_layer_plan(&mut self, layer: usize, causal_chunk: usize) -> bool {
+        let hidden = self.hidden_size();
+        let l = &mut self.layers[layer];
+        let (Some(qkv), Some(gate_up)) = (l.self_attn.qkv_fused, l.mlp.gateup_fused) else {
+            return false;
+        };
+        let (Proj::Npu(o), Proj::Npu(down)) = (&l.self_attn.o_proj, &l.mlp.down_proj) else {
+            return false;
+        };
+        let (o, down) = (*o, *down);
+        let id = crate::rocket::plan_register(
+            l.input_layernorm.gamma.val(),
+            l.post_attention_layernorm.gamma.val(),
+            l.self_attn.q_norm.gamma.val(),
+            l.self_attn.k_norm.gamma.val(),
+            qkv,
+            o,
+            gate_up,
+            down,
+            hidden,
+            l.self_attn.n_heads,
+            l.self_attn.n_kv_heads,
+            l.self_attn.head_dim,
+            l.mlp.intermediate_size,
+            causal_chunk,
+            l.input_layernorm.epsilon,
+        );
+        l.plan = Some(id);
+        true
     }
 
     pub fn hidden_size(&self) -> usize {
@@ -430,6 +470,11 @@ struct Qwen3Layer {
     mlp: Qwen3Mlp,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
+    /// Set when the plan seam is active (`--plan`): one NPU call runs
+    /// this block instead of the per-op sequence.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    #[module(skip)]
+    plan: Option<u64>,
 }
 
 impl Qwen3Layer {
@@ -443,6 +488,8 @@ impl Qwen3Layer {
             post_attention_layernorm: RmsNormConfig::new(cfg.hidden_size)
                 .with_epsilon(cfg.rms_norm_eps)
                 .init(device),
+            #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+            plan: None,
         }
     }
 
@@ -459,6 +506,19 @@ impl Qwen3Layer {
         prefix: Option<&(Tensor<3>, Tensor<3>)>,
         capture: Option<(&mut kv_cache::Capture, usize, usize)>,
     ) -> Tensor<3> {
+        #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+        if let Some(plan) = self.plan
+            && pos0 == 0
+            && prefix.is_none()
+            && capture.is_none()
+        {
+            // A pass from position 0 with no cached prefix: the plan replays this
+            // exact block (same kernels, same order), one extension op per layer.
+            let [_, s, _] = x.dims();
+            let cos = rope.cos_rows(pos0, s);
+            let sin = rope.sin_rows(pos0, s);
+            return crate::rocket::plan_run(x, cos, sin, plan);
+        }
         let t = Instant::now();
         let residual = x.clone();
         let h = fused_rms_norm(&self.input_layernorm, x);
@@ -499,7 +559,7 @@ struct Qwen3Attention {
     /// Set in `--npu` mode: q|k|v packed as one resident weight (one matmul).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    qkv_fused: Option<burn_rocket::WeightId>,
+    qkv_fused: Option<crate::rocket::WeightId>,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     n_heads: usize,
@@ -554,7 +614,7 @@ impl Qwen3Attention {
                 let qw = h * d;
                 let kw = kv * d;
                 let vw = kv * d;
-                let qkv = burn_rocket::matmul(x.clone(), id);
+                let qkv = crate::rocket::matmul(x.clone(), id);
                 let q = qkv.clone().slice(s![.., .., 0..qw]).reshape([b, s, h, d]);
                 let k = qkv
                     .clone()
@@ -563,7 +623,14 @@ impl Qwen3Attention {
                 let v = qkv
                     .slice(s![.., .., qw + kw..qw + kw + vw])
                     .reshape([b, s, kv, d]);
-                (self.q_norm.forward(q), self.k_norm.forward(k), v)
+                // The fused glue kernel, as in the per-projection branch below:
+                // the plan seam replays the block with it, and the two branches
+                // of this function must not use different qk-norm kernels.
+                (
+                    fused_rms_norm(&self.q_norm, q),
+                    fused_rms_norm(&self.k_norm, k),
+                    v,
+                )
             });
 
         #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]
@@ -591,8 +658,8 @@ impl Qwen3Attention {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if crate::util::glue::glue() {
             // Fused one-pass RoPE; the tables are the [S, D/2] slices starting at pos0.
-            let q = burn_rocket::rope_apply(q, rope.cos_rows(pos0, s), rope.sin_rows(pos0, s));
-            let k = burn_rocket::rope_apply(k, rope.cos_rows(pos0, s), rope.sin_rows(pos0, s));
+            let q = crate::rocket::rope_apply(q, rope.cos_rows(pos0, s), rope.sin_rows(pos0, s));
+            let k = crate::rocket::rope_apply(k, rope.cos_rows(pos0, s), rope.sin_rows(pos0, s));
             if let Some((cap, layer, rows)) = capture {
                 capture_kv(cap, layer, rows, &k, &v, s, kv, d);
             }
@@ -812,7 +879,7 @@ struct Qwen3Mlp {
     /// Set in `--npu` mode: gate|up packed as one resident weight.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    gateup_fused: Option<burn_rocket::WeightId>,
+    gateup_fused: Option<crate::rocket::WeightId>,
     intermediate_size: usize,
 }
 
@@ -833,7 +900,7 @@ impl Qwen3Mlp {
         if let Some(id) = &self.gateup_fused {
             // One NPU matmul for gate|up; the output is split in half along N.
             let n = self.intermediate_size;
-            let gu = burn_rocket::matmul(x, id);
+            let gu = crate::rocket::matmul(x, id);
             let gate = gu.clone().slice(s![.., .., 0..n]);
             let up = gu.slice(s![.., .., n..2 * n]);
             return self.down_proj.forward(fused_silu_mul(gate, up), quantized);

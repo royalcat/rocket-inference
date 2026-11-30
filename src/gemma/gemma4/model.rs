@@ -933,7 +933,7 @@ impl GenTextModel {
     fn head(&self, last: Tensor<2>, lm_head: &Tensor<2>) -> Tensor<2> {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if let Some(id) = crate::gemma::layers::npu_head() {
-            let mut logits = burn_rocket::matmul(last.cast(DType::F32), &id);
+            let mut logits = crate::rocket::matmul(last.cast(DType::F32), &id);
             if let Some(c) = self.spec.logit_softcap {
                 logits = (logits / c).tanh() * c;
             }

@@ -45,6 +45,11 @@ pub fn rss_mib() -> f64 {
     rss().anon_mib
 }
 
+/// Bytes as MiB (the unit every memory line and attribute uses).
+pub fn bytes_to_mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Return the allocator's free pages to the OS (glibc keeps them in its arenas,
 /// which would hide memory savings after large one-shot allocations: model
 /// loads, quantization and the tokenizer parse).
@@ -119,15 +124,15 @@ pub fn trim_after_request() {
 /// set. A no-op without the `npu` feature.
 pub fn trim_npu_scratch() {
     #[cfg(feature = "npu")]
-    burn_rocket::trim_scratch();
+    crate::rocket::trim_scratch();
 }
 
 /// Resident NPU weight bytes (`0` without the `npu` feature or before
-/// `burn_rocket::init`). The idle unload logs the drop it causes.
+/// `crate::rocket::init`). The idle unload logs the drop it causes.
 pub fn npu_weight_bytes() -> usize {
     #[cfg(feature = "npu")]
     {
-        burn_rocket::mem_stats().map_or(0, |s| s.weights_bytes)
+        crate::rocket::mem_stats().map_or(0, |s| s.weights_bytes)
     }
     #[cfg(not(feature = "npu"))]
     {
@@ -139,7 +144,7 @@ pub fn npu_weight_bytes() -> usize {
 /// resident. A no-op without the `npu` feature.
 pub fn trim_npu_scratch_to(mib: usize) {
     #[cfg(feature = "npu")]
-    burn_rocket::trim_scratch_to(mib * 1024 * 1024);
+    crate::rocket::trim_scratch_to(mib * 1024 * 1024);
     #[cfg(not(feature = "npu"))]
     let _ = mib;
 }
@@ -152,7 +157,7 @@ pub fn mem_log_enabled() -> bool {
 }
 
 /// Print the driver's live BO/host scratch split (no-op without the `npu`
-/// feature or before `burn_rocket::init`).
+/// feature or before `crate::rocket::init`).
 pub fn log_npu_mem() {
     #[cfg(feature = "npu")]
     {
@@ -164,7 +169,7 @@ pub fn log_npu_mem() {
 
 #[cfg(feature = "npu")]
 fn log_npu_mem_impl() {
-    let Some(stats) = burn_rocket::mem_stats() else {
+    let Some(stats) = crate::rocket::mem_stats() else {
         return;
     };
     let mib = |b: usize| b as f64 / (1024.0 * 1024.0);

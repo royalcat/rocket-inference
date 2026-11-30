@@ -6,7 +6,7 @@ description = "RK3588 NPU inference server and CLI (Qwen3, Qwen3.5 intent, Gemma
 license = "GPL-3.0-or-later"
 
 [workspace]
-members = ["crates/rocket-npu", "crates/burn-rocket"]
+members = ["crates/rocket-npu"]
 
 [features]
 default = ["cpu"]
@@ -14,8 +14,13 @@ default = ["cpu"]
 # host-architecture LLVM bundle (fails to link for aarch64). The `flex` backend is
 # always available.
 cpu = ["burn/cpu", "burn/autotune", "burn/fusion"]
-# RK3588 NPU offload via the pure-Rust rocket-npu driver (aarch64; see the root crate).
-npu = ["dep:burn-rocket", "burn-rocket/npu"]
+# Burn's `#[backend_extension(Flex)]` catalog cfg is evaluated in the crate that
+# declares the impl (`src/rocket/ext.rs`), so this crate's feature selecting the
+# `Flex` backend must be named exactly `flex`.
+flex = ["burn/extension"]
+# RK3588 NPU offload via the pure-Rust rocket-npu driver (`src/rocket/`); aarch64 at
+# run time, a host compile-only path elsewhere.
+npu = ["flex"]
 # GPU (CubeCL/wgpu) backend; the Rock 5B+ reaches it through Mesa panvk.
 # `gpu-spirv` uses CubeCL's SPIR-V compiler (burn's `vulkan` feature), `gpu-wgsl`
 # the WGSL one (naga). panvk's own compiler segfaults on CubeCL SPIR-V shaders,
@@ -54,10 +59,23 @@ name = "rope_bench"
 path = "src/bin/rope_bench.rs"
 required-features = ["npu"]
 
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-burn-rocket = { path = "crates/burn-rocket", default-features = false, optional = true }
+# Device gate for the plan seam (synthetic block vs the per-op composition).
+[[bin]]
+name = "plan_selftest"
+path = "src/bin/plan_selftest.rs"
+required-features = ["npu"]
+
+# Low-level driver probe (device open, one-shot matmul vs CPU); needs `npu`.
+[[example]]
+name = "probe"
+path = "examples/probe.rs"
+required-features = ["npu"]
 
 [dependencies]
+# The driver: the block-plan seam (`src/rocket/`'s plan ops and Clef's thinker both
+# build `rocket_npu::plan::BlockPlan`s) and the NPU primitives themselves. Pure
+# Rust, so it builds on any host; the device is only opened on aarch64.
+rocket-npu = { path = "crates/rocket-npu" }
 burn = { version = "=0.22.0", default-features = false, features = [
     "std",
     "flex",

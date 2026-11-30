@@ -19,17 +19,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::gemma::config::VisionConfig;
+use crate::gemma::layers;
 use crate::gemma::layers::ClipBounds;
 use crate::gemma::layers::ClippableLinear;
 use crate::gemma::layers::gelu_mul;
 use crate::gemma::layers::lin;
 use crate::gemma::media::PreparedImage;
-use crate::gemma::{chunked_attention, linear_cfg, repeat_kv, rms_norm_noscale};
+use crate::gemma::{chunked_attention, linear_cfg, repeat_kv};
 use crate::server::telemetry;
 
 /// How the tower computes its bidirectional self-attention.
 ///
-/// * [`VisionAttn::Npu`] — `burn_rocket::attention_window` (no mask, whole patch
+/// * [`VisionAttn::Npu`] — `crate::rocket::attention_window` (no mask, whole patch
 ///   sequence) on the RK3588. Since the S1 fast host softmax (log-gemma §19) it
 ///   is 1.99× the fused CPU kernel at the image size and 1.07× at the video-frame
 ///   size, so it is the default for `--npu` on an aarch64 `npu` build (S2).
@@ -394,6 +395,27 @@ impl AxialRope {
         let y3 = xd * cy + xc * sy;
         Tensor::cat(vec![y0, y1, y2, y3], 2)
     }
+
+    /// The four tables as one `[4, patches, head_dim/4]` f32 tensor —
+    /// `cos_x | sin_x | cos_y | sin_y`, the layout the plan op takes
+    /// (`crate::rocket::vision_plan_run`).
+    ///
+    /// Built for every image/video frame of a plan run; the stack is one `cat`
+    /// of four `[p, head_dim/4]` f32 slices.
+    #[cfg_attr(not(all(feature = "npu", target_arch = "aarch64")), allow(dead_code))]
+    pub fn tables(&self) -> Tensor<3> {
+        let [p, n] = self.cos_x.dims();
+        let row = |t: &Tensor<2>| t.clone().cast(DType::F32).reshape([1, p, n]);
+        Tensor::cat(
+            vec![
+                row(&self.cos_x),
+                row(&self.sin_x),
+                row(&self.cos_y),
+                row(&self.sin_y),
+            ],
+            0,
+        )
+    }
 }
 
 #[derive(Module, Debug)]
@@ -413,7 +435,7 @@ pub struct VisionAttention {
     /// `ROCKET_NPU_FUSED=0`, non-NPU builds).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    qkv_fused: Option<burn_rocket::WeightId>,
+    qkv_fused: Option<crate::rocket::WeightId>,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
 }
@@ -466,7 +488,7 @@ impl VisionAttention {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if let Some(id) = &self.qkv_fused {
             let (qw, kw) = (h * d, kv * d);
-            let qkv = burn_rocket::matmul(x, id);
+            let qkv = crate::rocket::matmul(x, id);
             let q = qkv.clone().slice(s![.., 0..qw]).reshape([p, h, d]);
             let k = qkv.clone().slice(s![.., qw..qw + kw]).reshape([p, kv, d]);
             let v = qkv.slice(s![.., qw + kw..qw + 2 * kw]).reshape([p, kv, d]);
@@ -491,9 +513,14 @@ impl VisionAttention {
         let (h, kv, d) = (spec.heads, spec.kv_heads, spec.head_dim);
         let (q, k, v) = self.project(x, spec);
 
-        let q = rope.apply(self.q_norm.forward(q));
-        let k = rope.apply(self.k_norm.forward(k));
-        let v = rms_norm_noscale(v, spec.eps);
+        // The same glue wrappers the text backbone and the block plan use, so a
+        // `--npu` plan run (`--plan`) sees exactly the per-op path's values:
+        // `crate::rocket::rms_norm` is `x * (mean(x^2) + eps)^-0.5 * gamma`, which
+        // rounds differently from flex's `(x / sqrt(..)) * gamma` on ~80 % of the
+        // elements, and the plan executor is the fused kernel's.
+        let q = rope.apply(layers::rms_norm(&self.q_norm, q));
+        let k = rope.apply(layers::rms_norm(&self.k_norm, k));
+        let v = layers::rms_norm_noscale(v, spec.eps);
 
         let t0 = Instant::now();
         // Every arm returns the output in the `[patches, heads * head_dim]`
@@ -549,7 +576,7 @@ impl VisionAttention {
                 assert_eq!(kk, k.shape().dims::<2>()[1], "q|k|v must share K");
                 assert_eq!(kk, v.shape().dims::<2>()[1], "q|k|v must share K");
                 bytes += (nq + nk + nv) * kk * 2;
-                self.qkv_fused = Some(burn_rocket::pack3(q, k, v));
+                self.qkv_fused = Some(crate::rocket::pack3(q, k, v));
                 weights += 1;
                 self.q_proj.drop_weight(device);
                 self.k_proj.drop_weight(device);
@@ -574,7 +601,7 @@ impl VisionAttention {
     /// Take the fused q|k|v handle (the per-linear packs are found through the
     /// `ParamId` registry, a `pack3` handle is not a `Param`).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         if let Some(id) = self.qkv_fused.take() {
             out.push(id);
         }
@@ -582,7 +609,7 @@ impl VisionAttention {
 }
 
 /// NPU attention (`--vision-attn-device npu`): bidirectional, no mask, whole patch
-/// sequence through `burn_rocket::attention_window` (the S1 fast host softmax,
+/// sequence through `crate::rocket::attention_window` (the S1 fast host softmax,
 /// log-gemma §19).
 ///
 /// `q`/`k`/`v` arrive as `[patches, heads, head_dim]` / `[patches, kv_heads,
@@ -595,7 +622,7 @@ impl VisionAttention {
 fn npu_attention(q: Tensor<3>, k: Tensor<3>, v: Tensor<3>, spec: &VisionSpec) -> Tensor<2> {
     let p = q.dims()[0];
     let (h, kv, d) = (spec.heads, spec.kv_heads, spec.head_dim);
-    let o = burn_rocket::attention_window(
+    let o = crate::rocket::attention_window(
         q.reshape([1, p, h * d]),
         k.reshape([1, p, kv * d]),
         v.reshape([1, p, kv * d]),
@@ -660,7 +687,7 @@ pub struct VisionMlp {
     /// split along N), or `None` for the per-projection path.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     #[module(skip)]
-    gateup_fused: Option<burn_rocket::WeightId>,
+    gateup_fused: Option<crate::rocket::WeightId>,
     /// `gate`/`up` output width (the fused output's column half).
     inter: usize,
 }
@@ -706,7 +733,7 @@ impl VisionMlp {
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         if let Some(id) = &self.gateup_fused {
             // One matmul for gate|up (concatenated along N), split back apart.
-            let gateup = burn_rocket::matmul(x, id);
+            let gateup = crate::rocket::matmul(x, id);
             let gate = gateup.clone().slice(s![.., 0..self.inter]);
             let up = gateup.slice(s![.., self.inter..2 * self.inter]);
             return self.down_proj.forward(gelu_mul(gate, up));
@@ -736,7 +763,7 @@ impl VisionMlp {
                 let [nu, ku] = up.shape().dims::<2>();
                 assert_eq!((ng, kg), (nu, ku), "gate|up must share [N, K]");
                 bytes += 2 * ng * kg * 2;
-                self.gateup_fused = Some(burn_rocket::pack2(gate, up));
+                self.gateup_fused = Some(crate::rocket::pack2(gate, up));
                 weights += 1;
                 self.gate_proj.drop_weight(device);
                 self.up_proj.drop_weight(device);
@@ -759,7 +786,7 @@ impl VisionMlp {
 
     /// Take the fused gate|up handle (a `pack2` weight is not a `Param`).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         if let Some(id) = self.gateup_fused.take() {
             out.push(id);
         }
@@ -774,15 +801,93 @@ pub struct VisionLayer {
     pre_feedforward_layernorm: RmsNorm,
     mlp: VisionMlp,
     post_feedforward_layernorm: RmsNorm,
+    /// `--plan`: the registered block plan (V1 seam). `None` on the per-op path.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    #[module(skip)]
+    plan: Option<u64>,
 }
 
 impl VisionLayer {
     /// Take this layer's fused group handles (see
     /// [`VisionTower::take_npu_weights`]).
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         self.self_attn.take_npu_weights(out);
         self.mlp.take_npu_weights(out);
+    }
+
+    /// Register this layer's block plan (the plan seam, `--plan`).
+    ///
+    /// Needs the seven resident projections — one of the fused q|k|v / three
+    /// per-projection weights, `o`, the fused gate|up (the plan's MLP is the
+    /// fused GELU form only) and `down` — plus the six norm gammas, which always
+    /// stay on the CPU. Returns `false` when any of them is missing (a clipped
+    /// linear, `ROCKET_NPU_FUSED=0`, an unpacked tower), leaving that layer on
+    /// the per-op path.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    fn register_plan(&mut self, spec: &VisionSpec) -> bool {
+        let qkv = self.self_attn.qkv_fused;
+        let (q, k, v) = (
+            self.self_attn.q_proj.npu_id(),
+            self.self_attn.k_proj.npu_id(),
+            self.self_attn.v_proj.npu_id(),
+        );
+        let (Some(o), Some(gate_up), Some(down)) = (
+            self.self_attn.o_proj.npu_id(),
+            self.mlp.gateup_fused,
+            self.mlp.down_proj.npu_id(),
+        ) else {
+            return false;
+        };
+        if qkv.is_none() && (q.is_none() || k.is_none() || v.is_none()) {
+            return false;
+        }
+
+        let device = self.input_layernorm.gamma.val().device();
+        let mut params: Vec<f32> = Vec::with_capacity(4 * spec.hidden + 2 * spec.head_dim);
+        for gamma in [
+            self.input_layernorm.gamma.val(),
+            self.post_attention_layernorm.gamma.val(),
+            self.pre_feedforward_layernorm.gamma.val(),
+            self.post_feedforward_layernorm.gamma.val(),
+            self.self_attn.q_norm.gamma.val(),
+            self.self_attn.k_norm.gamma.val(),
+        ] {
+            params.extend(
+                gamma
+                    .cast(DType::F32)
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("f32 norm gamma"),
+            );
+        }
+        let ids: Vec<f32> = [
+            qkv.map(|id| id.id()),
+            q.map(|id| id.id()),
+            k.map(|id| id.id()),
+            v.map(|id| id.id()),
+            Some(o.id()),
+            Some(gate_up.id()),
+            Some(down.id()),
+        ]
+        .iter()
+        .map(|id| id.map_or(0.0, |id| id as f32))
+        .collect();
+        let plan = crate::rocket::vision_plan_register(
+            Tensor::<1>::from_data(TensorData::new(ids, [7]), &device),
+            Tensor::<1>::from_data(
+                TensorData::new(params, [4 * spec.hidden + 2 * spec.head_dim]),
+                &device,
+            ),
+            spec.hidden,
+            spec.heads,
+            spec.kv_heads,
+            spec.head_dim,
+            spec.inter,
+            spec.eps,
+        );
+        self.plan = Some(plan);
+        true
     }
 
     fn new(
@@ -815,6 +920,8 @@ impl VisionLayer {
             post_feedforward_layernorm: RmsNormConfig::new(spec.hidden)
                 .with_epsilon(eps)
                 .init(device),
+            #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+            plan: None,
         }
     }
 
@@ -844,21 +951,47 @@ impl VisionLayer {
             }
         };
         let t0 = Instant::now();
+        // The plan seam (`--plan`): one extension call replays this whole block —
+        // pre-norm, q|k|v, qk-/v-norms, axial RoPE, unmasked attention at scale
+        // 1.0, o, both residual sub-blocks and the fused gate|up GELU MLP — with
+        // the same kernels, so it is bit-identical. It is the NPU attention form
+        // only (`VisionAttn::Npu`) and takes f32 activations; a CPU-attention or
+        // bf16 tower keeps the per-op path below. The whole block's time lands in
+        // `attn` and the `kernel` phase reads 0 (there is no separate
+        // attention-op boundary to time).
+        #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+        if let Some(plan) = self.plan
+            && matches!(attn, VisionAttn::Npu)
+            && x.dtype() == DType::F32
+            && layers::npu_glue()
+        {
+            let p = x.dims()[0];
+            let out =
+                crate::rocket::vision_plan_run(x.reshape([1, p, spec.hidden]), rope.tables(), plan);
+            return (
+                out.reshape([p, spec.hidden]),
+                LayerTiming {
+                    attn: t0.elapsed(),
+                    kernel: std::time::Duration::ZERO,
+                    mlp: std::time::Duration::ZERO,
+                },
+            );
+        }
         let residual = x.clone();
-        let h = self.input_layernorm.forward(x);
+        let h = layers::rms_norm(&self.input_layernorm, x);
         dump(&h, "norm");
         let (h, kernel) = self.self_attn.forward(h, rope, spec, attn, chunk);
         dump(&h, "attn");
-        let h = self.post_attention_layernorm.forward(h);
+        let h = layers::rms_norm(&self.post_attention_layernorm, h);
         let x = residual + h;
         let attn = t0.elapsed();
 
         let t1 = Instant::now();
         let residual = x.clone();
-        let h = self.pre_feedforward_layernorm.forward(x);
+        let h = layers::rms_norm(&self.pre_feedforward_layernorm, x);
         let h = self.mlp.forward(h);
         dump(&h, "mlp");
-        let h = self.post_feedforward_layernorm.forward(h);
+        let h = layers::rms_norm(&self.post_feedforward_layernorm, h);
         let x = residual + h;
         let mlp = t1.elapsed();
         (x, LayerTiming { attn, kernel, mlp })
@@ -948,11 +1081,36 @@ impl VisionTower {
     /// Take every fused `pack2`/`pack3` handle a `--npu` pack left on the
     /// layers, so the caller can release them before dropping the tower: those
     /// ids are not registered by `ParamId`, unlike the per-projection packs.
+    ///
+    /// The layers' block plans (`--plan`) are released with the handles: a
+    /// reload after an idle unload registers a fresh plan per layer, and the
+    /// engine's plan map would otherwise keep the old blocks forever.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    pub fn take_npu_weights(&mut self, out: &mut Vec<burn_rocket::WeightId>) {
+    pub fn take_npu_weights(&mut self, out: &mut Vec<crate::rocket::WeightId>) {
         for layer in &mut self.encoder.layers {
             layer.take_npu_weights(out);
+            if let Some(plan) = layer.plan.take() {
+                crate::rocket::release_vision_plan(plan);
+            }
         }
+    }
+
+    /// Register every block plan (the plan seam, `--plan`) and return
+    /// `(planned, total)`.
+    ///
+    /// Runs after [`Self::pack_npu`]: the plans name the resident weights the
+    /// pack installed. A layer whose weights are not all resident keeps the
+    /// per-op path, so the returned counts can differ.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn register_plans(&mut self) -> (usize, usize) {
+        let spec = &self.spec;
+        let mut planned = 0;
+        for layer in &mut self.encoder.layers {
+            if layer.register_plan(spec) {
+                planned += 1;
+            }
+        }
+        (planned, self.encoder.layers.len())
     }
 
     /// Position embeddings for a prepared image (host-side lookup: the table is
@@ -1045,7 +1203,7 @@ impl VisionTower {
 
         let rope = AxialRope::new(img, spec.head_dim, spec.rope_theta, dtype, &device);
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-        let npu_before = burn_rocket::stats();
+        let npu_before = crate::rocket::stats();
         let (mut attn_s, mut kernel_s, mut mlp) = (
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
@@ -1062,7 +1220,7 @@ impl VisionTower {
         }
         #[cfg(all(feature = "npu", target_arch = "aarch64"))]
         let npu = {
-            let after = burn_rocket::stats();
+            let after = crate::rocket::stats();
             (
                 after.calls - npu_before.calls,
                 after.convert_s - npu_before.convert_s,
@@ -1115,7 +1273,10 @@ impl MultimodalEmbedder {
     }
 
     pub fn forward(&self, x: Tensor<2>, eps: f64) -> Tensor<2> {
-        lin(&self.embedding_projection, rms_norm_noscale(x, eps))
+        lin(
+            &self.embedding_projection,
+            crate::gemma::rms_norm_noscale(x, eps),
+        )
     }
 
     /// Pack `embedding_projection` into resident NPU memory (pack-and-drop,
@@ -1134,6 +1295,31 @@ impl MultimodalEmbedder {
 #[cfg(test)]
 mod tests {
     use super::VisionAttn;
+
+    #[test]
+    fn the_axial_tables_stack_in_the_plan_layout() {
+        use burn::tensor::{Tensor, TensorData};
+
+        let device: burn::tensor::Device = Default::default();
+        let (p, n) = (2usize, 3usize);
+        let t2 = |v: [f32; 6]| Tensor::<2>::from_data(TensorData::new(v.to_vec(), [p, n]), &device);
+        let rope = super::AxialRope {
+            cos_x: t2([1., 2., 3., 4., 5., 6.]),
+            sin_x: t2([7., 8., 9., 10., 11., 12.]),
+            cos_y: t2([13., 14., 15., 16., 17., 18.]),
+            sin_y: t2([19., 20., 21., 22., 23., 24.]),
+            head_dim: 4 * n,
+        };
+        let tables = rope.tables();
+        assert_eq!(tables.dims(), [4, p, n]);
+        let v: Vec<f32> = tables.into_data().try_to_vec().expect("f32");
+        // cos_x | sin_x | cos_y | sin_y, each `[p, n]` row-major: the plan's
+        // axial tables are per-direction blocks, not interleaved per patch.
+        assert_eq!(&v[0..6], &[1., 2., 3., 4., 5., 6.]);
+        assert_eq!(&v[6..12], &[7., 8., 9., 10., 11., 12.]);
+        assert_eq!(&v[12..18], &[13., 14., 15., 16., 17., 18.]);
+        assert_eq!(&v[18..24], &[19., 20., 21., 22., 23., 24.]);
+    }
 
     #[test]
     fn attn_mode_parses_and_roundtrips() {

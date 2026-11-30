@@ -124,7 +124,7 @@ pub fn catch_compute<T>(f: impl FnOnce() -> Result<T, ApiError>) -> Result<T, Ap
 
 fn panic_to_api(payload: Box<dyn Any + Send>) -> ApiError {
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-    if let Some(failure) = payload.downcast_ref::<burn_rocket::OpFailure>() {
+    if let Some(failure) = payload.downcast_ref::<crate::rocket::OpFailure>() {
         let rc = failure.error.rc;
         let detail = format!(
             "{} failed (rc={rc}, m={} k={} n={})",

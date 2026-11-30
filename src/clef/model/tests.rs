@@ -400,3 +400,25 @@ fn text_positions_give_exactly_the_plain_rope_tables() {
         assert_eq!(r.cos[8 + j], want, "slot {j}");
     }
 }
+
+/// R2b: the block plan's RoPE kernel must be bit-identical to the tables the Clef
+/// engine applies, or the plan would need a family override.
+#[test]
+fn the_driver_rope_kernel_matches_the_clef_tables() {
+    let cfg = mini_cfg();
+    let (heads, d) = (cfg.heads, cfg.head_dim);
+    let (rows, pos0) = (9usize, 5usize);
+    let rope = Rope::new(&cfg, pos0 + rows);
+    let x: Vec<f32> = (0..rows * heads * d)
+        .map(|i| ((i as f64) * 0.137 - 0.4).sin() as f32)
+        .collect();
+    let mut want = x.clone();
+    rope.apply_at(&mut want, rows, heads, pos0);
+    let mut got = x;
+    let (cos, sin) = rope.rows(pos0, rows);
+    rocket_npu::plan::exec::rope_values(&mut got, cos, sin, rows, heads, d);
+    assert_eq!(
+        got, want,
+        "the driver RoPE kernel differs from Rope::apply_at"
+    );
+}

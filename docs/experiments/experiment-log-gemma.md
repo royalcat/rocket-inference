@@ -1,6 +1,8 @@
 # EmbeddingGemma 2 — experiment log
 
 > **Path note (2026-11-17):** the app moved to the repo root and the library to `crates/burn-rocket`. Commands and paths below are quoted as they were run: `examples/rocket-inference/X` is now `X`, `tools/c-oracle` is `crates/rocket-npu/tools/c-oracle`.
+>
+> **Path note (2026-11-30, A2):** the extension crate was folded into the app as `src/rocket/`; `burn_rocket::*` is now `rocket_inference::rocket::*`, and `-p burn-rocket` commands are `-p rocket-inference --no-default-features --features npu`. Older crate paths and command lines below are the same code before that move.
 
 Dev host: 32-thread x86_64, f32, `flex` backend, release build
 (`cargo build --release -p rocket-inference --no-default-features`),
@@ -345,7 +347,8 @@ into resident fp16 NPU weights and runs the prefill pass on the NPU:
 - attention through the new `burn_rocket::attention_causal_window` op: causal
   for full layers, causal + sliding window (`t - window < j <= t`) for sliding
   layers. The mask builders moved to `burn-rocket/src/masks.rs` and are unit
-  tested on any host (`cargo test -p burn-rocket`: causal, band and
+  tested on any host (then the separate extension crate's tests, now `cargo test -p
+  rocket-inference --no-default-features --features npu`: causal, band and
   causal-window semantics);
 - **decode stays on the CPU**: `layers::set_prefill_mode` is set only around
   `GenRoot::prefill`, and the CPU f32 copies are kept (`keep_cpu`), because NPU
@@ -2708,3 +2711,273 @@ board**: the NPU release path (the 65 resident vision weights, 0.28 GiB) is
 compile-checked on the aarch64 `npu` target; verify it there with
 `ROCKET_MEM_LOG=1` (the `weights` bytes must drop on unload and come back on the
 reload).
+
+## 27. The vision tower on the plan seam (V1b, 2026-11-30)
+
+The EmbeddingGemma 2 vision block now runs through
+`burn_rocket::{vision_plan_register, vision_plan_run}` (V1a) under `--plan`, the
+same switch qwen3, the emb2 text backbone and Clef already use. One extension
+call per block replaces the per-op sequence (pre-norm, q|k|v, qk-/v-norms, axial
+2-D RoPE, unmasked attention at scale 1.0, o, post-norm + residual, the fused
+gate|up GELU MLP, post-norm + residual) with the same kernels, so the output is
+**bit-identical**; `--plan off` (or `ROCKET_PLAN=0`) keeps the per-op path.
+
+Wiring: `VisionLayer` carries `#[module(skip)] plan: Option<u64>`;
+`register_plan` needs the seven resident projections (exactly one of the fused
+q|k|v weight or the three per-projection ones, `o`, the fused gate|up and
+`down`) and the six norm gammas (params `[4*hidden + 2*head_dim]`, the gammas
+stay host-side). Registration runs in `pack_vision_npu`, after
+`towers.pack_npu`, when the resolved switch is on **and** the model is f32 with
+the fused glue active; the line prints right after `towers: loaded vision`:
+
+```
+towers: loaded vision (F32, f32 for the NPU pack, 211 tensors) in 18.29s (resident 322 MiB anon), +65 weights packed (0.28 GiB NPU in 9.17s)
+vision: plan seam on 16/16 layers (--plan auto)
+```
+
+A skipped seam says why (`ROCKET_NPU_TOWERS=0 keeps the tower on the CPU`,
+`needs --dtype f32 + fused glue`); with the switch off no vision line prints.
+
+**The RMSNorm kernel had to move.** The plan executor's norm is
+`rms_norm_row` (`x * (mean(x²) + eps)^-0.5 * gamma`, one fused host pass), while
+`VisionLayer::forward` called the `RmsNorm` module directly and flex computes
+`(x / sqrt(mean(x²) + eps)) * gamma`. The two are not the same f32 function:
+on the dev host, 64 rows of 768 values, **317,739 of 393,216 values differ**
+(±1 ULP) between them. The block's five norm calls now go through
+`gemma::layers::{rms_norm, rms_norm_noscale}`, the glue wrappers the text
+backbone has used since P2, so under `--npu` the per-op tower and the plan run
+the same norm kernel; in CPU modes the wrappers call `norm.forward` and nothing
+changes. Consequence: under `--npu` (glue on) the tower moves relative to pre-V1b
+binaries — the same 2394-patch image reads cosine **0.9999943**, max|d| 4.5e-4,
+rms|d| 1.2e-4 (768-d normalized embedding, 0 of 768 values identical) against the
+V1a binary, i.e. inside the model's f32-vs-HF band (0.99998-0.999999) but not
+byte-identical. `--plan off` therefore matches *this* tree's per-op arm, not an
+older binary. `set_npu_glue(true)` moved to the top of `load_model`'s NPU
+branch so an eager tower registers before the pack (a deferred one already saw
+it set).
+
+### 27.1 Board A/B (2026-11-30)
+
+`/root/rocket-v1b/`, model `/root/models/embeddinggemma-2`, services running
+(the embed service shares the NPU), `taskset -c 0-3`, load average 4.8-7.1. Each
+sample is a fresh process:
+`embed --device npu --dtype f32 --defer-towers --image data/cat.jpeg --plan
+<arm>` with `ROCKET_VISION_LOG=1`.
+
+| arm | tower wall | `patch` | `attn` | `kernel` | `mlp` | `pool` | npu calls / convert / npu |
+|---|---|---|---|---|---|---|---|
+| off #1 | 18.92 s | 0.40 | 7.05 | 3.58 | 11.47 | 0.01 | 80 / 3.96 / 5.90 |
+| off #2 | 19.00 s | 0.40 | 7.13 | 3.45 | 11.46 | 0.01 | 80 / 3.85 / 6.13 |
+| off #3 | 18.99 s | 0.39 | 7.07 | 3.61 | 11.52 | 0.01 | 80 / 3.89 / 6.14 |
+| on #1 | **14.22 s** | 0.38 | 13.82 | 0 | 0 | 0.01 | 80 / 3.35 / 6.24 |
+| on #2 | 16.76 s | 0.44 | 16.30 | 0 | 0 | 0.01 | 80 / 4.31 / 6.56 |
+| on #3 | **14.01 s** | 0.41 | 13.59 | 0 | 0 | 0.01 | 80 / 3.28 / 6.04 |
+
+The table ran with the tree before the unload hook (`sha256 b9d64637…`); the
+final binary (`1c85176d…`, `release_vision_plan` added) reproduces the pair at
+20.23 s (off) vs 14.38 s (on) with the same `cmp`-identical vector.
+
+Medians 19.00 → 14.22 s, **1.34x** on the 2394-patch image (the on #2 sample
+landed in a load spike at 7.14). Under the plan `attn` is the whole block and
+`kernel`/`mlp` read 0, as designed. The device work is unchanged (`npu 80 calls`,
+~6.1 s of NPU wait in every arm) — the win is the host side: the per-op path pays
+8 device crossings per block plus flex's single-threaded scalar glue, while the
+plan replays the block over plain f32 slices with the rayon host kernels. The
+executor still moves **58,834,944 values per block** (x, every intermediate, the
+attention q/k/v slices, both residual outputs; `ROCKET_PLAN_LOG=1`), i.e. 3.76 GB
+of f32 traffic per image over 16 blocks.
+
+4-frame `data/test.mp4` (four tower forwards per run, 1170 patches each, one
+sample per arm):
+
+| arm | frame 1 | frame 2 | frame 3 | frame 4 | sum |
+|---|---|---|---|---|---|
+| off | 7.91 s | 7.93 s | 6.89 s | 7.35 s | 30.08 s |
+| on | 6.87 s | 5.75 s | 5.89 s | 6.24 s | **24.75 s** (1.21x) |
+
+`cmp` is silent in every pair: the six image runs all wrote
+`sha256 dd8b7b81e63cc5504486facba4eb43984696aa31bc3f9d24a692127e5d3c74c0`
+and both video runs `a79821af4d234e588f62dfe48de700e9afdfa7b53f04ceba5e87a1d8f6f83f98`.
+
+### 27.2 Line and switch checks
+
+| run | switch lines |
+|---|---|
+| `--plan auto` (default) | `plan: auto (on)`, `text: plan seam on 24/24 layers (--plan auto)`, `vision: plan seam on 16/16 layers (--plan auto)` |
+| `--plan off` | `plan: off`, no `vision:` plan line (the tower line shows the per-op phases) |
+| `ROCKET_NPU_TOWERS=0 --plan on` | `vision: plan seam skipped (--plan on, ROCKET_NPU_TOWERS=0 keeps the tower on the CPU)`, tower served from the CPU (901 MiB anon, 7.65 s load) |
+| `--dtype bf16`, CPU text + NPU vision, `--plan on` | `vision: plan seam skipped (--plan on, needs --dtype f32 + fused glue)`, per-op tower |
+
+`serve --defer-towers --port 8399` (port 8399, `--device npu --dtype f32`): the
+first image request loaded the half, printed `vision: plan seam on 16/16 layers
+(--plan auto)` and answered `/embed` 200 (`encode_s=20.84`,
+`vision_attn="npu"`, 768 values). `plan_selftest vision 13` (the Burn side) still
+prints `RESULT: PASS` with 0 differing of 9,984 values per attention form.
+
+**Unload/reload**: a plan is a fixed id in the extension's third id space, and a
+reload after an idle unload registers a fresh plan per layer, so the old blocks
+would accumulate (16 × ≈12.8 KiB of gammas ≈ 205 KiB per cycle). New op
+`burn_rocket::release_vision_plan(plan)` drops one;
+`VisionTower::take_npu_weights` (already the unload hook for the fused
+`pack2`/`pack3` handles) now also releases each layer's plan. `serve
+--unload-idle 2` on the final binary: first image loads the half and registers
+16/16, the reaper logs `towers: unloaded vision after idle, 299 MiB NPU weights
+freed`, the second image reloads it, prints `vision: plan seam on 16/16 layers
+(--plan auto)` again and returns the **same 768 values** (200 on both requests).
+
+**Pre-existing, found on the way**: `--dtype bf16 --device npu` fails in the
+text load — `language_model.*` projections are stubbed as f32 `[1, 1]`
+parameters while the checkpoint declares BF16, and the store rejects the dtype
+mismatch (`provider produced F32 Shape { dims: [1, 1] }, but the tensor declared
+BF16 ...`). Reproduced on the V1a board binary (`/root/rocket-plan/`), so it
+predates this round and is not caused by the tower work.
+
+### 27.3 Reproduce
+
+```sh
+# host gates
+cargo fmt --all -- --check
+cargo clippy -p rocket-inference --no-default-features
+cargo clippy -p rocket-inference --target aarch64-unknown-linux-gnu --no-default-features --features npu
+cargo test -p rocket-inference --no-default-features    # 393
+cargo test -p rocket-npu                                # 295
+cargo test -p rocket-inference --no-default-features --features npu  # extension (was `-p burn-rocket`, 18)
+cargo build --release -p rocket-inference --target aarch64-unknown-linux-gnu \
+    --no-default-features --features npu
+
+# board (cores 0-3; the live services share the NPU, so read the samples)
+ROCKET_VISION_LOG=1 taskset -c 0-3 ./rocket-inference embed \
+    --model-dir /root/models/embeddinggemma-2 --device npu --dtype f32 \
+    --defer-towers --image data/cat.jpeg --plan off --out /tmp/v_off.json
+ROCKET_VISION_LOG=1 taskset -c 0-3 ./rocket-inference embed \
+    --model-dir /root/models/embeddinggemma-2 --device npu --dtype f32 \
+    --defer-towers --image data/cat.jpeg --plan on --out /tmp/v_on.json
+cmp /tmp/v_off.json /tmp/v_on.json        # silent
+# ... and --video data/test.mp4, --plan auto|off, ROCKET_PLAN=0, ROCKET_NPU_TOWERS=0
+taskset -c 0-3 ./plan_selftest vision 13  # RESULT: PASS
+```
+
+## 28. Plan seam assessment: Gemma 4 (2026-11-30)
+
+The seam now covers qwen3, the EmbeddingGemma 2 text backbone and vision tower,
+and Clef's dense attention block. This section records whether Gemma 4 is worth
+porting before any code is written; **no code changed** for this assessment. The
+numbers are the `gen` phase counters (`ROCKET_PHASE_LOG=1`) from the V1b board
+binary (`/root/rocket-v1b/rocket-inference`, which has no Gemma 4 wiring), model
+`/mnt/nvme/models/gemma-4-E2B-it-qat-mobile` (the QAT per-channel int8 preset:
+prefill and decode on the NPU, 3 workers), `--device auto --defer-towers`,
+`taskset -c 0-3`, with the live services running. These are samples from a
+shared, loaded board: the conclusion rests on the phase counters, not on wall
+noise.
+
+### 28.1 Decode: 207 int8 calls, 466 ms per token
+
+| quantity (one decode token) | value |
+|---|---|
+| forward | 466 ms |
+| logits (tied 2-bit head, measured separately) | 62 ms |
+| sample | 1 ms |
+| int8 `I8Context` calls | 207 |
+| int8 jobs submitted | 12,748 (61.6 per call) |
+
+Per int8 call, worker-summed (the counters sum the 3 workers, so a balanced wall
+estimate is the total / 3): pack 0.052, emit 0.347, submit 0.057,
+**wait 2.703**, de-tile 0.097, fan-out 0.185 ms = 3.441 ms.
+
+- **Host-side driver work** (pack + emit + submit + de-tile + fan-out, i.e.
+  everything outside the hardware wait): 0.738 ms × 207 = **153 ms
+  worker-summed ≈ 51 ms wall ≈ 11 %** of the 466 ms forward.
+- **Hardware wait**: 2.703 ms × 207 = **559 ms worker-summed ≈ 186 ms wall ≈
+  40 %**.
+- The two together are ≈ 51 %; the remaining ≈ 229 ms is the host
+  quantize/epilogue `matmul_qat` runs around every call, the attention/glue and
+  flex's framing of the block. (12,748 jobs over 466 ms is a 36.6 µs average job
+  slot. The balance estimate is a floor: the 2026-11-13 round measured the
+  slowest worker ~25 % above the mean.)
+
+### 28.2 The seam removes flex's framing, not the int8 context's phases
+
+A plan op replaces a block's per-op sequence with one extension call and replays
+it over plain `f32` slices through the driver's host kernels. For Gemma 4 the
+only term that changes is flex's framing around each `lin` — the `RocketOps`
+dispatch, the engine lock, the tensor argument marshalling — a few tens of µs at
+M = 1, i.e. **2-10 ms/token ≈ 0.5-2 %** of 466 ms. Emit/fan-out/pack/submit/
+de-tile/wait live inside `I8Context::matmul`, below the seam, and stay. The
+≈ 229 ms remainder would barely move either: a QAT-capable plan still runs the
+same activation quantize and per-channel epilogue (its Burn registrations bind
+the resident **fp16** registry, or a family-owned backend calls `I8Context` with
+the int8 weights — either way the arithmetic is the same).
+
+The seams that paid did so because the work *was* host-side: qwen3 1.39x, the
+emb2 text backbone 1.12x, the emb2 vision block 1.34x (the P1/P2/V1b rounds in
+the root `AGENTS.md`; log-gemma §27), each replacing 4-8 device crossings per
+block plus flex's single-threaded scalar glue. Gemma 4 decode has 207 small
+calls whose cost is already half inside the int8 context, and its glue is thin.
+
+### 28.3 Prefill is the same story
+
+| profile | wall | in-driver matmul | host quantize/epilogue | int8 de-tile |
+|---|---|---|---|---|
+| E2B, 16-token prompt | 1.9 s | 0.8 s | 0.2 s (convert) | 0.1 s summed |
+| E4B, 1,073 tokens (66 s profile) | 66 s | 40.7 s | 9.8 s | 24.8 s summed |
+| E4B, 1,073 tokens (after P2/P3) | 61.5 s | 32.0 s | — | 25.4 s summed (~8 s wall) |
+
+The E2B run submits 311 calls / 16,998 jobs; its worker-summed int8 phases are
+emit 0.1 s, wait 0.8 s, de-tile 0.1 s, fan-out 0.1 s. The E4B rows are the
+2026-11-13 rounds recorded in the root `AGENTS.md` (the double-buffered batches
+and the blocked de-tile are what moved 66 → 61.5 s).
+
+At prefill the big terms are the in-driver matmul (32 s of the 61.5 s), the host
+quantize/epilogue (9.8 s) and the de-tile (~8 s wall), none of which a plan
+changes; flex's framing of ~342 calls is ~10-30 ms, i.e. **0.02-0.05 %** of the
+pass. The plan seam's prefill value for qwen3/emb2/Clef came from host glue that
+Gemma 4 does not have on this path.
+
+### 28.4 Verdict: not ported
+
+A Gemma 4 plan needs three things `DenseSpec` cannot express today:
+
+- **KV sharing**: E2B's layers 15-34 read layer 13/14's full-length K/V. The plan
+  builds K/V from the block's own q|k|v, and its `Prefix` is positioned *before*
+  the record (`pos0 == prefix.rows`), so "keys at the same positions as my
+  queries, produced by another layer" has no form.
+- **Decode K/V append**: `capture_rows` only works on a cold pass (`pos0 == 0`,
+  no prefix) and copies the *first* N rows, so a one-row call on top of a KV
+  prefix cannot return the row it just computed.
+- **QAT int8 weights**: see §28.2 — new int8 slots in the Burn registries or a
+  family-owned `Backend` (the Clef route), plus the same host epilogue.
+
+The rest of the block is already covered (`Mlp::Gelu`, qk-norms,
+`post_attn_norm`/`post_ffn_norm`, the adapter residual, `output_scale`, and
+`RopeSpec::Slice` carrying precomputed p-RoPE tables), so the surface above buys
+a ceiling of **≤ 5 %** of decode against a 40 % hardware-wait floor.
+
+The levers that would pay instead, in order:
+
+1. **Fused q|k|v and gate|up** (207 → ~100 calls, one activation quantize per
+   group instead of one per projection): about half of the five per-call fixed
+   terms, 0.738 ms × ~103 ≈ 76 ms worker-summed ≈ 25 ms wall ≈ **5 %** of the
+   forward; the E4B round estimated -0.1 s/token for the same change. The QAT
+   adapter sees the three tensors one at a time, so it needs buffering.
+2. **Single-fd multi-job submit** to balance the 3 cores per job rather than per
+   call (the slowest worker ran ~25 % above the mean); the kernel-scheduling
+   microbenchmark comes first.
+3. **A vectorized de-tile** (25.4 s worker-summed, ~8 s wall at 1,073 tokens).
+4. The parked **CPU `sdot` int4 decode kernel** (est. 3+ tok/s) — the only lever
+   that removes the 40 % NPU wait by not using the NPU for decode at all.
+
+The seam is not on that list. Re-open this only if a Gemma 4 plan is wanted for a
+reason other than speed (e.g. one shared executor across families).
+
+### 28.5 Reproduce
+
+```sh
+# board (cores 0-3, services running); the phase line prints the per-token
+# forward/logits/sample times and the int8 pack/emit/submit/wait/de-tile/fan-out
+# counters when gen exits
+cd /root/rocket-v1b
+ROCKET_PHASE_LOG=1 taskset -c 0-3 ./rocket-inference gen \
+    --model-dir /mnt/nvme/models/gemma-4-E2B-it-qat-mobile \
+    --device auto --defer-towers --text "What is the capital of France?" \
+    --max-new-tokens 16
+```

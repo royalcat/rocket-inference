@@ -167,7 +167,7 @@ partials, the host applies `a_scale * w_scale` and sums in f32.
   Scores/softmax/AV stay on the CPU in this phase: a blocked GQA implementation
   (`attn.rs`, one `gemm` call per head and 128-row query block, working set
   `threads x 128 x keys x 4 B`, no `[S,S]` matrix). Moving them to the NPU
-  (`rocket_npu::attn` / `burn_rocket::attention_causal_block`) is a follow-up. The router,
+  (`rocket_npu::attn` / `rocket_inference::rocket::attention_causal_block`) is a follow-up. The router,
   norms, RoPE, embeddings, final norm and the joint head are CPU in every placement.
 - **Failures**: a read error or a worker error aborts the request (HTTP 500) and the next
   request starts afresh; an NPU device error becomes the typed `OpFailure` panic payload the
@@ -1418,3 +1418,214 @@ for (`ROCKET_CLEF_EMU=1`, AutoRound, cat.jpeg, answers byte-identical):
 |---|---|---|---|
 | 1 image record | 792 MiB | **772 MiB** | −20 MB |
 | 4 image records | 1,086 MiB | **1,022 MiB** | −65 MB |
+
+## Memory accounting (R3, 2026-11-30)
+
+Goal: make a Clef process's memory **measurable in-process** — the resident split and the
+device side — and publish a measured table. Before this round only `peak_anon_mib`
+existed (one `/proc/self/status` sample per MoE layer), and the NPU side had no number at
+all: the RK3588 kernel does not charge DRM buffer objects to `RssShmem` (it reads 0), so
+nothing in `/proc` counts them.
+
+**What changed.**
+
+- `Phases` (the per-request counters) gains `peak_file_mib`, `peak_shmem_mib` and a
+  constant `bo_mib`; `Phases::observe(Rss)` folds one full sample into the three resident
+  peaks, and the per-layer sampler now takes **one** `rss()` per call instead of
+  `rss_mib()`, so all three fields come from the same read. `peak_anon_mib` keeps its
+  meaning (the anonymous high-water mark).
+- **Accounting API**: `Dense::bo_bytes()`, `ExpertWorker::bo_bytes()` and
+  `LayerEngine::bo_bytes()` (all defaulting to 0 — the host placements) with the sum in
+  `clef::engine::bo_total`. `NpuDense` returns its packed attention weights (the `bytes`
+  it already computed at build) + its context's live `scratch_bytes()`; `NpuWorker`
+  returns its two resident weights (`I8Weight::bytes`) + its context's `scratch_bytes()`;
+  `PackEngine` sums its dense backend and its workers.
+- `PackEngine` records the build-time total once (`resident_bo_bytes`) and reports it as
+  `Phases.bo_mib` — the **load-time** figure, which is also what the `clef model opened`
+  line prints, so the two agree. It includes the pack scratch the `pack_weight_gw` calls
+  leave behind; the first request's trim (`ROCKET_KEEP_MB`, 64 MiB) releases that, and
+  `LayerEngine::bo_bytes()` then reads lower (see the table).
+- **Whole-request peaks**: the engine's sampler runs once per MoE layer, which misses the
+  head (it runs after the pass). New `LayerEngine::observe_memory()` (a no-op by default)
+  lets `ClefModel::answer_encoded_inner` fold one more sample in after the head.
+- **Lines**: `clef phases … | peak_anon=… MiB peak_file=… MiB peak_shmem=… MiB
+  npu_bo=… MiB`; `clef model opened in …s (… anon, … file, … shmem; npu_bo … MiB)`; the
+  `clef` span gains `peak_file_mib`/`peak_shmem_mib`/`npu_bo_mib`; the per-request
+  `clef batch` and `decision request` lines carry them too (a field is omitted when 0, so
+  a CPU placement keeps the old line shape). `ROCKET_MEM_LOG=1` adds the BO breakdown at
+  load (`attention weights … + pack scratch …`, `expert slots … per worker`) and one
+  post-trim line per request.
+- `tools/clef_mem.py`: the **external** sampler (stdlib only) that cross-checks the
+  in-process numbers — it runs the command as a child, samples `/proc/<pid>/status` every
+  20 ms and `smaps_rollup` every 250 ms, and prints the peaks of `RssAnon`, `RssFile`,
+  `RssShmem`, `VmRSS`, `Private_Clean`, `Private_Dirty`, `Shared_Clean`, `Shared_Dirty`.
+
+**Measured table** (rock-5b-plus, cores 0-3 `taskset`, live services running, load ~3;
+binary `/root/rocket-r3/rocket-inference`, pack `/mnt/nvme/models/clef-pack-g128`,
+`--device auto` → `text=NPU(int8 g128 streamed experts) head=CPU(f32)`, `ROCKET_PHASE_LOG=1`
+`ROCKET_MEM_LOG=1`; requests `/tmp/clef_req.json` and `/tmp/clef_req_long.json`). In-process
+figures are the `clef phases` line of that run, external ones `tools/clef_mem.py`'s peaks
+over the whole process life:
+
+| request | plan | wall | `peak_anon` in / ext | `peak_file` in / ext | `peak_shmem` in / ext | `npu_bo` |
+|---|---|---|---|---|---|---|
+| 152 tokens | 1 | 63.0 s | 573 / 581.9 MiB | 39 / 243.2 MiB | 0 / 0 MiB | 1125 MiB |
+| 152 tokens | 0 | 65.0 s | 573 / 578.3 MiB | 16 / 212.2 MiB | 0 / 0 MiB | 1125 MiB |
+| 801 tokens | 1 | 162.2 s | 662 / 710.6 MiB | 43 / 243.9 MiB | 0 / 0 MiB | 1125 MiB |
+| 801 tokens | 0 | 152.8 s | 662 / 696.5 MiB | 16 / 217.0 MiB | 0 / 0 MiB | 1125 MiB |
+
+A repeat of the first row with the shipped binary reproduces it (61.5 s, 573 / 581.6 MiB
+anon, `peak_file` 45 MiB, `npu_bo` 1125 MiB, JSON `cmp`-identical); the request-window
+`peak_file` moves between 16 and 45 MiB with the page cache.
+
+```sh
+# reproduce (board; binary + the sampler in /root/rocket-r3, pack at /mnt/nvme/models/clef-pack-g128)
+cd /root/rocket-r3
+for plan in 1 0; do for case in 152 801; do
+    req=/tmp/clef_req.json; [ $case = 801 ] && req=/tmp/clef_req_long.json
+    ROCKET_MEM_LOG=1 ROCKET_CLEF_PLAN=$plan ROCKET_PHASE_LOG=1 \
+      python3 clef_mem.py --label clef-${case}-plan${plan} -- \
+      taskset -c 0-3 ./rocket-inference decide --pack-dir /mnt/nvme/models/clef-pack-g128 \
+        --request "$(cat $req)" --out /root/rocket-r3/plan${plan}_${case}.json
+done; done
+cmp plan0_152.json plan1_152.json && cmp plan0_801.json plan1_801.json
+```
+
+The external sampler's `smaps_rollup` peaks for the same runs:
+
+| request | plan | `Private_Dirty` | `Private_Clean` | `Shared_Clean` | `Shared_Dirty` |
+|---|---|---|---|---|---|
+| 152 tokens | 1 | 581.9 MiB | 225.5 MiB | 1.6 MiB | 0.2 MiB |
+| 152 tokens | 0 | 577.0 MiB | 135.8 MiB | 1.7 MiB | 0.0 MiB |
+| 801 tokens | 1 | 710.6 MiB | 203.4 MiB | 1.7 MiB | 0.1 MiB |
+| 801 tokens | 0 | 692.1 MiB | 181.9 MiB | 1.7 MiB | 0.0 MiB |
+
+**Verification against the external sampler.** Anon matches within 1.5 % (152 tokens) and
+5.0-6.8 % (801 tokens) — the in-process samples are once per layer plus one after the
+head, the external one every 20 ms, so a transient between samples is missed. `RssShmem`
+is 0 on both sides, confirming that the DRM BOs are invisible to `/proc`; that is exactly
+what `npu_bo` is for. The **file** peak does *not* match, and the timeline attributes it:
+running the same command under a 0.5 s `smaps_rollup` timeline shows `Private_Clean`
+jumping to **224 MiB at t ≈ 7.1 s**, immediately before `clef model opened in 7.2s
+(491 MiB anon, 36 MiB file, …)` and back to ~9 MiB right after — that is the
+`joint_head.safetensors` (218 MB, widened to f32) being read at load. The in-process
+sampler starts with the first layer, so `peak_file` (39/43 MiB with the plan, 16 MiB
+without) is the **request window only**; for a whole-process file figure use
+`tools/clef_mem.py`. Anon and shmem are unaffected by this.
+
+**The server lines** carry the same fields (a smoke run on port 8397, `ROCKET_CLEF_PLAN=1`;
+`peak_shmem_mib` is omitted because it is 0):
+
+```
+INFO clef batch batch=1 batch_tokens=152 passes=1 experts_read=4841 peak_anon_mib=594.6 peak_file_mib=44.6 npu_bo_mib=1124.5 cache_hit_rows=0 cache_read_mib=0.0 cache_write_mib=0.0 compute_s=50.795
+INFO decision request endpoint=/v1/systemone model=clef-pack-g128 questions=1 tokens=152 queue_s=0.0 compute_s=50.795 batch=1 batch_tokens=152 peak_anon_mib=594.6 peak_file_mib=44.6 npu_bo_mib=1124.5 cache_hit_rows=0 cache_read_mib=0.0 cache_write_mib=0.0 rss_mib=515.0
+```
+
+(`peak_anon` is higher than the CLI's 573 MiB because the serve process also holds the
+batcher, the tokenizer clone and the Tokio runtime.)
+
+**The `npu_bo` composition** (`ROCKET_MEM_LOG=1`, one line per component):
+
+```
+clef: packed the attention projections on the NPU: 48 layers, 927 MiB of BOs in 3.6s
+clef:   attention weights 927 MiB + pack scratch 97.6 MiB
+clef:   expert slots 100.0 MiB total (33.3 MiB per worker, 3 workers)
+clef model opened in 5.8s (491 MiB anon, 37 MiB file, 0 MiB shmem; npu_bo 1125 MiB)
+clef: npu BOs 941 MiB resident after the trim (1125 MiB at build, 64 MiB scope)
+```
+
+927 + 97.6 + 100.0 = 1124.6 ≈ 1125 MiB, i.e. `npu_bo` is exactly the sum of what the
+pack prints. The 98 + 3×29 MiB of pack scratch is what the first request's
+`ROCKET_KEEP_MB=64` trim releases: the truly resident device set is then **941 MiB**
+(927 attention + 3 × 4.5 expert weights) for the whole text service. `ROCKET_KEEP_MB`
+only bounds channels whose scratch exceeds the budget, which is why both figures are
+reported rather than one.
+
+**Not numerics.** `ROCKET_CLEF_PLAN=1` vs `0` produced byte-identical `decide` JSON in
+both cases (`cmp`, sha256 `be2e77a2…` at 152 tokens and `b98fb994…` at 801), the walls
+differ only within board noise (plan 63.0 / 162.2 s vs legacy 65.0 / 152.8 s), and the
+memory figures of the two arms are within the same noise (the plan removes the separate
+`qkv`/`oproj` allocations only).
+
+**Where the 491 MiB anon at open comes from** (asked in the plan): the head is ~109M
+params widened to f32 at load (~416 MiB, `src/clef/head.rs`), the 48 layers' small
+resident tensors add ~50 MiB (the router alone is `128 × 2048 × 4 B` = 1 MiB per layer),
+and the tokenizer/config add the rest. It is *not* the pack's weights: those are either
+on disk (expert records) or in the NPU BOs.
+
+**Partly attributed:** the anon residual at 801 tokens (up to 48 MiB) is a transient
+inside the pass that the per-layer sample (taken after each `moe_add` returns) does not
+see: the in-flight MoE buffers are the `OrderedAcc` 32 MiB budget plus each worker's
+`xe`/`out` (`s × hidden × 4 B` = 6.6 MB per worker at 801 rows), i.e. ~50 MiB, which is
+freed before the post-layer read. It is not retained: once the request finishes, anon
+settles at 495-496 MiB (the opened figure plus the output buffer).
+
+## Plan switch (R5, 2026-11-30)
+
+Clef used a bespoke `ROCKET_CLEF_PLAN` reader (`clef::engine::plan_from_env`) while qwen3
+and EmbeddingGemma 2 already took the shared `--plan auto|on|off` switch. R5 puts Clef on
+the same switch and keeps the environment variable as an alias, so the board commands in
+this document (and in the R2b/R3 notes above) keep working unchanged.
+
+**Resolution** (`src/util/plan.rs`). `Family::supports_plan` now includes `Clef`, so
+`--plan on|off` is accepted for it and every `embed`/`decide`/`serve` run prints the
+startup `plan:` line next to `placement:`/`preset:`. Precedence is unchanged for the flag
+and `ROCKET_PLAN`, with one addition: under `--plan auto`, Clef also reads
+`ROCKET_CLEF_PLAN` (`0` = off, any other value = on), and the family variable is the more
+specific one, so it wins when both are set; an explicit `--plan on|off` beats both. Only
+Clef reads the alias (`Family::plan_env_alias`), so a shell exporting `ROCKET_CLEF_PLAN`
+does not touch the other families. `PlanSource::Env(&'static str)` records which variable
+ran, so the lines name it: `plan: auto (off, ROCKET_CLEF_PLAN=0)` /
+`plan: auto (off, ROCKET_PLAN=0)`.
+
+**Load path.** `ClefModel::{load,load_with}` resolve the switch from the environment
+(direct embedders); `load_placed`/`load_kind` take it from `ResolvedLoad.plan` (the CLI and
+`serve`). `Backbone::set_engine(engine, plan) -> usize` builds the 48 `BlockPlan`s only
+when the switch is on **and** the engine's dense backend serves the plan's weight slots
+(`NpuDense`; `CpuDense`/`EmuDense` keep `supports_plan = false`), and returns the count
+the loader prints. A layer whose small tensors are missing keeps the legacy path with its
+own line, so a partial registration shows as `on 47/48`. `plan_from_env()` is deleted.
+
+The load line is one of:
+
+```
+clef: plan seam on 48/48 layers (--plan auto)
+clef: plan seam off (--plan off), the legacy layer path runs on all 48 layers
+clef: plan seam skipped (the CPU engine has no plan slots; --plan on), the legacy layer path runs on all 48 layers
+```
+
+(the skip form says `the emulated engine has no plan slots` under `ROCKET_CLEF_EMU=1`; an
+`auto` that resolves on prints `(--plan auto)` as the reason). `ROCKET_CLEF_PLAN` is not
+part of the K/V cache's variant key: the plan is bit-identical to the legacy path (R2b),
+so the two arms share a namespace.
+
+**Board gate** (one binary in `/root/rocket-r5/`, pack `/mnt/nvme/models/clef-pack-g128`,
+live services running, `taskset -c 0-3`, the 152-token request `/tmp/clef_req.json`):
+
+| arm | startup line | seam line | JSON |
+|---|---|---|---|
+| default (no flag, no env) | `plan: auto (on)` | `on 48/48 layers (--plan auto)` | `be2e77a2…` |
+| `--plan off` | `plan: off` | `off (--plan off)` | `be2e77a2…` |
+| `ROCKET_CLEF_PLAN=0` | `plan: auto (off, ROCKET_CLEF_PLAN=0)` | `off (ROCKET_CLEF_PLAN=0)` | `be2e77a2…` |
+| `ROCKET_CLEF_PLAN=0 --plan on` | `plan: on` | `on 48/48 layers (--plan on)` | `be2e77a2…` |
+| `ROCKET_PLAN=0` | `plan: auto (off, ROCKET_PLAN=0)` | `off (ROCKET_PLAN=0)` | `be2e77a2…` |
+| `--device cpu --plan on` | `plan: on` | `skipped (the CPU engine has no plan slots; --plan on)` | `d90c2c33…` |
+
+The five NPU arms are the same JSON as the R3 round (`be2e77a2…`) in 55.9-61.8 s (plan
+58.5 s, legacy 55.9-61.8 s — board noise, as in R2b/R3); the CPU arm is the CPU-dequant
+pack path, not comparable to the int8 arms. `serve` on port 8397 with the default switch
+logged `plan: auto (on)` + `plan seam on 48/48 layers (--plan auto)`, answered
+`/v1/systemone` with `200` and `experts_read=4841`, and was stopped afterwards.
+
+```sh
+# reproduce (board; binary at /root/rocket-r5/rocket-inference)
+cd /root/rocket-r5
+REQ="$(cat /tmp/clef_req.json)"
+env -u ROCKET_CLEF_PLAN -u ROCKET_PLAN taskset -c 0-3 ./rocket-inference decide \
+  --pack-dir /mnt/nvme/models/clef-pack-g128 --request "$REQ" --out default_152.json
+env -u ROCKET_CLEF_PLAN -u ROCKET_PLAN taskset -c 0-3 ./rocket-inference decide \
+  --pack-dir /mnt/nvme/models/clef-pack-g128 --plan off --request "$REQ" --out off_152.json
+env -u ROCKET_PLAN ROCKET_CLEF_PLAN=0 taskset -c 0-3 ./rocket-inference decide \
+  --pack-dir /mnt/nvme/models/clef-pack-g128 --request "$REQ" --out alias0_152.json
+cmp default_152.json off_152.json && cmp default_152.json alias0_152.json
+```

@@ -94,6 +94,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 threads: load.npu_threads,
                 text: load.placement.text,
                 attn: load.placement.text_attn,
+                plan: load.plan,
             });
             let (model, cfg) =
                 qwen3_load::load_model(&mut ckpt, load.dtype, load.quant_q8, npu, &device)?;
@@ -136,6 +137,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 vision_attn: load.placement.vision_attn,
                 int8: load.npu_dtype == crate::cli::NpuDtype::Int8,
                 i8_group: load.int8_group,
+                plan: load.plan,
             });
             let (model, _cfg) = emb2_load::load_model(
                 &model_dir,
@@ -156,6 +158,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                     model_dir: model_dir.clone(),
                     quant_q8: load.quant_q8,
                     npu_pack: load.placement.vision,
+                    plan: load.plan,
                     max_tokens,
                     attn_chunk: load.attn_chunk,
                     vision_attn: load.placement.vision_attn(load.vision_attn_kernel),
@@ -306,11 +309,12 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 &model_dir,
                 crate::clef::pipeline::default_threads(),
                 device,
+                load.plan,
             )?;
             if let Some(opts) = &load.kv_cache {
                 model.install_kv_cache(opts);
             }
-            report_clef_load(started.elapsed().as_secs_f64());
+            report_clef_load(started.elapsed().as_secs_f64(), &model);
             (
                 Engine::Clef(Box::new(ClefEngine { model })),
                 Capabilities {
@@ -362,10 +366,10 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// Printed before the log subscriber exists (`serve` installs it later).
-fn report_clef_load(seconds: f64) {
+fn report_clef_load(seconds: f64, model: &crate::clef::ClefModel) {
     println!(
-        "clef model opened in {seconds:.1}s ({:.0} MiB anon)",
-        crate::util::rss_mib()
+        "{}",
+        crate::clef::pipeline::opened_line(seconds, model.backbone.engine_bo_bytes())
     );
 }
 

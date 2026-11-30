@@ -12,6 +12,7 @@ use super::model::{Backbone, ForwardOpts, RecordRef};
 use super::pack::{Manifest, PackDir};
 use super::request::ClefRequest;
 use super::vision::{TowerDevice, VisionTower};
+use crate::util::plan::PlanSwitch;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -157,6 +158,21 @@ pub fn default_threads() -> usize {
         .clamp(1, 8)
 }
 
+/// The `clef model opened in ...` line: the load time, the process's resident split
+/// (`/proc/self/status`) and the engine's resident device bytes, which no `/proc`
+/// resident field counts on this kernel.
+pub fn opened_line(seconds: f64, bo_bytes: usize) -> String {
+    let rss = crate::util::mem::rss();
+    format!(
+        "clef model opened in {seconds:.1}s ({:.0} MiB anon, {:.0} MiB file, {:.0} MiB shmem; \
+         npu_bo {:.0} MiB)",
+        rss.anon_mib,
+        rss.file_mib,
+        rss.shmem_mib,
+        crate::util::mem::bytes_to_mib(bo_bytes)
+    )
+}
+
 /// `ROCKET_CLEF_TOWER_RELEASE=1` drops a tower's resident NPU weights after each
 /// request (off by default: the next request of that modality reopens/repacks it).
 fn tower_release_from_env() -> bool {
@@ -184,19 +200,27 @@ pub(super) fn thinker_fingerprint(dir: &Path) -> Result<String> {
 impl ClefModel {
     /// Open a Clef-Omni checkpoint directory (`config.json`, the 15 BF16 shards,
     /// `joint_head.safetensors`, `tokenizer.json`). The thinker's weights stay on disk
-    /// and stream per layer; only the head (~436 MB f32) is resident.
+    /// and stream per layer; only the head (~436 MB f32) is resident. The plan seam
+    /// follows the process environment (`ROCKET_PLAN`, or Clef's `ROCKET_CLEF_PLAN`).
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_with(dir, default_threads())
     }
 
     pub fn load_with(dir: &Path, threads: usize) -> Result<Self> {
-        Self::load_placed(dir, threads, ClefDevice::Cpu)
+        let plan = crate::util::plan::resolve(None, crate::family::Family::Clef);
+        Self::load_placed(dir, threads, ClefDevice::Cpu, plan)
     }
 
-    /// Like [`ClefModel::load_with`] with the thinker placed on `device`.
+    /// Like [`ClefModel::load_with`] with the thinker placed on `device` and the
+    /// `--plan` switch `plan` (see [`crate::util::plan`]).
     /// `ROCKET_CLEF_EMU=1` selects the host emulation of the NPU path on any host
     /// (a test/diagnostic knob; it needs a pack and overrides `device`).
-    pub fn load_placed(dir: &Path, threads: usize, device: ClefDevice) -> Result<Self> {
+    pub fn load_placed(
+        dir: &Path,
+        threads: usize,
+        device: ClefDevice,
+        plan: PlanSwitch,
+    ) -> Result<Self> {
         let kind = if engine::emu_from_env() {
             EngineKind::Emu
         } else if device == ClefDevice::Npu {
@@ -204,11 +228,16 @@ impl ClefModel {
         } else {
             EngineKind::Cpu
         };
-        Self::load_kind(dir, threads, kind)
+        Self::load_kind(dir, threads, kind, plan)
     }
 
-    /// Load with an explicit thinker engine.
-    pub fn load_kind(dir: &Path, threads: usize, kind: EngineKind) -> Result<Self> {
+    /// Load with an explicit thinker engine and plan seam switch.
+    pub fn load_kind(
+        dir: &Path,
+        threads: usize,
+        kind: EngineKind,
+        plan: PlanSwitch,
+    ) -> Result<Self> {
         // A layer's scratch buffers are several MiB each and short-lived; keep
         // glibc from raising its mmap threshold and retaining them (~450 MiB
         // across a 48-layer pass).
@@ -243,10 +272,15 @@ impl ClefModel {
             } else {
                 Backbone::open_autoround(dir).context("open the AutoRound shards")?
             };
+            let layers = backbone.cfg.layers;
             if kind != EngineKind::Cpu {
                 let engine = build_engine(dir, &backbone.cfg, threads, kind == EngineKind::Emu)?;
                 eprintln!("clef: thinker engine: {}", engine.label());
-                backbone.set_engine(engine);
+                let slots = engine.dense().is_some_and(|d| d.supports_plan());
+                let built = backbone.set_engine(engine, plan);
+                clef_seam_line(plan, layers, slots, built, kind);
+            } else {
+                clef_seam_line(plan, layers, false, 0, kind);
             }
             let lm_head = if is_pack {
                 let lm = Manifest::read(dir)?.lm_head;
@@ -257,8 +291,11 @@ impl ClefModel {
             };
             (backbone, lm_head)
         } else {
+            let backbone = Backbone::open(dir).context("open the thinker shards")?;
+            // The BF16 layer-streamed path has no engine, so it has no slots either.
+            clef_seam_line(plan, backbone.cfg.layers, false, 0, EngineKind::Cpu);
             (
-                Backbone::open(dir).context("open the thinker shards")?,
+                backbone,
                 LmHeadFile::open(dir).context("open thinker.lm_head.weight")?,
             )
         };
@@ -735,6 +772,10 @@ impl ClefModel {
                 }
             }
         }
+        // The head ran after the per-layer samples: fold its resident pages in, so the
+        // reported peaks cover the whole request (the head's mmapped weights are the
+        // file-backed part).
+        self.backbone.observe_memory();
         BatchAnswers {
             results: results
                 .into_iter()
@@ -808,6 +849,39 @@ fn build_engine(
         let _ = (pack, attn);
         anyhow::bail!("this build has no NPU support (aarch64 + the `npu` feature)")
     }
+}
+
+/// The `clef: plan seam ...` line of the R2b/R5 seam. Only an engine whose dense
+/// backend serves the block plan's weight slots registers one (the NPU engine;
+/// `CpuDense`/`EmuDense` keep the legacy per-op path), and `--plan off` (or the
+/// environment) skips the attempt altogether. `built` is the number of layers
+/// that got a plan (a layer whose small tensors are missing keeps the legacy
+/// path and logs its own line).
+fn clef_seam_line(plan: PlanSwitch, layers: usize, slots: bool, built: usize, kind: EngineKind) {
+    if !plan.on {
+        eprintln!(
+            "clef: plan seam off ({}), the legacy layer path runs on all {layers} layers",
+            plan.reason()
+        );
+        return;
+    }
+    if !slots {
+        let engine = match kind {
+            EngineKind::Cpu => "CPU",
+            EngineKind::Emu => "emulated",
+            EngineKind::Npu => "NPU",
+        };
+        eprintln!(
+            "clef: plan seam skipped (the {engine} engine has no plan slots; {}), the legacy \
+             layer path runs on all {layers} layers",
+            plan.reason()
+        );
+        return;
+    }
+    eprintln!(
+        "clef: plan seam on {built}/{layers} layers ({})",
+        plan.reason()
+    );
 }
 
 /// softmax per question -> `systemone_answer` -> `{"model", "answers", "usage"}`

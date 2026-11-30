@@ -103,7 +103,7 @@ locally with `docker build -t rocket-inference .`.
 | Path | What it is |
 |---|---|
 | `src/` | the `rocket-inference` app: CLI, HTTP server and the model families |
-| `crates/burn-rocket/` | Burn backend extension that moves matmuls and attention onto the NPU |
+| `src/rocket/` | the in-crate NPU extension (feature `npu`) that moves matmuls and attention onto the NPU as Burn tensor ops |
 | `crates/rocket-npu/` | pure-Rust userspace driver for the RK3588 `rocket` NPU |
 | `docs/` | deployment recipes and the experiment logs |
 | `tools/` | reference scripts and parity checks |
@@ -113,7 +113,7 @@ locally with `docker build -t rocket-inference .`.
 
 - [`docs/recipes/`](docs/recipes/) — measured command lines for every model
 - [`docs/experiments/experiment-log.md`](docs/experiments/experiment-log.md), [`docs/experiments/experiment-log-gemma.md`](docs/experiments/experiment-log-gemma.md) — measurements
-- [`crates/burn-rocket/README.md`](crates/burn-rocket/README.md), [`crates/rocket-npu/README.md`](crates/rocket-npu/README.md) — the library crates
+- [`src/rocket/`](src/rocket/) — the in-crate Burn backend extension (API and design notes in `AGENTS.md`), [`crates/rocket-npu/README.md`](crates/rocket-npu/README.md) — the driver crate
 - [`AGENTS.md`](AGENTS.md) — the full developer and agent reference: all flags and endpoints, device placement, OpenTelemetry, memory behaviour, board protocol, verification commands
 
 ## License

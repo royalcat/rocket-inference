@@ -8,9 +8,9 @@
 //! [`attention`]) so model code only sees ordinary `Tensor`s:
 //!
 //! ```ignore
-//! burn_rocket::init(5)?;
-//! let w = burn_rocket::pack(weight); // pack-and-drop
-//! let y = burn_rocket::matmul(x, &w);
+//! rocket::init(5)?;
+//! let w = rocket::pack(weight); // pack-and-drop
+//! let y = rocket::matmul(x, &w);
 //! ```
 //!
 //! Weights stay resident for the process lifetime. The ops are inference-only:
@@ -26,9 +26,14 @@ use burn::backend::tensor::FloatTensor;
 use burn::backend::{Backend, Dispatch, Flex, TensorMetadata, backend_extension};
 use burn::tensor::{DType, Tensor, TensorData};
 use half::{bf16, f16};
+use rocket_npu::plan::exec::{gelu_mul_values, rms_norm_values, rope_values, silu_mul_values};
+use rocket_npu::plan::{
+    Adapter, AttnCall, AttnMask, BlockPlan, DenseSpec, Mlp, PlanInputs, PlanRecord, Qkv, RopeSpec,
+    WeightSlot,
+};
 
-use crate::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
-use crate::{
+use super::masks::{build_causal_mask, build_causal_window_mask, build_window_mask};
+use super::{
     AttnMem, Error, MemStats, OpFailure, RocketBf16Stream, RocketCtx, RocketFaCtx, RocketI8Ctx,
     RocketI8Weight, RocketWeight, SlotMem, pad_rows,
 };
@@ -162,6 +167,116 @@ pub trait RocketOps: Backend {
         q_start: i64,
         kv_start: i64,
     ) -> FloatTensor<Self>;
+    /// Register a decoder-block **plan**: the four resident projection weights of
+    /// one pre-norm transformer block plus its four RMSNorm weights (`gamma`) and
+    /// the block geometry, so one call runs the whole block
+    /// (`rms_norm -> q|k|v -> qk-norm -> rope -> causal attention -> o ->
+    ///  residual -> rms_norm -> gate|up -> silu*up -> down -> residual`).
+    ///
+    /// The plan is inference-only and lives for the process lifetime, like the
+    /// weights it references (there is no drop op: an extension op must take a
+    /// tensor argument to select a backend). The activations are f32: the plan
+    /// replays the f32 body's per-op sequence with the same kernels, so a plan run
+    /// is bit-identical to the equivalent series of individual ops.
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_plan_register(
+        input_norm: FloatTensor<Self>,
+        post_norm: FloatTensor<Self>,
+        q_norm: FloatTensor<Self>,
+        k_norm: FloatTensor<Self>,
+        qkv: u64,
+        o: u64,
+        gate_up: u64,
+        down: u64,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        causal_chunk: usize,
+        eps: f64,
+    ) -> u64;
+    /// Run one registered decoder block over `x` `[1, S, hidden]` (f32).
+    /// `cos`/`sin` are the `[S, D/2]` RoPE rows for the block's positions; the
+    /// plan covers a pass starting at position 0 (no cached K/V prefix).
+    fn rocket_plan_run(
+        x: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        plan: u64,
+    ) -> FloatTensor<Self>;
+    /// Register an **EmbeddingGemma 2 text-block** plan: the nine resident
+    /// projection weights (q, k, v, o, gate, up, down, PLE gate, PLE projection),
+    /// the seven RMSNorm gammas and the block's output scale, plus the block geometry.
+    ///
+    /// `ids` is `[9]` f32 carrying raw [`WeightId`] values (Burn has no
+    /// tensor-of-handles, and the op arity is already at the extension limit);
+    /// `params` is `[5*hidden + 2*head_dim + 1]` f32 in the order
+    /// `input_norm | post_attn_norm | q_norm | k_norm | pre_ffn_norm |
+    /// post_ffn_norm | post_ple_norm | output_scale` (the checkpoint's
+    /// `layer_scalar` weight). `window`/`sliding` describe
+    /// the layer's bidirectional band. `rocket_gemma_plan_run` replays
+    /// `TextLayer::forward` with the same kernels (GELU, not SiLU; the PLE adapter
+    /// included), so a plan run is bit-identical to the per-op sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_gemma_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        ple_dim: usize,
+        window: usize,
+        sliding: usize,
+        eps: f64,
+    ) -> u64;
+    /// Run one registered EmbeddingGemma 2 text block over `x` `[1, S, hidden]`
+    /// (f32) with its per-layer input `ple_i` `[1, S, ple_dim]`; `cos`/`sin` are
+    /// the `[S, D/2]` RoPE rows. `chunk` is the query-chunk width of the
+    /// bidirectional attention (the model's `--attn-chunk`, per run: `s > chunk`
+    /// attends per query chunk exactly as `TextAttention::forward` does).
+    fn rocket_gemma_plan_run(
+        x: FloatTensor<Self>,
+        ple_i: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        chunk: usize,
+        plan: u64,
+    ) -> FloatTensor<Self>;
+    /// Register an **EmbeddingGemma 2 vision-tower block** plan: the seven
+    /// resident projection weights, the six RMSNorm gammas, plus the block
+    /// geometry.
+    ///
+    /// `ids` is `[7]` f32 carrying raw [`WeightId`] values in the order
+    /// `qkv_fused, q, k, v, o, gate_up, down`; `0` marks an absent slot, so the
+    /// tower's fused q|k|v pack and its per-projection form both register.
+    /// `params` is `[4*hidden + 2*head_dim]` f32 in the order
+    /// `input_norm | post_attn_norm | pre_ffn_norm | post_ffn_norm | q_norm |
+    /// k_norm`. `rocket_vision_plan_run` replays `VisionLayer::forward` with the
+    /// same kernels (axial 2-D RoPE, unmasked attention at scale 1.0, a fused
+    /// gate|up GELU MLP), so a plan run is bit-identical to the per-op sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_vision_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        eps: f64,
+    ) -> u64;
+    /// Run one registered vision block over `x` `[1, P, hidden]` (f32) with its
+    /// axial RoPE tables `rope` `[4, P, head_dim/4]` (cos_x | sin_x | cos_y |
+    /// sin_y). The tower runs the whole patch sequence in one call (no chunks, no
+    /// mask, no prefix).
+    fn rocket_vision_plan_run(
+        x: FloatTensor<Self>,
+        rope: FloatTensor<Self>,
+        plan: u64,
+    ) -> FloatTensor<Self>;
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +287,12 @@ pub trait RocketOps: Backend {
 static T_CONVERT_US: AtomicU64 = AtomicU64::new(0);
 static T_NPU_US: AtomicU64 = AtomicU64::new(0);
 static NPU_CALLS: AtomicU64 = AtomicU64::new(0);
+static PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
+static PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
+static GEMMA_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
+static GEMMA_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
+static VISION_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
+static VISION_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
 
 /// Accumulated NPU wall times.
 #[derive(Debug, Clone, Copy)]
@@ -182,6 +303,21 @@ pub struct Stats {
     pub npu_s: f64,
     /// Number of NPU calls (matmuls + attention).
     pub calls: u64,
+    /// Number of `rocket_plan_run` block calls (P1 plan seam, qwen3).
+    pub plan_calls: u64,
+    /// f32 activator elements the plan executor moved between its steps
+    /// (a proxy for the host traffic the seam still pays).
+    pub plan_values: u64,
+    /// Number of `rocket_gemma_plan_run` block calls (P2 plan seam,
+    /// EmbeddingGemma 2 text backbone).
+    pub gemma_plan_calls: u64,
+    /// f32 activator elements the Gemma plan executor moved between its steps.
+    pub gemma_plan_values: u64,
+    /// Number of `rocket_vision_plan_run` block calls (V1 plan seam,
+    /// EmbeddingGemma 2 / Gemma 4 vision tower).
+    pub vision_plan_calls: u64,
+    /// f32 activator elements the vision plan executor moved between its steps.
+    pub vision_plan_values: u64,
 }
 
 /// `(convert_s, npu_s, calls)` accumulated since the last reset.
@@ -190,6 +326,12 @@ pub fn stats() -> Stats {
         convert_s: T_CONVERT_US.load(Ordering::Relaxed) as f64 / 1e6,
         npu_s: T_NPU_US.load(Ordering::Relaxed) as f64 / 1e6,
         calls: NPU_CALLS.load(Ordering::Relaxed),
+        plan_calls: PLAN_CALLS.load(Ordering::Relaxed),
+        plan_values: PLAN_VALUES.load(Ordering::Relaxed),
+        gemma_plan_calls: GEMMA_PLAN_CALLS.load(Ordering::Relaxed),
+        gemma_plan_values: GEMMA_PLAN_VALUES.load(Ordering::Relaxed),
+        vision_plan_calls: VISION_PLAN_CALLS.load(Ordering::Relaxed),
+        vision_plan_values: VISION_PLAN_VALUES.load(Ordering::Relaxed),
     }
 }
 
@@ -198,6 +340,12 @@ pub fn stats_reset() {
     T_CONVERT_US.store(0, Ordering::Relaxed);
     T_NPU_US.store(0, Ordering::Relaxed);
     NPU_CALLS.store(0, Ordering::Relaxed);
+    PLAN_CALLS.store(0, Ordering::Relaxed);
+    PLAN_VALUES.store(0, Ordering::Relaxed);
+    GEMMA_PLAN_CALLS.store(0, Ordering::Relaxed);
+    GEMMA_PLAN_VALUES.store(0, Ordering::Relaxed);
+    VISION_PLAN_CALLS.store(0, Ordering::Relaxed);
+    VISION_PLAN_VALUES.store(0, Ordering::Relaxed);
 }
 
 /// Live scratch held by the global engine, or `None` before [`init`].
@@ -356,6 +504,19 @@ struct Resident {
     weight: RocketWeight,
     k: usize,
     n: usize,
+}
+
+/// One qwen3 decoder block registered by [`RocketOps::rocket_plan_register`].
+///
+/// The block itself (activations, norms, weights, the attention schedule) is the
+/// driver's [`rocket_npu::plan::BlockPlan`], replayed through this crate's
+/// [`EngineOps`] with the same kernels the individual ops use, so a plan run is
+/// bit-identical to the equivalent per-op sequence. The plan keeps the causal
+/// chunk width it was registered for, because `rocket_plan_run` carries none.
+#[derive(Clone, Debug)]
+struct Plan {
+    block: BlockPlan,
+    causal_chunk: usize,
 }
 
 /// A native bf16 weight held on the host. The library's bf16 matmul has no
@@ -532,7 +693,20 @@ struct Engine {
     i8_weights: HashMap<u64, I8Resident>,
     /// Resident per-channel int8 weights of QAT checkpoints (share `i8_ctx`).
     qat_weights: HashMap<u64, QatResident>,
+    /// Registered decoder-block plans (see [`RocketOps::rocket_plan_register`]).
+    plans: HashMap<u64, Plan>,
+    /// Registered EmbeddingGemma 2 text-block plans (see
+    /// [`RocketOps::rocket_gemma_plan_register`]); a separate id space from
+    /// `plans`, so a qwen3 plan id can never be mistaken for a Gemma one.
+    gemma_plans: HashMap<u64, BlockPlan>,
+    /// Registered EmbeddingGemma 2 vision-tower block plans (see
+    /// [`RocketOps::rocket_vision_plan_register`]); a third id space, so neither
+    /// a qwen3 nor a Gemma text plan id can be mistaken for a tower one.
+    vision_plans: HashMap<u64, BlockPlan>,
     next_id: u64,
+    next_plan: u64,
+    next_gemma_plan: u64,
+    next_vision_plan: u64,
 }
 
 // SAFETY: the legacy C contexts were not thread-safe and were deliberately not
@@ -550,9 +724,7 @@ fn engine() -> MutexGuard<'static, Option<Engine>> {
 
 fn with_engine<R>(f: impl FnOnce(&mut Engine) -> R) -> R {
     let mut guard = engine();
-    let e = guard
-        .as_mut()
-        .expect("burn_rocket::init() has not been called");
+    let e = guard.as_mut().expect("rocket::init() has not been called");
     f(e)
 }
 
@@ -575,7 +747,13 @@ pub fn init(threads: usize) -> Result<(), Error> {
         i8_ctx: None,
         i8_weights: HashMap::new(),
         qat_weights: HashMap::new(),
+        plans: HashMap::new(),
+        gemma_plans: HashMap::new(),
+        vision_plans: HashMap::new(),
         next_id: 1,
+        next_plan: 1,
+        next_gemma_plan: 1,
+        next_vision_plan: 1,
     });
     Ok(())
 }
@@ -753,6 +931,123 @@ impl RocketOps for Flex {
                 k0: kv_start.max(0) as usize,
             },
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_plan_register(
+        input_norm: FloatTensor<Self>,
+        post_norm: FloatTensor<Self>,
+        q_norm: FloatTensor<Self>,
+        k_norm: FloatTensor<Self>,
+        qkv: u64,
+        o: u64,
+        gate_up: u64,
+        down: u64,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        causal_chunk: usize,
+        eps: f64,
+    ) -> u64 {
+        plan_register_impl(
+            input_norm,
+            post_norm,
+            q_norm,
+            k_norm,
+            qkv,
+            o,
+            gate_up,
+            down,
+            hidden,
+            n_head,
+            n_kv_heads,
+            head_dim,
+            intermediate,
+            causal_chunk,
+            eps,
+        )
+    }
+
+    fn rocket_plan_run(
+        x: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        plan: u64,
+    ) -> FloatTensor<Self> {
+        plan_run_impl(x, cos, sin, plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_gemma_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        ple_dim: usize,
+        window: usize,
+        sliding: usize,
+        eps: f64,
+    ) -> u64 {
+        gemma_plan_register_impl(
+            ids,
+            params,
+            hidden,
+            n_head,
+            n_kv_heads,
+            head_dim,
+            intermediate,
+            ple_dim,
+            window,
+            sliding,
+            eps,
+        )
+    }
+
+    fn rocket_gemma_plan_run(
+        x: FloatTensor<Self>,
+        ple_i: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        chunk: usize,
+        plan: u64,
+    ) -> FloatTensor<Self> {
+        gemma_plan_run_impl(x, ple_i, cos, sin, chunk, plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_vision_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        eps: f64,
+    ) -> u64 {
+        vision_plan_register_impl(
+            ids,
+            params,
+            hidden,
+            n_head,
+            n_kv_heads,
+            head_dim,
+            intermediate,
+            eps,
+        )
+    }
+
+    fn rocket_vision_plan_run(
+        x: FloatTensor<Self>,
+        rope: FloatTensor<Self>,
+        plan: u64,
+    ) -> FloatTensor<Self> {
+        vision_plan_run_impl(x, rope, plan)
     }
 }
 
@@ -1008,7 +1303,7 @@ fn quantize_i8_weight(values: &[f32], n: usize, k: usize, group: usize) -> (Vec<
     q.par_chunks_mut(k)
         .zip(scales.par_chunks_mut(n_groups))
         .zip(values.par_chunks(k))
-        .for_each(|((qrow, srow), xrow)| crate::host::quantize_row_groups(xrow, qrow, srow, group));
+        .for_each(|((qrow, srow), xrow)| super::host::quantize_row_groups(xrow, qrow, srow, group));
     (q, scales)
 }
 
@@ -1025,7 +1320,7 @@ fn quantize_i8_rows(values: &[f32], m: usize, k: usize, group: usize) -> (Vec<i8
     q.par_chunks_mut(k)
         .zip(scales.par_chunks_mut(n_groups))
         .zip(values.par_chunks(k))
-        .for_each(|((qrow, srow), xrow)| crate::host::quantize_row_groups(xrow, qrow, srow, group));
+        .for_each(|((qrow, srow), xrow)| super::host::quantize_row_groups(xrow, qrow, srow, group));
     (q, scales)
 }
 
@@ -1056,80 +1351,54 @@ fn floats_tensor(values: Vec<f32>, dims: Vec<usize>, dtype: DType) -> FlexTensor
 /// ~9 single-threaded flex ops (with a `tanh` and a `powf` per element). Runs in
 /// f32 internally and writes back the input dtype (f32 or bf16).
 fn gelu_mul_impl(a: FlexTensor, b: FlexTensor) -> FlexTensor {
-    use rayon::prelude::*;
-    const CHUNK: usize = 8192;
-
     let out_dtype = a.dtype();
     assert_eq!(b.dtype(), out_dtype, "gelu_mul inputs must share a dtype");
     let (dims, av) = to_host_f32(a, "gelu_mul input a");
     let (bdims, bv) = to_host_f32(b, "gelu_mul input b");
     assert_eq!(dims, bdims, "gelu_mul inputs must share a shape");
-    let mut out = vec![0f32; av.len()];
-    out.par_chunks_mut(CHUNK)
-        .zip(av.par_chunks(CHUNK))
-        .zip(bv.par_chunks(CHUNK))
-        .for_each(|((o, g), u)| crate::host::gelu_mul(g, u, o));
+    let out = gelu_mul_values(&av, &bv);
     floats_tensor(out, dims, out_dtype)
 }
 
 /// Fused `silu(a) * b` (`a * sigmoid(a) * b`): one rayon pass, same dtype rules
 /// as [`gelu_mul_impl`].
 fn silu_mul_impl(a: FlexTensor, b: FlexTensor) -> FlexTensor {
-    use rayon::prelude::*;
-    const CHUNK: usize = 8192;
-
     let out_dtype = a.dtype();
     assert_eq!(b.dtype(), out_dtype, "silu_mul inputs must share a dtype");
     let (dims, av) = to_host_f32(a, "silu_mul input a");
     let (bdims, bv) = to_host_f32(b, "silu_mul input b");
     assert_eq!(dims, bdims, "silu_mul inputs must share a shape");
-    let mut out = vec![0f32; av.len()];
-    out.par_chunks_mut(CHUNK)
-        .zip(av.par_chunks(CHUNK))
-        .zip(bv.par_chunks(CHUNK))
-        .for_each(|((o, g), u)| crate::host::silu_mul(g, u, o));
+    let out = silu_mul_values(&av, &bv);
     floats_tensor(out, dims, out_dtype)
 }
 
 /// Fused weighted RMSNorm over the last dim: one pass per row instead of the
 /// composite `square / mean / add / sqrt / div / mul` chain.
 fn rms_norm_impl(x: FlexTensor, w: FlexTensor, eps: f64) -> FlexTensor {
-    use rayon::prelude::*;
-
     let out_dtype = x.dtype();
     let (dims, xv) = to_host_f32(x, "rms_norm input");
     let d = *dims.last().expect("rms_norm needs at least one dim");
     let (_, wv) = to_host_f32(w, "rms_norm weight");
     assert_eq!(wv.len(), d, "rms_norm: the weight has the last dim's size");
-    let mut out = vec![0f32; xv.len()];
-    out.par_chunks_mut(d)
-        .zip(xv.par_chunks(d))
-        .for_each(|(o, row)| crate::host::rms_norm_row(row, &wv, eps as f32, o));
+    let out = rms_norm_values(&xv, &wv, d, eps as f32);
     floats_tensor(out, dims, out_dtype)
 }
 
 /// Fused scale-free RMSNorm over the last dim (`x * (mean(x^2) + eps)^-0.5`).
 fn rms_norm_noscale_impl(x: FlexTensor, eps: f64) -> FlexTensor {
-    use rayon::prelude::*;
-
     let out_dtype = x.dtype();
     let (dims, xv) = to_host_f32(x, "rms_norm_noscale input");
     let d = *dims
         .last()
         .expect("rms_norm_noscale needs at least one dim");
-    let mut out = vec![0f32; xv.len()];
-    out.par_chunks_mut(d)
-        .zip(xv.par_chunks(d))
-        .for_each(|(o, row)| crate::host::rms_norm_row(row, &[], eps as f32, o));
+    let out = rms_norm_values(&xv, &[], d, eps as f32);
     floats_tensor(out, dims, out_dtype)
 }
 
 /// Fused rotate-half RoPE: one pass instead of slice/mul/sub/add/cat chains.
 fn rope_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor) -> FlexTensor {
-    use rayon::prelude::*;
-
     let out_dtype = x.dtype();
-    let (dims, xv) = to_host_f32(x, "rope input");
+    let (dims, mut xv) = to_host_f32(x, "rope input");
     assert_eq!(dims.len(), 4, "rope: x must be [B, S, H, D]");
     let (s, h, d) = (dims[1], dims[2], dims[3]);
     assert_eq!(d % 2, 0, "rope: the head dim must be even");
@@ -1138,18 +1407,8 @@ fn rope_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor) -> FlexTensor {
     let (_, sv) = to_host_f32(sin, "rope sin");
     assert_eq!(cv.len(), s * half, "rope: cos must be [S, D/2]");
     assert_eq!(sv.len(), s * half, "rope: sin must be [S, D/2]");
-    let mut out = vec![0f32; xv.len()];
-    out.par_chunks_mut(d).enumerate().for_each(|(row, o)| {
-        let si = (row / h) % s;
-        crate::host::rope_row(
-            &xv[row * d..(row + 1) * d],
-            &cv[si * half..(si + 1) * half],
-            &sv[si * half..(si + 1) * half],
-            half,
-            o,
-        );
-    });
-    floats_tensor(out, dims, out_dtype)
+    rope_values(&mut xv, &cv, &sv, s, h, d);
+    floats_tensor(xv, dims, out_dtype)
 }
 
 /// How a registry id is executed; resolved before the host-side conversion so
@@ -1206,6 +1465,28 @@ fn read_floats_f32(t: FlexTensor, what: &str) -> Vec<f32> {
     }
 }
 
+/// Values-level matmul: `a` is `[M, K]` row-major f32 and the weight is the
+/// resident id; returns the `[M, N]` output values and `N`. The tensor op wraps
+/// this with [`floats_tensor`]; the plan executor keeps the values.
+fn matmul_values(a: &[f32], m: usize, k: usize, id: u64) -> (Vec<f32>, usize) {
+    match weight_kind(id, k) {
+        WeightKind::F16 => {
+            let t_conv = Instant::now();
+            let a16 = f32_to_f16_par(a);
+            T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
+            matmul_f16_values(m, k, id, &a16)
+        }
+        WeightKind::Bf16 => matmul_bf16_values(m, k, id, a),
+        WeightKind::I8 { group } => {
+            let t_conv = Instant::now();
+            let (q, a_scale) = quantize_i8_rows(a, m, k, group);
+            T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
+            matmul_i8_values(m, k, id, group, &q, &a_scale)
+        }
+        WeightKind::Qat => matmul_qat_values(m, k, id, a),
+    }
+}
+
 fn matmul_impl(x: FlexTensor, id: u64) -> FlexTensor {
     let dims: Vec<usize> = x.shape().into();
     assert!(dims.len() >= 2, "NPU matmul needs at least [M, K]");
@@ -1214,22 +1495,10 @@ fn matmul_impl(x: FlexTensor, id: u64) -> FlexTensor {
     let out_dtype = x.dtype();
     let values = read_floats_f32(x, "matmul activations");
 
-    match weight_kind(id, k) {
-        WeightKind::F16 => {
-            let t_conv = Instant::now();
-            let a16 = f32_to_f16_par(&values);
-            T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
-            matmul_f16(dims, m, k, id, &a16, out_dtype)
-        }
-        WeightKind::Bf16 => matmul_bf16(dims, m, k, id, &values, out_dtype),
-        WeightKind::I8 { group } => {
-            let t_conv = Instant::now();
-            let (q, a_scale) = quantize_i8_rows(&values, m, k, group);
-            T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
-            matmul_i8(dims, m, k, id, group, &q, &a_scale, out_dtype)
-        }
-        WeightKind::Qat => matmul_qat(dims, m, k, id, &values, out_dtype),
-    }
+    let (out, n) = matmul_values(&values, m, k, id);
+    let mut out_dims = dims;
+    *out_dims.last_mut().unwrap() = n;
+    floats_tensor(out, out_dims, out_dtype)
 }
 
 /// `clamp(round_ties_even(v / scale), -128, 127)` as an int8 code.
@@ -1243,14 +1512,7 @@ fn static_code(v: f32, inv: f32) -> i8 {
 /// the model was trained on), the NPU produces exact int32 sums (host int64
 /// K-accumulation), and the epilogue applies `in_scale * w_scale[n]` and, when
 /// the checkpoint calibrated one, rounds the result to the output int8 grid.
-fn matmul_qat(
-    dims: Vec<usize>,
-    m: usize,
-    k: usize,
-    id: u64,
-    values: &[f32],
-    out_dtype: DType,
-) -> FlexTensor {
+fn matmul_qat_values(m: usize, k: usize, id: u64, values: &[f32]) -> (Vec<f32>, usize) {
     use rayon::prelude::*;
 
     let in_scale = with_engine(|e| {
@@ -1366,10 +1628,7 @@ fn matmul_qat(
             off += rows;
         }
         c32.truncate(m * n);
-
-        let mut out_dims = dims;
-        *out_dims.last_mut().unwrap() = n;
-        floats_tensor(c32, out_dims, out_dtype)
+        (c32, n)
     })
 }
 
@@ -1451,14 +1710,20 @@ pub fn release_weight(id: WeightId) {
     }
 }
 
-fn matmul_f16(
-    dims: Vec<usize>,
-    m: usize,
-    k: usize,
-    id: u64,
-    a16: &[f16],
-    out_dtype: DType,
-) -> FlexTensor {
+/// Release a registered vision block plan (its gammas and weight slots).
+///
+/// The handle becomes invalid afterwards. The idle unload of a deferred vision
+/// tower is the caller: a reload registers a fresh plan per layer, so without
+/// this the engine's plan map would grow by 16 blocks (~205 KiB) per reload. The
+/// weights the plan named are released separately with [`release_weight`].
+pub fn release_vision_plan(plan: u64) {
+    let mut guard = engine();
+    if let Some(e) = guard.as_mut() {
+        let _ = e.vision_plans.remove(&plan);
+    }
+}
+
+fn matmul_f16_values(m: usize, k: usize, id: u64, a16: &[f16]) -> (Vec<f32>, usize) {
     with_engine(|e| {
         let r = e
             .weights
@@ -1481,7 +1746,7 @@ fn matmul_f16(
             // matmul'd at their exact size (bounded NPU scratch). With the
             // canonical tiling the resident weight serves any M, so only the
             // M % 4 alignment pad remains; the legacy tiling needs the floor.
-            let padded_m = if crate::canonical_tiling() {
+            let padded_m = if super::canonical_tiling() {
                 (rows.div_ceil(4) * 4).max(4)
             } else {
                 (rows.div_ceil(4) * 4).max(MIN_M)
@@ -1509,9 +1774,7 @@ fn matmul_f16(
             off += rows;
         }
 
-        let mut out_dims = dims;
-        *out_dims.last_mut().unwrap() = n;
-        floats_tensor(c32, out_dims, out_dtype)
+        (c32, n)
     })
 }
 
@@ -1519,16 +1782,14 @@ fn matmul_f16(
 /// the `M % 4` pad (`ceil4(m)`) so chunks write straight into it; the pad rows
 /// are truncated before the tensor is built.
 #[allow(clippy::too_many_arguments)]
-fn matmul_i8(
-    dims: Vec<usize>,
+fn matmul_i8_values(
     m: usize,
     k: usize,
     id: u64,
     group: usize,
     q: &[i8],
     a_scale: &[f32],
-    out_dtype: DType,
-) -> FlexTensor {
+) -> (Vec<f32>, usize) {
     debug_assert_eq!(q.len(), m.div_ceil(4) * 4 * k);
     let n_groups = k / group;
     with_engine(|e| {
@@ -1563,10 +1824,7 @@ fn matmul_i8(
             off += rows;
         }
         c32.truncate(m * n);
-
-        let mut out_dims = dims;
-        *out_dims.last_mut().unwrap() = n;
-        floats_tensor(c32, out_dims, out_dtype)
+        (c32, n)
     })
 }
 
@@ -1590,14 +1848,7 @@ fn pad_rows_f32(src: &[f32], rows: usize, k: usize, padded_rows: usize) -> Vec<f
 /// converted into an f32 buffer once per call and the stream re-packs it into
 /// its per-shape scratch BOs. Rows are chunked and padded to `M % 4` like the
 /// fp16 path; the stream's `_mt` sibling takes shapes it declines.
-fn matmul_bf16(
-    dims: Vec<usize>,
-    m: usize,
-    k: usize,
-    id: u64,
-    a32: &[f32],
-    out_dtype: DType,
-) -> FlexTensor {
+fn matmul_bf16_values(m: usize, k: usize, id: u64, a32: &[f32]) -> (Vec<f32>, usize) {
     with_engine(|e| {
         let r = e
             .bf16_weights
@@ -1650,9 +1901,7 @@ fn matmul_bf16(
             off += rows;
         }
 
-        let mut out_dims = dims;
-        *out_dims.last_mut().unwrap() = n;
-        floats_tensor(c32, out_dims, out_dtype)
+        (c32, n)
     })
 }
 
@@ -1730,7 +1979,30 @@ fn attention_impl(
     let kf = read_floats_f32(k, "attention k");
     let vf = read_floats_f32(v, "attention v");
 
-    let out = with_engine(|e| {
+    let out = attention_values(
+        &qf, &kf, &vf, n, n_k, n_head, n_kv, head_dim, scale, softcap, mode,
+    );
+    floats_tensor(out, q_dims, out_dtype)
+}
+
+/// The host-side attention body over f32 values (`[n, H*D]` / `[n_k, KV*D]`
+/// row-major): engine lookup, masks, the head-major fill, the flash op and the
+/// readback. The tensor op wraps this; the plan executor calls it directly.
+#[allow(clippy::too_many_arguments)]
+fn attention_values(
+    qf: &[f32],
+    kf: &[f32],
+    vf: &[f32],
+    n: usize,
+    n_k: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    scale: f64,
+    softcap: Option<f32>,
+    mode: MaskMode,
+) -> Vec<f32> {
+    with_engine(|e| {
         let threads = e.threads;
         let idx = match e
             .fa
@@ -1804,7 +2076,7 @@ fn attention_impl(
             // offset changes (first / interior / last chunk).
             let key = (n, n_k, window, q0 - k0);
             if st.wb != Some(key) {
-                st.wb_mask = crate::masks::build_window_mask_block(n, n_k, q0, k0, window);
+                st.wb_mask = super::masks::build_window_mask_block(n, n_k, q0, k0, window);
                 st.wb = Some(key);
             }
         }
@@ -1815,7 +2087,7 @@ fn attention_impl(
             // chunks of a layer anyway.
             let key = (n, n_k, window, q0 as isize - k0 as isize);
             if st.cb != Some(key) {
-                st.cb_mask = crate::masks::build_causal_window_mask_block(n, n_k, q0, k0, window);
+                st.cb_mask = super::masks::build_causal_window_mask_block(n, n_k, q0, k0, window);
                 st.cb = Some(key);
             }
         }
@@ -1832,9 +2104,9 @@ fn attention_impl(
             out,
             ..
         } = st;
-        fill_heads(&qf, n, n_head, head_dim, &mut q[..need_q]);
-        fill_heads(&kf, n_k, n_kv, head_dim, &mut k[..need_k]);
-        fill_heads_transposed(&vf, n_k, n_kv, head_dim, &mut v[..need_k]);
+        fill_heads(qf, n, n_head, head_dim, &mut q[..need_q]);
+        fill_heads(kf, n_k, n_kv, head_dim, &mut k[..need_k]);
+        fill_heads_transposed(vf, n_k, n_kv, head_dim, &mut v[..need_k]);
         T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         let t_npu = Instant::now();
@@ -1869,9 +2141,7 @@ fn attention_impl(
         let o = unpack_heads(&out[..need_q], n, n_head, head_dim);
         T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
         o
-    });
-
-    floats_tensor(out, q_dims, out_dtype)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2153,9 +2423,855 @@ pub fn rope_apply(x: Tensor<4>, cos: Tensor<2>, sin: Tensor<2>) -> Tensor<4> {
     ))
 }
 
+/// Register a decoder-block plan (see [`RocketOps::rocket_plan_register`]) and
+/// return its handle. The plan references resident [`WeightId`]s and lives for
+/// the process lifetime.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_register(
+    input_norm: Tensor<1>,
+    post_norm: Tensor<1>,
+    q_norm: Tensor<1>,
+    k_norm: Tensor<1>,
+    qkv: WeightId,
+    o: WeightId,
+    gate_up: WeightId,
+    down: WeightId,
+    hidden: usize,
+    n_head: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    intermediate: usize,
+    causal_chunk: usize,
+    eps: f64,
+) -> u64 {
+    <Dispatch as RocketOps>::rocket_plan_register(
+        input_norm.into_dispatch(),
+        post_norm.into_dispatch(),
+        q_norm.into_dispatch(),
+        k_norm.into_dispatch(),
+        qkv.id(),
+        o.id(),
+        gate_up.id(),
+        down.id(),
+        hidden,
+        n_head,
+        n_kv_heads,
+        head_dim,
+        intermediate,
+        causal_chunk,
+        eps,
+    )
+}
+
+/// Run one registered decoder block over `x` `[1, S, hidden]` (f32), with the
+/// block's `[S, D/2]` RoPE rows. Bit-identical to the per-op sequence.
+pub fn plan_run(x: Tensor<3>, cos: Tensor<2>, sin: Tensor<2>, plan: u64) -> Tensor<3> {
+    Tensor::from_dispatch(<Dispatch as RocketOps>::rocket_plan_run(
+        x.into_dispatch(),
+        cos.into_dispatch(),
+        sin.into_dispatch(),
+        plan,
+    ))
+}
+
+/// Register an EmbeddingGemma 2 text-block plan (see
+/// [`RocketOps::rocket_gemma_plan_register`]) and return its handle.
+///
+/// `ids` is `[9]` f32 carrying raw [`WeightId`] values in the order
+/// q, k, v, o, gate, up, down, PLE gate, PLE projection; `params` packs the
+/// seven norm gammas and the layer scalar (see the op docs). `sliding` selects
+/// the layer's bidirectional band of width `window`. The plan references
+/// resident [`WeightId`]s and lives for the process lifetime.
+#[allow(clippy::too_many_arguments)]
+pub fn gemma_plan_register(
+    ids: Tensor<1>,
+    params: Tensor<1>,
+    hidden: usize,
+    n_head: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    intermediate: usize,
+    ple_dim: usize,
+    window: usize,
+    sliding: bool,
+    eps: f64,
+) -> u64 {
+    <Dispatch as RocketOps>::rocket_gemma_plan_register(
+        ids.into_dispatch(),
+        params.into_dispatch(),
+        hidden,
+        n_head,
+        n_kv_heads,
+        head_dim,
+        intermediate,
+        ple_dim,
+        window,
+        sliding as usize,
+        eps,
+    )
+}
+
+/// Run one registered EmbeddingGemma 2 text block over `x` `[1, S, hidden]`
+/// (f32) with its per-layer input `ple_i` `[1, S, ple_dim]` and the block's
+/// `[S, D/2]` RoPE rows. `chunk` is the bidirectional attention's query-chunk
+/// width for this run (`s > chunk` attends per chunk, as the model does).
+/// Bit-identical to the per-op sequence.
+pub fn gemma_plan_run(
+    x: Tensor<3>,
+    ple_i: Tensor<3>,
+    cos: Tensor<2>,
+    sin: Tensor<2>,
+    chunk: usize,
+    plan: u64,
+) -> Tensor<3> {
+    Tensor::from_dispatch(<Dispatch as RocketOps>::rocket_gemma_plan_run(
+        x.into_dispatch(),
+        ple_i.into_dispatch(),
+        cos.into_dispatch(),
+        sin.into_dispatch(),
+        chunk,
+        plan,
+    ))
+}
+
+/// Register an **EmbeddingGemma 2 vision-tower block** plan and return its handle.
+///
+/// `ids` is `[7]` f32 carrying raw [`WeightId`] values in the order
+/// `qkv_fused, q, k, v, o, gate_up, down`; `0` marks an absent slot, so the
+/// tower's fused q|k|v pack and its per-projection form both register (exactly
+/// one of the two, with `o`, `gate_up` and `down` always present). `params` is
+/// `[4*hidden + 2*head_dim]` f32 in the order `input_norm | post_attn_norm |
+/// pre_ffn_norm | post_ffn_norm | q_norm | k_norm`. The plan replays
+/// `VisionLayer::forward` — no attention mask at scale 1.0, axial 2-D RoPE, a
+/// fused gate|up GELU MLP — so it is bit-identical to the per-op sequence. The
+/// tower plans live in their own id space (neither the qwen3 nor the Gemma text
+/// ids).
+#[allow(clippy::too_many_arguments)]
+pub fn vision_plan_register(
+    ids: Tensor<1>,
+    params: Tensor<1>,
+    hidden: usize,
+    n_head: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    intermediate: usize,
+    eps: f64,
+) -> u64 {
+    <Dispatch as RocketOps>::rocket_vision_plan_register(
+        ids.into_dispatch(),
+        params.into_dispatch(),
+        hidden,
+        n_head,
+        n_kv_heads,
+        head_dim,
+        intermediate,
+        eps,
+    )
+}
+
+/// Run one registered vision block over `x` `[1, P, hidden]` (f32) with its
+/// `[4, P, head_dim/4]` axial RoPE tables (cos_x | sin_x | cos_y | sin_y, the
+/// tower's `AxialRope` stack). The whole patch sequence is one attention call.
+/// Bit-identical to the per-op sequence.
+pub fn vision_plan_run(x: Tensor<3>, rope: Tensor<3>, plan: u64) -> Tensor<3> {
+    Tensor::from_dispatch(<Dispatch as RocketOps>::rocket_vision_plan_run(
+        x.into_dispatch(),
+        rope.into_dispatch(),
+        plan,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Conversions and layouts (rayon-parallel)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Decoder-block plans (the plan seam): one entry per block, replayed by the
+// driver's `rocket_npu::plan::BlockPlan` with the same kernels the per-op path
+// uses, so the output is bit-identical. This crate supplies the block's two
+// device primitives (the resident-weight matmul and the attention op).
+// ---------------------------------------------------------------------------
+
+/// The engine as a plan backend.
+///
+/// Each call takes the global engine lock exactly like the per-op path does.
+/// (`Engine` itself cannot implement the trait: the values-level helpers take the
+/// engine lock themselves and `std::sync::Mutex` is not reentrant, so a block run
+/// is a sequence of short engine critical sections, one per op.)
+struct EngineOps;
+
+impl rocket_npu::plan::Backend for EngineOps {
+    fn matmul(
+        &mut self,
+        w: WeightSlot,
+        a: &[f32],
+        m: usize,
+        k: usize,
+    ) -> rocket_npu::Result<Vec<f32>> {
+        Ok(matmul_values(a, m, k, w.0).0)
+    }
+
+    fn attention(&mut self, call: AttnCall<'_>) -> rocket_npu::Result<Vec<f32>> {
+        let (h, kv, dh) = (call.heads, call.kv_heads, call.head_dim);
+        let n = call.q.len() / (h * dh);
+        let n_k = call.k.len() / (kv * dh);
+        // The driver reduces the block's mask to its kind and the call's absolute
+        // offsets; the dense variants apply when the call covers the whole
+        // sequence (which is also what keeps a short prompt bit-identical to the
+        // pre-plan per-op path).
+        let mode = match (call.mask, call.whole) {
+            (AttnMask::Causal, true) => MaskMode::Causal,
+            (AttnMask::Causal, false) => MaskMode::CausalBlock {
+                window: None,
+                q0: call.q_start,
+                k0: call.kv_start,
+            },
+            (AttnMask::CausalWindow(w), true) => MaskMode::CausalWindow(w),
+            (AttnMask::CausalWindow(w), false) => MaskMode::CausalBlock {
+                window: Some(w),
+                q0: call.q_start,
+                k0: call.kv_start,
+            },
+            (AttnMask::Window(w), true) => MaskMode::Window(w),
+            (AttnMask::Window(w), false) => MaskMode::WindowBlock {
+                window: w,
+                q0: call.q_start,
+                k0: call.kv_start,
+            },
+            (AttnMask::None, true) => MaskMode::None,
+            (AttnMask::None, false) => MaskMode::NoneBlock,
+        };
+        Ok(attention_values(
+            call.q,
+            call.k,
+            call.v,
+            n,
+            n_k,
+            h,
+            kv,
+            dh,
+            call.scale as f64,
+            None,
+            mode,
+        ))
+    }
+}
+
+/// Read an RMSNorm weight `[D]` into a host vector.
+fn plan_norm_weights(t: FlexTensor, what: &'static str) -> Vec<f32> {
+    let dims: Vec<usize> = t.shape().into();
+    assert_eq!(dims.len(), 1, "{what}: the RMSNorm weight must be [D]");
+    read_floats_f32(t, what)
+}
+
+/// Well-formedness of a plan, reported as a load-time panic.
+fn plan_build(spec: DenseSpec, what: &str) -> BlockPlan {
+    BlockPlan::new(spec).unwrap_or_else(|err| panic!("{what} registration: {err}"))
+}
+
+/// The `(K, N)` of a resident fp16 weight, with the id's plan role in the panic.
+fn plan_weight_shape(e: &Engine, id: u64, what: &str) -> (usize, usize) {
+    let r = e.weights.get(&id).unwrap_or_else(|| {
+        panic!("plan weight id {id} ({what}) is not packed as a resident weight")
+    });
+    (r.k, r.n)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_register_impl(
+    input_norm: FlexTensor,
+    post_norm: FlexTensor,
+    q_norm: FlexTensor,
+    k_norm: FlexTensor,
+    qkv: u64,
+    o: u64,
+    gate_up: u64,
+    down: u64,
+    hidden: usize,
+    n_head: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    intermediate: usize,
+    causal_chunk: usize,
+    eps: f64,
+) -> u64 {
+    let input_norm = plan_norm_weights(input_norm, "plan input_norm");
+    let post_norm = plan_norm_weights(post_norm, "plan post_norm");
+    let q_norm = plan_norm_weights(q_norm, "plan q_norm");
+    let k_norm = plan_norm_weights(k_norm, "plan k_norm");
+    assert_eq!(input_norm.len(), hidden, "plan input_norm width");
+    assert_eq!(post_norm.len(), hidden, "plan post_norm width");
+    assert_eq!(q_norm.len(), head_dim, "plan q_norm width");
+    assert_eq!(k_norm.len(), head_dim, "plan k_norm width");
+
+    // Validate the four projection packs once, at load. The Qwen3 block packs
+    // q|k|v (N = heads*head_dim + 2*kv_heads*head_dim) and gate|up (N = 2*inter).
+    let (qw, kw) = (n_head * head_dim, n_kv_heads * head_dim);
+    with_engine(|e| {
+        for (id, what, k, n) in [
+            (qkv, "q|k|v", hidden, qw + 2 * kw),
+            (o, "o", qw, hidden),
+            (gate_up, "gate|up", hidden, 2 * intermediate),
+            (down, "down", intermediate, hidden),
+        ] {
+            assert_eq!(
+                plan_weight_shape(e, id, what),
+                (k, n),
+                "plan {what} weight shape (want K={k} N={n})"
+            );
+        }
+    });
+
+    let block = plan_build(
+        DenseSpec {
+            hidden,
+            heads: n_head,
+            kv_heads: n_kv_heads,
+            head_dim,
+            attn_scale: (1.0 / (head_dim as f64).sqrt()) as f32,
+            attn_mask: AttnMask::Causal,
+            eps: eps as f32,
+            input_norm,
+            q_norm,
+            k_norm,
+            v_norm: None,
+            qkv: Qkv::Fused(WeightSlot(qkv)),
+            o: WeightSlot(o),
+            pre_ffn_norm: Some(post_norm),
+            mlp: Mlp::Silu {
+                gate_up: WeightSlot(gate_up),
+                down: WeightSlot(down),
+            },
+            post_attn_norm: None,
+            post_ffn_norm: None,
+            adapter: None,
+            output_scale: 1.0,
+            rope: RopeSpec::Slice,
+        },
+        "plan",
+    );
+    with_engine(|e| {
+        let id = e.next_plan;
+        e.next_plan += 1;
+        e.plans.insert(
+            id,
+            Plan {
+                block,
+                causal_chunk,
+            },
+        );
+        id
+    })
+}
+
+fn plan_run_impl(x: FlexTensor, cos: FlexTensor, sin: FlexTensor, id: u64) -> FlexTensor {
+    let plan = with_engine(|e| {
+        e.plans
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| panic!("NPU plan id {id} is not registered"))
+    });
+    let dims: Vec<usize> = x.shape().into();
+    assert_eq!(dims.len(), 3, "plan input must be [1, S, hidden]");
+    let (b, s, d) = (dims[0], dims[1], dims[2]);
+    assert_eq!(b, 1, "the plan supports batch size 1");
+    assert_eq!(
+        d,
+        plan.block.spec().hidden,
+        "plan input width must be the registered hidden"
+    );
+    assert_eq!(
+        x.dtype(),
+        DType::F32,
+        "plan activations are f32 (the f32 body's NPU path)"
+    );
+
+    let (_, act) = to_host_f32(x, "plan input");
+    let (_, cosv) = to_host_f32(cos, "plan cos");
+    let (_, sinv) = to_host_f32(sin, "plan sin");
+
+    // The Burn plan ops replay one record; the driver's multi-record / cached
+    // prefix API is for direct consumers (Clef).
+    let records = [PlanRecord {
+        rows: s,
+        cos: &cosv,
+        sin: &sinv,
+    }];
+    let out = plan
+        .block
+        .run(
+            &mut EngineOps,
+            PlanInputs {
+                x: &act,
+                adapter_input: None,
+                axial: None,
+                records: &records,
+                pos0: 0,
+                prefix: None,
+                chunk: plan.causal_chunk,
+                capture_rows: 0,
+            },
+        )
+        .unwrap_or_else(|err| panic!("NPU plan id {id} run failed: {err}"));
+
+    PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+    PLAN_VALUES.fetch_add(out.moved, Ordering::Relaxed);
+    if std::env::var_os("ROCKET_PLAN_LOG").is_some() {
+        eprintln!(
+            "burn-rocket: plan {id} run: s={s} chunk={} moved={} values",
+            plan.causal_chunk, out.moved
+        );
+    }
+    floats_tensor(out.values, vec![1, s, d], DType::F32)
+}
+
+// ---------------------------------------------------------------------------
+// EmbeddingGemma 2 text-block plans (the P2 plan seam): one bidirectional
+// block with qk-norms, GELU MLP and the gated PLE adapter residual, replayed by
+// the driver's `BlockPlan` with the same kernels the per-op path uses, so the
+// output is bit-identical.
+// ---------------------------------------------------------------------------
+
+/// Read the `[9]` raw weight ids carried by the registration tensor. Burn has no
+/// tensor-of-handles and the extension op arity is at its limit, so the ids
+/// travel as f32 values (exact below 2^24).
+fn gemma_plan_ids(ids: FlexTensor) -> [u64; 9] {
+    let dims: Vec<usize> = ids.shape().into();
+    assert_eq!(dims, vec![9], "gemma plan ids must be [9]");
+    let values = read_floats_f32(ids, "gemma plan ids");
+    let mut out = [0u64; 9];
+    for (i, &v) in values.iter().enumerate() {
+        assert!(
+            v.is_finite() && v >= 0.0 && v < (1u64 << 24) as f32 && v == v.round(),
+            "gemma plan id {i} must be an exact non-negative integer below 2^24 (got {v})"
+        );
+        out[i] = v as u64;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma_plan_register_impl(
+    ids: FlexTensor,
+    params: FlexTensor,
+    hidden: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    intermediate: usize,
+    ple_dim: usize,
+    window: usize,
+    sliding: usize,
+    eps: f64,
+) -> u64 {
+    assert!(hidden > 0 && head_dim > 0, "gemma plan geometry");
+    assert!(
+        head_dim.is_multiple_of(2),
+        "gemma plan: the head dim must be even (RoPE)"
+    );
+    let ids = gemma_plan_ids(ids);
+
+    let pdims: Vec<usize> = params.shape().into();
+    let want = 5 * hidden + 2 * head_dim + 1;
+    assert_eq!(
+        pdims,
+        vec![want],
+        "gemma plan params must be [5*hidden + 2*head_dim + 1] = [{want}]"
+    );
+    let p = read_floats_f32(params, "gemma plan params");
+    let mut off = 0;
+    let mut take = |n: usize| {
+        let s = p[off..off + n].to_vec();
+        off += n;
+        s
+    };
+    let input_norm = take(hidden);
+    let post_attn_norm = take(hidden);
+    let q_norm = take(head_dim);
+    let k_norm = take(head_dim);
+    let pre_ffn_norm = take(hidden);
+    let post_ffn_norm = take(hidden);
+    let post_ple_norm = take(hidden);
+    let output_scale = take(1)[0];
+    drop(take);
+    debug_assert_eq!(off, p.len());
+
+    let (q, k, v, o, gate, up, down, ple_gate, ple_proj) = (
+        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8],
+    );
+    // The plan references resident fp16 weights: validate the ids and their
+    // shapes once, so a mismatched registration fails at load, not mid-run.
+    let (qw, kw) = (n_head * head_dim, n_kv * head_dim);
+    with_engine(|e| {
+        for (id, what, kk, nn) in [
+            (q, "gemma plan q", hidden, qw),
+            (k, "gemma plan k", hidden, kw),
+            (v, "gemma plan v", hidden, kw),
+            (o, "gemma plan o", qw, hidden),
+            (gate, "gemma plan gate", hidden, intermediate),
+            (up, "gemma plan up", hidden, intermediate),
+            (down, "gemma plan down", intermediate, hidden),
+            (ple_gate, "gemma plan ple gate", hidden, ple_dim),
+            (ple_proj, "gemma plan ple projection", ple_dim, hidden),
+        ] {
+            assert_eq!(
+                plan_weight_shape(e, id, what),
+                (kk, nn),
+                "gemma plan {what} weight shape (want K={kk} N={nn})"
+            );
+        }
+    });
+
+    let block = plan_build(
+        DenseSpec {
+            hidden,
+            heads: n_head,
+            kv_heads: n_kv,
+            head_dim,
+            attn_scale: 1.0,
+            attn_mask: if sliding != 0 {
+                AttnMask::Window(window)
+            } else {
+                AttnMask::None
+            },
+            eps: eps as f32,
+            input_norm,
+            q_norm,
+            k_norm,
+            v_norm: Some(Vec::new()),
+            qkv: Qkv::Separate {
+                q: WeightSlot(q),
+                k: WeightSlot(k),
+                v: WeightSlot(v),
+            },
+            o: WeightSlot(o),
+            pre_ffn_norm: Some(pre_ffn_norm),
+            mlp: Mlp::Gelu {
+                gate: WeightSlot(gate),
+                up: WeightSlot(up),
+                down: WeightSlot(down),
+            },
+            post_attn_norm: Some(post_attn_norm),
+            post_ffn_norm: Some(post_ffn_norm),
+            adapter: Some(Adapter {
+                gate: WeightSlot(ple_gate),
+                proj: WeightSlot(ple_proj),
+                dim: ple_dim,
+                post_norm: post_ple_norm,
+            }),
+            output_scale,
+            rope: RopeSpec::Slice,
+        },
+        "gemma plan",
+    );
+    with_engine(|e| {
+        let id = e.next_gemma_plan;
+        e.next_gemma_plan += 1;
+        e.gemma_plans.insert(id, block);
+        id
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma_plan_run_impl(
+    x: FlexTensor,
+    ple_i: FlexTensor,
+    cos: FlexTensor,
+    sin: FlexTensor,
+    chunk: usize,
+    id: u64,
+) -> FlexTensor {
+    let plan = with_engine(|e| {
+        e.gemma_plans
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| panic!("NPU gemma plan id {id} is not registered"))
+    });
+    let spec = plan.spec();
+    let dims: Vec<usize> = x.shape().into();
+    assert_eq!(dims.len(), 3, "gemma plan input must be [1, S, hidden]");
+    let (b, s, d) = (dims[0], dims[1], dims[2]);
+    assert_eq!(b, 1, "the gemma plan supports batch size 1");
+    assert_eq!(d, spec.hidden, "gemma plan input width");
+    assert_eq!(
+        x.dtype(),
+        DType::F32,
+        "gemma plan activations are f32 (the f32 body's NPU path)"
+    );
+    let ple_dim = spec.adapter.as_ref().map_or(0, |adapter| adapter.dim);
+    let pdims: Vec<usize> = ple_i.shape().into();
+    assert_eq!(
+        pdims,
+        vec![1, s, ple_dim],
+        "gemma plan per-layer input must be [1, S, ple_dim]"
+    );
+    assert_eq!(ple_i.dtype(), DType::F32, "gemma plan ple input is f32");
+
+    let (_, act) = to_host_f32(x, "gemma plan input");
+    let (_, ple) = to_host_f32(ple_i, "gemma plan ple input");
+    let (_, cosv) = to_host_f32(cos, "gemma plan cos");
+    let (_, sinv) = to_host_f32(sin, "gemma plan sin");
+
+    // `TextAttention::forward` chunks at `chunk.max(1)`; the driver's schedule
+    // treats `chunk == 0` as one whole-sequence call.
+    let records = [PlanRecord {
+        rows: s,
+        cos: &cosv,
+        sin: &sinv,
+    }];
+    let out = plan
+        .run(
+            &mut EngineOps,
+            PlanInputs {
+                x: &act,
+                adapter_input: Some(&ple),
+                axial: None,
+                records: &records,
+                pos0: 0,
+                prefix: None,
+                chunk: chunk.max(1),
+                capture_rows: 0,
+            },
+        )
+        .unwrap_or_else(|err| panic!("NPU gemma plan id {id} run failed: {err}"));
+
+    GEMMA_PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+    GEMMA_PLAN_VALUES.fetch_add(out.moved, Ordering::Relaxed);
+    if std::env::var_os("ROCKET_PLAN_LOG").is_some() {
+        eprintln!(
+            "burn-rocket: gemma plan {id} run: s={s} chunk={chunk} moved={} values",
+            out.moved
+        );
+    }
+    floats_tensor(out.values, vec![1, s, d], DType::F32)
+}
+
+// ---------------------------------------------------------------------------
+// EmbeddingGemma 2 vision-tower plans (the V1 plan seam): one unmasked,
+// axial-RoPE, fused-MLP vision block, replayed by the driver's `BlockPlan` with
+// the same kernels the per-op path uses, so the output is bit-identical.
+// ---------------------------------------------------------------------------
+
+/// Read the `[7]` raw weight ids of a vision plan (`0` = absent slot).
+fn vision_plan_ids(ids: FlexTensor) -> [u64; 7] {
+    let dims: Vec<usize> = ids.shape().into();
+    assert_eq!(dims, vec![7], "vision plan ids must be [7]");
+    let values = read_floats_f32(ids, "vision plan ids");
+    let mut out = [0u64; 7];
+    for (i, &v) in values.iter().enumerate() {
+        assert!(
+            v.is_finite() && v >= 0.0 && v < (1u64 << 24) as f32 && v == v.round(),
+            "vision plan id {i} must be an exact non-negative integer below 2^24 (got {v})"
+        );
+        out[i] = v as u64;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vision_plan_register_impl(
+    ids: FlexTensor,
+    params: FlexTensor,
+    hidden: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    intermediate: usize,
+    eps: f64,
+) -> u64 {
+    assert!(hidden > 0 && head_dim > 0, "vision plan geometry");
+    assert!(
+        head_dim.is_multiple_of(4),
+        "vision plan: the head dim must be a multiple of 4 (axial RoPE)"
+    );
+    let ids = vision_plan_ids(ids);
+
+    let pdims: Vec<usize> = params.shape().into();
+    let want = 4 * hidden + 2 * head_dim;
+    assert_eq!(
+        pdims,
+        vec![want],
+        "vision plan params must be [4*hidden + 2*head_dim] = [{want}]"
+    );
+    let p = read_floats_f32(params, "vision plan params");
+    let mut off = 0;
+    let mut take = |n: usize| {
+        let s = p[off..off + n].to_vec();
+        off += n;
+        s
+    };
+    let input_norm = take(hidden);
+    let post_attn_norm = take(hidden);
+    let pre_ffn_norm = take(hidden);
+    let post_ffn_norm = take(hidden);
+    let q_norm = take(head_dim);
+    let k_norm = take(head_dim);
+    drop(take);
+    debug_assert_eq!(off, p.len());
+
+    let (qkv, q, k, v, o, gate_up, down) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
+    let (qw, kw) = (n_head * head_dim, n_kv * head_dim);
+    // Exactly one of the two attention forms: the tower's fused q|k|v pack, or
+    // three per-projection weights (clipped linears, `ROCKET_NPU_FUSED=0`).
+    let qkv = if qkv != 0 {
+        assert!(
+            q == 0 && k == 0 && v == 0,
+            "vision plan: a fused q|k|v weight excludes separate q/k/v ids"
+        );
+        with_engine(|e| {
+            assert_eq!(
+                plan_weight_shape(e, qkv, "vision plan q|k|v"),
+                (hidden, qw + 2 * kw),
+                "vision plan q|k|v weight shape (want K={hidden} N={})",
+                qw + 2 * kw
+            );
+        });
+        Qkv::Fused(WeightSlot(qkv))
+    } else {
+        assert!(
+            q != 0 && k != 0 && v != 0,
+            "vision plan: the attention needs one fused q|k|v weight or all three \
+             separate q/k/v ids"
+        );
+        with_engine(|e| {
+            for (id, what, kk, nn) in [
+                (q, "vision plan q", hidden, qw),
+                (k, "vision plan k", hidden, kw),
+                (v, "vision plan v", hidden, kw),
+            ] {
+                assert_eq!(
+                    plan_weight_shape(e, id, what),
+                    (kk, nn),
+                    "vision plan {what} weight shape (want K={kk} N={nn})"
+                );
+            }
+        });
+        Qkv::Separate {
+            q: WeightSlot(q),
+            k: WeightSlot(k),
+            v: WeightSlot(v),
+        }
+    };
+    assert!(
+        o != 0 && gate_up != 0 && down != 0,
+        "vision plan: o, gate|up and down weights are required"
+    );
+    with_engine(|e| {
+        for (id, what, kk, nn) in [
+            (o, "vision plan o", qw, hidden),
+            (gate_up, "vision plan gate|up", hidden, 2 * intermediate),
+            (down, "vision plan down", intermediate, hidden),
+        ] {
+            assert_eq!(
+                plan_weight_shape(e, id, what),
+                (kk, nn),
+                "vision plan {what} weight shape (want K={kk} N={nn})"
+            );
+        }
+    });
+
+    let block = plan_build(
+        DenseSpec {
+            hidden,
+            heads: n_head,
+            kv_heads: n_kv,
+            head_dim,
+            // The qk-norms set the score scale; the tower passes 1.0.
+            attn_scale: 1.0,
+            attn_mask: AttnMask::None,
+            eps: eps as f32,
+            input_norm,
+            q_norm,
+            k_norm,
+            v_norm: Some(Vec::new()),
+            qkv,
+            o: WeightSlot(o),
+            pre_ffn_norm: Some(pre_ffn_norm),
+            mlp: Mlp::GeluFused {
+                gate_up: WeightSlot(gate_up),
+                down: WeightSlot(down),
+            },
+            post_attn_norm: Some(post_attn_norm),
+            post_ffn_norm: Some(post_ffn_norm),
+            adapter: None,
+            output_scale: 1.0,
+            rope: RopeSpec::Axial,
+        },
+        "vision plan",
+    );
+    with_engine(|e| {
+        let id = e.next_vision_plan;
+        e.next_vision_plan += 1;
+        e.vision_plans.insert(id, block);
+        id
+    })
+}
+
+fn vision_plan_run_impl(x: FlexTensor, rope: FlexTensor, id: u64) -> FlexTensor {
+    let plan = with_engine(|e| {
+        e.vision_plans
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| panic!("NPU vision plan id {id} is not registered"))
+    });
+    let spec = plan.spec();
+    let dims: Vec<usize> = x.shape().into();
+    assert_eq!(dims.len(), 3, "vision plan input must be [1, P, hidden]");
+    let (b, s, d) = (dims[0], dims[1], dims[2]);
+    assert_eq!(b, 1, "the vision plan supports batch size 1");
+    assert_eq!(d, spec.hidden, "vision plan input width");
+    assert_eq!(
+        x.dtype(),
+        DType::F32,
+        "vision plan activations are f32 (the f32 tower's NPU path)"
+    );
+    let quarter = spec.head_dim / 4;
+    let rdims: Vec<usize> = rope.shape().into();
+    assert_eq!(
+        rdims,
+        vec![4, s, quarter],
+        "vision plan rope must be [4, P, head_dim/4] = [4, {s}, {quarter}] \
+         (cos_x | sin_x | cos_y | sin_y)"
+    );
+    assert_eq!(rope.dtype(), DType::F32, "vision plan rope is f32");
+
+    let (_, act) = to_host_f32(x, "vision plan input");
+    let (_, axial) = to_host_f32(rope, "vision plan rope");
+
+    // One record over all patches, no prefix/capture, one whole-sequence
+    // attention call: exactly `VisionLayer::forward`.
+    let none: [f32; 0] = [];
+    let records = [PlanRecord {
+        rows: s,
+        cos: &none,
+        sin: &none,
+    }];
+    let out = plan
+        .run(
+            &mut EngineOps,
+            PlanInputs {
+                x: &act,
+                adapter_input: None,
+                axial: Some(&axial),
+                records: &records,
+                pos0: 0,
+                prefix: None,
+                chunk: 0,
+                capture_rows: 0,
+            },
+        )
+        .unwrap_or_else(|err| panic!("NPU vision plan id {id} run failed: {err}"));
+
+    VISION_PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+    VISION_PLAN_VALUES.fetch_add(out.moved, Ordering::Relaxed);
+    if std::env::var_os("ROCKET_PLAN_LOG").is_some() {
+        eprintln!(
+            "burn-rocket: vision plan {id} run: p={s} moved={} values",
+            out.moved
+        );
+    }
+    floats_tensor(out.values, vec![1, s, d], DType::F32)
+}
 
 /// Parallel f32 -> f16 conversion (chunked to keep it SIMD-friendly).
 fn f32_to_f16_par(src: &[f32]) -> Vec<f16> {
@@ -2286,5 +3402,63 @@ mod qat_tests {
         for c in [-128i32, -77, -1, 0, 3, 64, 127] {
             assert_eq!(static_code(c as f32 * scale, 1.0 / scale) as i32, c);
         }
+    }
+}
+
+#[cfg(test)]
+mod gemma_plan_tests {
+    use super::{floats_tensor, gemma_plan_ids};
+    use burn::tensor::DType;
+
+    /// The weight handles travel as f32 values (no tensor-of-handles): exact
+    /// integers below 2^24 round-trip, a fractional value is refused.
+    #[test]
+    fn gemma_plan_ids_are_exact_integers() {
+        let ids = floats_tensor(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            vec![9],
+            DType::F32,
+        );
+        assert_eq!(gemma_plan_ids(ids), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    #[should_panic(expected = "exact non-negative integer")]
+    fn gemma_plan_ids_refuse_a_fractional_handle() {
+        let ids = floats_tensor(
+            vec![1.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            vec![9],
+            DType::F32,
+        );
+        let _ = gemma_plan_ids(ids);
+    }
+}
+
+#[cfg(test)]
+mod vision_plan_tests {
+    use super::{floats_tensor, vision_plan_ids};
+    use burn::tensor::DType;
+
+    /// The vision ids travel the same way, with `0` marking an absent slot (the
+    /// fused q|k|v form leaves q/k/v at 0).
+    #[test]
+    fn vision_plan_ids_are_exact_integers() {
+        let ids = floats_tensor(
+            vec![11.0, 0.0, 0.0, 0.0, 12.0, 13.0, 14.0],
+            vec![7],
+            DType::F32,
+        );
+        assert_eq!(vision_plan_ids(ids), [11, 0, 0, 0, 12, 13, 14]);
+    }
+
+    #[test]
+    #[should_panic(expected = "vision plan ids must be [7]")]
+    fn vision_plan_ids_refuse_the_wrong_arity() {
+        let ids = floats_tensor(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            vec![9],
+            DType::F32,
+        );
+        let _ = vision_plan_ids(ids);
     }
 }

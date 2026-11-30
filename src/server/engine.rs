@@ -318,6 +318,9 @@ pub struct Emb2Engine {
     /// Whether deferred towers pack their vision projections into resident NPU
     /// memory (`--npu`; `ROCKET_NPU_TOWERS=0` still disables the pack).
     pub npu_pack: bool,
+    /// The resolved `--plan` seam switch: a deferred vision tower registers its
+    /// block plans when it loads, like an eager one.
+    pub plan: crate::util::plan::PlanSwitch,
     pub max_tokens: usize,
     pub attn_chunk: usize,
     /// `--vision-attn`: the EmbeddingGemma 2 vision tower's attention kernel.
@@ -560,6 +563,17 @@ pub(crate) fn clef_api_error(error: &anyhow::Error) -> ApiError {
     }
 }
 
+/// Resident-set peaks over one batch (MiB), from `/proc/self/status`, plus the engine's
+/// resident device bytes. DRM buffer objects are not charged to any `/proc` resident
+/// field on this kernel, so `npu_bo_mib` is the only measure of the NPU side.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClefPeaks {
+    pub anon_mib: f64,
+    pub file_mib: f64,
+    pub shmem_mib: f64,
+    pub npu_bo_mib: f64,
+}
+
 /// What one shared Clef batch produced.
 pub struct ClefBatchOutcome {
     /// Per request, in batch order.
@@ -570,8 +584,8 @@ pub struct ClefBatchOutcome {
     pub passes: usize,
     /// Expert records read over those passes (0 where the engine has no phase counters).
     pub experts_read: usize,
-    /// Peak anonymous resident set over the batch (MiB); from the phase counters.
-    pub peak_anon_mib: f64,
+    /// The resident-set peaks of the last pass and the engine's device bytes.
+    pub peaks: ClefPeaks,
     /// Prefix rows read from the K/V cache over all passes (0 without a cache).
     pub cache_hit_rows: usize,
     /// K/V bytes read from / written to the disk cache (MiB).
@@ -732,6 +746,7 @@ impl Emb2Engine {
                 self.dtype,
                 self.quant_q8,
                 self.npu_pack,
+                Some(self.plan),
                 need,
                 &self.device,
             )
@@ -789,6 +804,7 @@ impl Emb2Engine {
                 self.dtype,
                 self.quant_q8,
                 self.npu_pack,
+                Some(self.plan),
                 need,
                 &self.device,
             )
@@ -1072,6 +1088,9 @@ impl ClefEngine {
             read_wait_s = tracing::field::Empty,
             npu_s = tracing::field::Empty,
             peak_anon_mib = tracing::field::Empty,
+            peak_file_mib = tracing::field::Empty,
+            peak_shmem_mib = tracing::field::Empty,
+            npu_bo_mib = tracing::field::Empty,
             cache_hit_rows = tracing::field::Empty,
             cache_read_mib = tracing::field::Empty,
             cache_write_mib = tracing::field::Empty,
@@ -1104,7 +1123,7 @@ impl ClefEngine {
         span.record("cache_read_mib", cache_read_mib);
         span.record("cache_write_mib", cache_write_mib);
         // the phase totals of the last pass (a batch is one pass unless the cap split it)
-        let mut peak_anon_mib = 0.0;
+        let mut peaks = ClefPeaks::default();
         if let Some(p) = self.model.backbone.last_phases() {
             span.record("moe_s", p.moe);
             span.record("attn_s", p.attn);
@@ -1112,13 +1131,21 @@ impl ClefEngine {
             span.record("read_wait_s", p.read_wait_thread);
             span.record("npu_s", p.npu_thread);
             span.record("peak_anon_mib", p.peak_anon_mib);
-            peak_anon_mib = p.peak_anon_mib;
+            span.record("peak_file_mib", p.peak_file_mib);
+            span.record("peak_shmem_mib", p.peak_shmem_mib);
+            span.record("npu_bo_mib", p.bo_mib);
+            peaks = ClefPeaks {
+                anon_mib: p.peak_anon_mib,
+                file_mib: p.peak_file_mib,
+                shmem_mib: p.peak_shmem_mib,
+                npu_bo_mib: p.bo_mib,
+            };
         }
         ClefBatchOutcome {
             passes: done.chunks.len(),
             experts_read: done.experts_read(),
             tokens,
-            peak_anon_mib,
+            peaks,
             cache_hit_rows,
             cache_read_mib,
             cache_write_mib,

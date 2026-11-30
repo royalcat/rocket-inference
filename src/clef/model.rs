@@ -26,8 +26,10 @@ use super::cache;
 use super::math::{dot, matmul_nt};
 use super::media::{MediaFeatures, Positions};
 use super::st::{SafeFile, TensorInfo};
+use crate::util::plan::PlanSwitch;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
+use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, RopeSpec, WeightSlot};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -366,6 +368,19 @@ impl Rope {
             }
         }
         Self { half, cos, sin }
+    }
+
+    /// The `cos`/`sin` table rows of positions `pos0 .. pos0 + rows`
+    /// (`[rows, head_dim / 2]` each). The block plan takes the tables per record.
+    pub(crate) fn rows(&self, pos0: usize, rows: usize) -> (&[f32], &[f32]) {
+        let (start, end) = (pos0 * self.half, (pos0 + rows) * self.half);
+        assert!(
+            end <= self.cos.len(),
+            "rope tables cover {} positions, need {}",
+            self.cos.len() / self.half,
+            pos0 + rows
+        );
+        (&self.cos[start..end], &self.sin[start..end])
     }
 
     /// Rotate `x` (`[s, heads, head_dim]`) in place, starting at position 0.
@@ -792,6 +807,9 @@ pub struct Backbone {
     /// Optional disk-backed prefix K/V cache. Used by both the plain f32 CPU path and
     /// the engine placements (the engine computes only the suffix rows on a hit).
     cache: Option<cache::KvCache>,
+    /// The per-layer block plans (R2b): one per layer when the installed engine serves
+    /// the plan's weight slots; empty keeps the legacy per-op layer path.
+    plans: Vec<Option<BlockPlan>>,
 }
 
 impl Backbone {
@@ -804,6 +822,7 @@ impl Backbone {
             weights,
             engine: None,
             cache: None,
+            plans: Vec::new(),
         })
     }
 
@@ -816,6 +835,7 @@ impl Backbone {
             weights,
             engine: None,
             cache: None,
+            plans: Vec::new(),
         })
     }
 
@@ -832,6 +852,7 @@ impl Backbone {
             weights,
             engine: None,
             cache: None,
+            plans: Vec::new(),
         })
     }
 
@@ -842,13 +863,92 @@ impl Backbone {
             weights,
             engine: None,
             cache: None,
+            plans: Vec::new(),
         }
     }
 
     /// Route the attention projections and the MoE through `engine` (see
-    /// [`super::engine`]).
-    pub fn set_engine(&mut self, engine: Box<dyn super::engine::LayerEngine>) {
+    /// [`super::engine`]). An engine whose dense backend serves the block plan's
+    /// weight slots also gets one [`BlockPlan`] per layer when `plan` is on
+    /// (R2b); returns how many layers got one, so the caller prints the
+    /// `plan seam on/skipped` line.
+    pub fn set_engine(
+        &mut self,
+        engine: Box<dyn super::engine::LayerEngine>,
+        plan: PlanSwitch,
+    ) -> usize {
+        self.plans = self.build_plans(engine.dense(), plan);
         self.engine = Some(engine);
+        self.plan_count()
+    }
+
+    /// The number of layers whose attention sub-block runs through a [`BlockPlan`]
+    /// (0 keeps every layer on the legacy per-op path).
+    pub fn plan_count(&self) -> usize {
+        self.plans.iter().filter(|p| p.is_some()).count()
+    }
+
+    /// One block plan per layer, or an empty vector when the dense backend does not
+    /// serve slots or the plan is switched off.
+    fn build_plans(
+        &self,
+        dense: Option<&dyn super::engine::Dense>,
+        plan: PlanSwitch,
+    ) -> Vec<Option<BlockPlan>> {
+        let Some(dense) = dense else {
+            return Vec::new();
+        };
+        if !dense.supports_plan() || !plan.on {
+            return Vec::new();
+        }
+        let layers = self.cfg.layers;
+        let cfg = &self.cfg;
+        let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let mut plans = Vec::with_capacity(layers);
+        for l in 0..layers {
+            let spec = match self.weights.layer_small(l) {
+                Ok(w) => DenseSpec {
+                    hidden: cfg.hidden,
+                    heads: cfg.heads,
+                    kv_heads: cfg.kv_heads,
+                    head_dim: cfg.head_dim,
+                    attn_scale,
+                    attn_mask: AttnMask::Causal,
+                    eps: cfg.eps,
+                    input_norm: w.input_norm,
+                    q_norm: w.q_norm,
+                    k_norm: w.k_norm,
+                    v_norm: None,
+                    qkv: Qkv::Fused(WeightSlot(0)),
+                    o: WeightSlot(1),
+                    pre_ffn_norm: None,
+                    mlp: Mlp::None,
+                    post_attn_norm: None,
+                    post_ffn_norm: None,
+                    adapter: None,
+                    output_scale: 1.0,
+                    rope: RopeSpec::Slice,
+                },
+                Err(e) => {
+                    eprintln!("clef: plan seam: layer {l} keeps the legacy path ({e:#})");
+                    plans.push(None);
+                    continue;
+                }
+            };
+            match BlockPlan::new(spec) {
+                Ok(plan) => plans.push(Some(plan)),
+                Err(e) => {
+                    eprintln!("clef: plan seam: layer {l} keeps the legacy path ({e})");
+                    plans.push(None);
+                }
+            }
+        }
+        plans
+    }
+
+    /// The block plan of layer `l`, when the engine serves the plan's slots.
+    fn plan_at(&self, l: usize) -> Option<&BlockPlan> {
+        self.plans.get(l).and_then(Option::as_ref)
     }
 
     /// Install a disk-backed prefix K/V cache. It is used by the plain f32 CPU path
@@ -868,6 +968,20 @@ impl Backbone {
 
     pub fn engine_label(&self) -> Option<String> {
         self.engine.as_ref().map(|e| e.label())
+    }
+
+    /// Resident device bytes of the thinker engine (the packed attention and expert
+    /// slots); 0 on the CPU and emulated placements.
+    pub fn engine_bo_bytes(&self) -> usize {
+        self.engine.as_ref().map_or(0, |e| e.bo_bytes())
+    }
+
+    /// Let the engine fold one more resident-memory sample into the last request's peaks
+    /// (the pipeline calls it after the head, which the per-layer sampler misses).
+    pub fn observe_memory(&self) {
+        if let Some(e) = &self.engine {
+            e.observe_memory();
+        }
     }
 
     pub fn forward(&self, ids: &[u32], opts: &ForwardOpts) -> Result<BackboneOut> {
@@ -1008,6 +1122,7 @@ impl Backbone {
                     s,
                     &rope,
                     opts.threads,
+                    self.plan_at(l),
                 );
                 match r {
                     Ok(o) => o,
@@ -1207,6 +1322,7 @@ impl Backbone {
                     None,
                     0,
                     None,
+                    self.plan_at(l),
                 );
                 match r {
                     Ok(o) => o,
@@ -1363,6 +1479,7 @@ impl Backbone {
                     prefix,
                     p,
                     plan.capture.as_mut().map(|c| &mut *c),
+                    self.plan_at(l),
                 );
                 match r {
                     Ok(o) => o,

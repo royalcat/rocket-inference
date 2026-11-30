@@ -32,7 +32,9 @@ use super::model::{
 };
 use super::pack::format::{Dims, ExpertRecord};
 use super::pack::reader::{AlignedBuf, PackDir};
+use crate::util::mem::Rss;
 use anyhow::{Result, anyhow, bail};
+use rocket_npu::plan::{AttnCall, Backend, BlockPlan, PlanInputs, PlanRecord, Prefix, WeightSlot};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -76,8 +78,33 @@ pub struct Phases {
     pub experts: usize,
     pub rows: usize,
     pub layers: usize,
+    /// High-water marks of the process's resident set over the request
+    /// (`/proc/self/status`; see [`Phases::observe`]).
     pub peak_anon_mib: f64,
+    pub peak_file_mib: f64,
+    pub peak_shmem_mib: f64,
+    /// Resident device bytes when the engine was built (the attention and expert slots;
+    /// DRM buffer objects are not counted in any `/proc` resident field on this kernel,
+    /// so this is the BO measure).
+    pub bo_mib: f64,
     pub layer_moe: Vec<f64>,
+}
+
+impl Phases {
+    /// Fold one `/proc/self/status` sample into the three resident peaks. `peak_anon_mib`
+    /// keeps its historical meaning (the anonymous high-water mark).
+    pub fn observe(&mut self, rss: Rss) {
+        self.peak_anon_mib = self.peak_anon_mib.max(rss.anon_mib);
+        self.peak_file_mib = self.peak_file_mib.max(rss.file_mib);
+        self.peak_shmem_mib = self.peak_shmem_mib.max(rss.shmem_mib);
+    }
+}
+
+/// Sum of the resident device bytes: a [`Dense`] backend's slots plus every expert
+/// worker's slot (the arithmetic behind [`LayerEngine::bo_bytes`], as a free function so
+/// it can be checked without a device).
+pub fn bo_total(dense: usize, workers: &[usize]) -> usize {
+    workers.iter().fold(dense, |acc, &b| acc.saturating_add(b))
 }
 
 /// Per-expert times a worker reports (seconds).
@@ -138,6 +165,20 @@ pub trait LayerEngine: Send + Sync {
     fn last_phases(&self) -> Option<Phases> {
         None
     }
+    /// The attention-projection backend, when it serves the block plan's slots (see
+    /// [`Dense::supports_plan`]).
+    fn dense(&self) -> Option<&dyn Dense> {
+        None
+    }
+    /// Live resident device bytes of the whole engine (the dense backend's slots plus
+    /// every expert worker's slot). 0 for the host placements.
+    fn bo_bytes(&self) -> usize {
+        0
+    }
+    /// Fold one memory sample into the last request's peaks. The engine samples per MoE
+    /// layer; the pipeline calls this once more after the head, so the peaks cover the
+    /// whole request (the head's mmapped weights are the file-backed part).
+    fn observe_memory(&self) {}
 }
 
 /// Where experts come from: aligned reads of one record per expert.
@@ -266,6 +307,11 @@ pub trait ExpertWorker: Send {
     ) -> Result<()>;
     /// Release cached scratch down to `keep_bytes` (the NPU workers' shape cache).
     fn trim(&mut self, _keep_bytes: usize) {}
+    /// Live resident device bytes of this worker's slot (weight + cached scratch),
+    /// 0 for the host placements.
+    fn bo_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// The attention projections.
@@ -274,6 +320,29 @@ pub trait Dense: Send + Sync {
     fn qkv(&self, layer: usize, n: &[f32], s: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)>;
     fn o_proj(&self, layer: usize, ctx: &[f32], s: usize) -> Result<Vec<f32>>;
     fn trim(&self, _keep_bytes: usize) {}
+    /// One resident projection of the block plan (R2b): slot 0 is the fused q|k|v
+    /// weight (`N = heads*d + 2*kv*d`), slot 1 the `o` weight. Only a backend that
+    /// answers [`Self::supports_plan`] serves slots.
+    fn matmul_slot(
+        &self,
+        _layer: usize,
+        _slot: usize,
+        _x: &[f32],
+        _m: usize,
+        _k: usize,
+    ) -> Result<Vec<f32>> {
+        bail!("this dense backend has no plan slots")
+    }
+    /// Whether this backend serves the block plan's weight slots and can run the
+    /// attention sub-block through [`rocket_npu::plan::BlockPlan`].
+    fn supports_plan(&self) -> bool {
+        false
+    }
+    /// Live resident device bytes of the packed projections (weights plus cached
+    /// scratch); 0 for the host backends.
+    fn bo_bytes(&self) -> usize {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -567,6 +636,13 @@ pub struct PackEngine {
     depth: usize,
     speculate: bool,
     keep_bytes: usize,
+    /// Resident device bytes at build: the packed attention projections plus every
+    /// expert slot, exactly as the pack calls left them — the pack scratch they allocate
+    /// is included (184 MiB of the 1,125 MiB at the board's 48-layer pack). The first
+    /// request's trim releases that scratch, after which [`LayerEngine::bo_bytes`] reads
+    /// 941 MiB; the reported `npu_bo` stays the load-time figure so the `clef phases`
+    /// line and the `clef model opened` line agree.
+    resident_bo_bytes: usize,
     phases: Mutex<Phases>,
     last: Mutex<Option<Phases>>,
 }
@@ -582,6 +658,8 @@ impl PackEngine {
         speculate: bool,
     ) -> Self {
         assert!(!workers.is_empty());
+        let worker_bo: Vec<usize> = workers.iter().map(|w| w.bo_bytes()).collect();
+        let resident_bo_bytes = bo_total(dense.bo_bytes(), &worker_bo);
         Self {
             label,
             cfg,
@@ -592,6 +670,7 @@ impl PackEngine {
             depth,
             speculate,
             keep_bytes: crate::util::mem::keep_scratch_mib() * 1024 * 1024,
+            resident_bo_bytes,
             phases: Mutex::new(Phases::default()),
             last: Mutex::new(None),
         }
@@ -880,7 +959,7 @@ impl LayerEngine for PackEngine {
         p.rows += s * k;
         p.layers += 1;
         p.layer_moe.push(moe);
-        p.peak_anon_mib = p.peak_anon_mib.max(crate::util::mem::rss_mib());
+        p.observe(crate::util::mem::rss());
         Ok(())
     }
 
@@ -901,6 +980,7 @@ impl LayerEngine for PackEngine {
         };
         let mut p = std::mem::take(&mut *lock(&self.phases));
         p.read_io_thread = read_io;
+        p.bo_mib = crate::util::mem::bytes_to_mib(self.resident_bo_bytes);
         *lock(&self.last) = Some(p.clone());
         {
             let mut ws = lock(&self.workers);
@@ -911,12 +991,20 @@ impl LayerEngine for PackEngine {
         }
         self.dense.trim(self.keep_bytes);
         self.reader.release_resident();
+        if crate::util::mem::mem_log_enabled() {
+            eprintln!(
+                "clef: npu BOs {:.0} MiB resident after the trim ({:.0} MiB at build, {} MiB scope)",
+                crate::util::mem::bytes_to_mib(self.bo_bytes()),
+                crate::util::mem::bytes_to_mib(self.resident_bo_bytes),
+                self.keep_bytes / (1024 * 1024)
+            );
+        }
         if phase_log_level() > 0 {
             eprintln!(
                 "clef phases [{}] tokens={tokens} layers={} experts={} rows={} | wall: moe={:.2}s \
                  qkv={:.2}s oproj={:.2}s attn={:.2}s router={:.2}s combine={:.2}s | thread-s: \
                  read_wait={:.2} rewrite={:.2} quant={:.2} npu={:.2} glue={:.2} read_io={:.2} | \
-                 peak_anon={:.0} MiB",
+                 peak_anon={:.0} MiB peak_file={:.0} MiB peak_shmem={:.0} MiB npu_bo={:.0} MiB",
                 self.label,
                 p.layers,
                 p.experts,
@@ -934,6 +1022,9 @@ impl LayerEngine for PackEngine {
                 p.glue_thread,
                 p.read_io_thread,
                 p.peak_anon_mib,
+                p.peak_file_mib,
+                p.peak_shmem_mib,
+                p.bo_mib,
             );
             if phase_log_level() > 1 {
                 for (l, m) in p.layer_moe.iter().enumerate() {
@@ -946,6 +1037,22 @@ impl LayerEngine for PackEngine {
 
     fn last_phases(&self) -> Option<Phases> {
         lock(&self.last).clone()
+    }
+
+    fn dense(&self) -> Option<&dyn Dense> {
+        Some(&*self.dense)
+    }
+
+    fn bo_bytes(&self) -> usize {
+        let workers: Vec<usize> = lock(&self.workers).iter().map(|w| w.bo_bytes()).collect();
+        bo_total(self.dense.bo_bytes(), &workers)
+    }
+
+    fn observe_memory(&self) {
+        let rss = crate::util::mem::rss();
+        if let Some(p) = lock(&self.last).as_mut() {
+            p.observe(rss);
+        }
     }
 
     fn abort_request(&self) {
@@ -968,8 +1075,22 @@ pub fn engine_layer_forward(
     s: usize,
     rope: &Rope,
     threads: usize,
+    plan: Option<&BlockPlan>,
 ) -> Result<LayerOut> {
-    engine_layer_forward_multi(cfg, w, eng, layer, x, &[s], rope, threads, None, 0, None)
+    engine_layer_forward_multi(
+        cfg,
+        w,
+        eng,
+        layer,
+        x,
+        &[s],
+        rope,
+        threads,
+        None,
+        0,
+        None,
+        plan,
+    )
 }
 
 /// [`engine_layer_forward`] over several records whose rows are concatenated in `x`
@@ -986,6 +1107,11 @@ pub fn engine_layer_forward(
 /// matmuls are row-exact). `capture`, when present, stores record 0's post-RoPE prefix
 /// K/V after this layer; it is only used on a cold pass (`pos0 = 0`). With `prefix =
 /// None`, `pos0 = 0` and `capture = None` this is bit-identical to the old engine path.
+///
+/// `plan`, when the engine's dense backend serves the block plan's slots (see
+/// [`Dense::supports_plan`]), replays the attention sub-block through the driver's
+/// [`BlockPlan`] (R2b) instead of the per-op sequence below; the two are bit-identical
+/// and the router/MoE stay exactly where they are.
 #[allow(clippy::too_many_arguments)]
 pub fn engine_layer_forward_multi(
     cfg: &TextConfig,
@@ -999,13 +1125,68 @@ pub fn engine_layer_forward_multi(
     prefix: Option<super::model::PrefixKv<'_>>,
     pos0: usize,
     capture: Option<&mut super::cache::Capture>,
+    plan: Option<&BlockPlan>,
 ) -> Result<LayerOut> {
-    let (h, nh, nkv, d) = (cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim);
-    let kvw = nkv * d;
+    let h = cfg.hidden;
     let s: usize = lens.iter().sum();
     assert_eq!(x.len(), s * h);
     // reads of this layer's experts start before the attention (suffix rows only)
     eng.hint_layer(layer, s);
+    let hid = match (plan, eng.dense()) {
+        (Some(plan), Some(dense)) if dense.supports_plan() => plan_attention_hid(
+            cfg, eng, dense, plan, layer, x, lens, rope, prefix, pos0, capture,
+        )?,
+        _ => legacy_attention_hid(cfg, w, eng, layer, x, lens, rope, prefix, pos0, capture)?,
+    };
+
+    let n2 = rms_norm(&hid, h, &w.post_norm, cfg.eps);
+    let t = Instant::now();
+    let (mut ids, mut wts, mut margins) = (Vec::new(), Vec::new(), Vec::new());
+    let mut off = 0;
+    for &sr in lens {
+        let logits = matmul_nt(
+            &n2[off * h..(off + sr) * h],
+            sr,
+            h,
+            &w.router,
+            cfg.experts,
+            threads,
+        );
+        let (i, wt, mg) = route(cfg, &logits, sr);
+        ids.extend(i);
+        wts.extend(wt);
+        margins.extend(mg);
+        off += sr;
+    }
+    eng.note(Phase::Router, t.elapsed().as_secs_f64());
+    let mut y = hid;
+    eng.moe_add(layer, &n2, s, &ids, &wts, &mut y)?;
+    Ok(LayerOut {
+        hidden: y,
+        router_ids: ids,
+        router_weights: wts,
+        router_margins: margins,
+    })
+}
+
+/// The legacy per-op attention sub-block: pre-norm, engine q|k|v, qk-norms, RoPE,
+/// blocked causal attention, engine o and the residual. Returns the block output.
+#[allow(clippy::too_many_arguments)]
+fn legacy_attention_hid(
+    cfg: &TextConfig,
+    w: &LayerSmall,
+    eng: &dyn LayerEngine,
+    layer: usize,
+    x: &[f32],
+    lens: &[usize],
+    rope: &dyn RopeSource,
+    prefix: Option<super::model::PrefixKv<'_>>,
+    pos0: usize,
+    capture: Option<&mut super::cache::Capture>,
+) -> Result<Vec<f32>> {
+    let (h, nh, nkv, d) = (cfg.hidden, cfg.heads, cfg.kv_heads, cfg.head_dim);
+    let kvw = nkv * d;
+    let s: usize = lens.iter().sum();
     let n = rms_norm(x, h, &w.input_norm, cfg.eps);
     let (mut q, mut k, v) = eng.qkv(layer, &n, s)?;
     drop(n);
@@ -1066,37 +1247,152 @@ pub fn engine_layer_forward_multi(
     drop((q, k, v));
     let proj = eng.o_proj(layer, &ctx, s)?;
     drop(ctx);
-    let hid: Vec<f32> = x.iter().zip(&proj).map(|(a, b)| a + b).collect();
-    drop(proj);
+    Ok(x.iter().zip(&proj).map(|(a, b)| a + b).collect())
+}
 
-    let n2 = rms_norm(&hid, h, &w.post_norm, cfg.eps);
-    let t = Instant::now();
-    let (mut ids, mut wts, mut margins) = (Vec::new(), Vec::new(), Vec::new());
-    let mut off = 0;
-    for &sr in lens {
-        let logits = matmul_nt(
-            &n2[off * h..(off + sr) * h],
-            sr,
-            h,
-            &w.router,
-            cfg.experts,
-            threads,
-        );
-        let (i, wt, mg) = route(cfg, &logits, sr);
-        ids.extend(i);
-        wts.extend(wt);
-        margins.extend(mg);
-        off += sr;
+/// The R2b attention sub-block: the same sequence replayed by the driver's
+/// [`BlockPlan`] over the engine's dense slots, with the family's f64-accumulated
+/// norm. `chunk: 0` keeps each record one whole attention call, so the blocked GQA
+/// kernel sees exactly the same GEMM operands as the legacy path.
+#[allow(clippy::too_many_arguments)]
+fn plan_attention_hid(
+    cfg: &TextConfig,
+    eng: &dyn LayerEngine,
+    dense: &dyn Dense,
+    plan: &BlockPlan,
+    layer: usize,
+    x: &[f32],
+    lens: &[usize],
+    rope: &dyn RopeSource,
+    prefix: Option<super::model::PrefixKv<'_>>,
+    pos0: usize,
+    capture: Option<&mut super::cache::Capture>,
+) -> Result<Vec<f32>> {
+    let (h, kvw) = (cfg.hidden, cfg.kv_heads * cfg.head_dim);
+    let s: usize = lens.iter().sum();
+    let mut records = Vec::with_capacity(lens.len());
+    for (ri, &rows) in lens.iter().enumerate() {
+        let (cos, sin) = rope.rope(ri).rows(pos0, rows);
+        records.push(PlanRecord { rows, cos, sin });
     }
-    eng.note(Phase::Router, t.elapsed().as_secs_f64());
-    let mut y = hid;
-    eng.moe_add(layer, &n2, s, &ids, &wts, &mut y)?;
-    Ok(LayerOut {
-        hidden: y,
-        router_ids: ids,
-        router_weights: wts,
-        router_margins: margins,
-    })
+    let capture_rows = capture.as_ref().map_or(0, |c| c.rows());
+    let mut ops = ClefOps {
+        cfg,
+        dense,
+        layer,
+        err: None,
+    };
+    let t = Instant::now();
+    let out = plan.run(
+        &mut ops,
+        PlanInputs {
+            x,
+            adapter_input: None,
+            axial: None,
+            records: &records,
+            pos0,
+            prefix: prefix.map(|p| Prefix {
+                k: p.k,
+                v: p.v,
+                rows: p.rows,
+            }),
+            chunk: 0,
+            capture_rows,
+        },
+    );
+    eng.note(Phase::Attn, t.elapsed().as_secs_f64());
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            // A dense failure carries the engine's own payload (a device failure has
+            // already been raised as a panic); the plan's error type cannot.
+            if let Some(e) = ops.err.take() {
+                return Err(e);
+            }
+            return Err(anyhow!("clef: the block plan of layer {layer} failed: {e}"));
+        }
+    };
+    if let Some(cap) = capture {
+        let rows = cap.rows();
+        if rows > 0 {
+            let (k, v) = out
+                .kv
+                .as_ref()
+                .ok_or_else(|| anyhow!("the block plan of layer {layer} captured no K/V rows"))?;
+            anyhow::ensure!(
+                k.len() >= rows * kvw && v.len() >= rows * kvw,
+                "engine cache capture of {rows} rows needs at least {} K/V values",
+                rows * kvw
+            );
+            cap.layer(layer, k, v)?;
+        }
+    }
+    anyhow::ensure!(
+        out.values.len() == s * h,
+        "the block plan of layer {layer} returned {} values, expected {}",
+        out.values.len(),
+        s * h
+    );
+    Ok(out.values)
+}
+
+/// [`rocket_npu::plan::Backend`] over a Clef engine's dense projections.
+///
+/// The matmul slots are the engine's resident q|k|v (slot 0) and o (slot 1) weights,
+/// the norm is the family's own f64-accumulated RMSNorm (so the replay stays
+/// byte-identical) and attention is the same blocked causal GQA kernel the legacy
+/// path calls. The plan's key axis is `[cached prefix, record]`, so `kv_start` is 0.
+struct ClefOps<'a> {
+    cfg: &'a TextConfig,
+    dense: &'a dyn Dense,
+    layer: usize,
+    /// The first dense failure: `rocket_npu::Error` cannot carry an `anyhow` payload,
+    /// so [`plan_attention_hid`] returns this one when the replay fails.
+    err: Option<anyhow::Error>,
+}
+
+impl Backend for ClefOps<'_> {
+    fn matmul(
+        &mut self,
+        w: WeightSlot,
+        a: &[f32],
+        m: usize,
+        k: usize,
+    ) -> rocket_npu::Result<Vec<f32>> {
+        match self.dense.matmul_slot(self.layer, w.0 as usize, a, m, k) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                raise_if_device_failure(&e);
+                let msg = format!("{e:#}");
+                if self.err.is_none() {
+                    self.err = Some(e);
+                }
+                Err(rocket_npu::Error::io("clef plan", 0).with_detail(msg))
+            }
+        }
+    }
+
+    fn rms_norm(&mut self, x: &[f32], gamma: &[f32], d: usize, eps: f32) -> Vec<f32> {
+        let mut y = x.to_vec();
+        rms_norm_rows(&mut y, d, gamma, eps);
+        y
+    }
+
+    fn attention(&mut self, call: AttnCall<'_>) -> rocket_npu::Result<Vec<f32>> {
+        assert_eq!(
+            call.kv_start, 0,
+            "the Clef block plan attends from the start of its key axis"
+        );
+        let n_q = call.q.len() / (call.heads * call.head_dim);
+        Ok(causal_gqa_at(
+            self.cfg,
+            call.q,
+            call.k,
+            call.v,
+            n_q,
+            call.q_start,
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------------------

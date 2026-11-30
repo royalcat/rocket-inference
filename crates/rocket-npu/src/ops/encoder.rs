@@ -1,4 +1,6 @@
-//! One Whisper/transformer encoder block (RK3588) — the M7 capstone.
+//! One Whisper/transformer encoder block (RK3588) — the M7 capstone. This is a generic
+//! pre-norm transformer block (Whisper is only the C entry point's origin); the board
+//! gate is `ops_selftest --encoder`.
 //!
 //! Port of `rocket_encoder.c` + `rocket_encoder.h`. Whisper's **pre-norm residual**
 //! block, assembled from the already-validated primitives:

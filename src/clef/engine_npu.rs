@@ -14,7 +14,7 @@ use super::int8::{f16_scales_to_f32, m_chunks, quantize_rows};
 use super::model::{TextConfig, silu};
 use super::pack::format::{Dims, ExpertRecord};
 use anyhow::Result;
-use burn_rocket::npu::matmul::{I8Context, I8Weight};
+use rocket_npu::matmul::{I8Context, I8Weight};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -48,8 +48,8 @@ impl std::error::Error for NpuFailure {}
 impl NpuFailure {
     pub fn raise(&self) -> ! {
         eprintln!("clef: NPU op {self}");
-        std::panic::panic_any(burn_rocket::OpFailure {
-            error: burn_rocket::Error {
+        std::panic::panic_any(crate::rocket::OpFailure {
+            error: crate::rocket::Error {
                 op: self.op,
                 rc: self.rc,
             },
@@ -60,7 +60,7 @@ impl NpuFailure {
     }
 }
 
-fn fail(e: burn_rocket::npu::Error, m: usize, k: usize, n: usize) -> anyhow::Error {
+fn fail(e: rocket_npu::Error, m: usize, k: usize, n: usize) -> anyhow::Error {
     anyhow::Error::new(NpuFailure {
         op: e.op(),
         rc: e.status().code(),
@@ -211,6 +211,10 @@ impl ExpertWorker for NpuWorker {
             self.ctx.clear_scratch();
         }
     }
+
+    fn bo_bytes(&self) -> usize {
+        self.gu.bytes() + self.dn.bytes() + self.ctx.scratch_bytes()
+    }
 }
 
 struct LayerProj {
@@ -228,6 +232,8 @@ pub struct NpuDense {
     layers: Vec<LayerProj>,
     cfg: TextConfig,
     group: usize,
+    /// Resident BO bytes of every layer's two weights (computed at build).
+    bytes: usize,
 }
 
 impl NpuDense {
@@ -265,11 +271,19 @@ impl NpuDense {
             bytes as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64()
         );
+        if crate::util::mem::mem_log_enabled() {
+            eprintln!(
+                "clef:   attention weights {:.0} MiB + pack scratch {:.1} MiB",
+                crate::util::mem::bytes_to_mib(bytes),
+                crate::util::mem::bytes_to_mib(ctx.scratch_bytes())
+            );
+        }
         Ok(Self {
             ctx: Mutex::new(ctx),
             layers,
             cfg: cfg.clone(),
             group: g,
+            bytes,
         })
     }
 }
@@ -339,6 +353,51 @@ impl Dense for NpuDense {
             ctx.clear_scratch();
         }
     }
+
+    fn matmul_slot(
+        &self,
+        layer: usize,
+        slot: usize,
+        x: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        let (h, d) = (self.cfg.hidden, self.cfg.head_dim);
+        let qn = self.cfg.heads * d;
+        let kn = self.cfg.kv_heads * d;
+        let lp = &self.layers[layer];
+        let (w, w_scales, n) = match slot {
+            0 => (&lp.qkv, &lp.qkv_s, qn + 2 * kn),
+            1 => (&lp.o, &lp.o_s, h),
+            other => anyhow::bail!("clef: no dense projection slot {other}"),
+        };
+        debug_assert_eq!(k, if slot == 0 { h } else { qn }, "slot {slot} input width");
+        let mut out = vec![0f32; m * n];
+        let mut ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        gw_matmul(
+            &mut ctx,
+            w,
+            w_scales,
+            x,
+            m,
+            k,
+            n,
+            self.group,
+            true,
+            &mut out,
+            &mut ExpertTimes::default(),
+        )?;
+        Ok(out)
+    }
+
+    fn supports_plan(&self) -> bool {
+        true
+    }
+
+    fn bo_bytes(&self) -> usize {
+        let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        self.bytes + ctx.scratch_bytes()
+    }
 }
 
 /// `ROCKET_CLEF_CONSUMERS` expert consumers (default 3 = one per NPU core).
@@ -366,6 +425,16 @@ pub fn npu_engine(
     let mut workers: Vec<Box<dyn ExpertWorker>> = Vec::with_capacity(n);
     for core in 0..n {
         workers.push(Box::new(NpuWorker::new(core, dims)?));
+    }
+    if crate::util::mem::mem_log_enabled() {
+        let slots: Vec<usize> = workers.iter().map(|w| w.bo_bytes()).collect();
+        let total: usize = slots.iter().sum();
+        eprintln!(
+            "clef:   expert slots {:.1} MiB total ({:.1} MiB per worker, {} workers)",
+            crate::util::mem::bytes_to_mib(total),
+            crate::util::mem::bytes_to_mib(total) / slots.len().max(1) as f64,
+            slots.len()
+        );
     }
     Ok(PackEngine::new(
         format!(

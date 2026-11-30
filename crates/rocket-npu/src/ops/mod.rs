@@ -22,8 +22,9 @@
 //! [`ffn`] is the port of `rocket_ffn.c`: the gated activation core (GeGLU/SwiGLU), the
 //! three-matmul FFN block, the cross-op fused FFN and the non-gated encoder MLP.
 //!
-//! [`encoder`] is the port of `rocket_encoder.c`: one pre-norm Whisper/transformer
-//! encoder block assembled from the primitives above and [`crate::attn::mha_self`].
+//! [`encoder`] is the port of `rocket_encoder.c`: one generic pre-norm transformer
+//! encoder block assembled from the primitives above and [`crate::attn::mha_self`]
+//! (`ops_selftest --encoder` is its board gate).
 //!
 //! [`conv`] is the port of `rocket_conv.c` (both halves: the fp16 convolution engine —
 //! direct and depthwise, 1D, and the conv→activation fusion with its tiling and
@@ -34,11 +35,8 @@
 //! with the int8/uint8 entries) and [`resize`] is `rocket_resize.c` (the integer-factor
 //! upsample realised as a depthwise transposed conv).
 //!
-//! [`sam`] and [`siglip`] are the two model-level encoders (the M9 capstone):
-//! `rocket_sam_encoder.c` — the windowed, relative-position-biased SAM ViT-Det image
-//! encoder with its conv neck — and `rocket_siglip_encoder.c` — the plain-ViT SigLIP
-//! vision tower. Each is a graph of the primitives above plus its blob loader, a
-//! device-free host reference and a resident (prepacked) context.
+//! The crate holds primitives only: the C library's two model-level encoders
+//! (`rocket_sam_encoder.c`, `rocket_siglip_encoder.c`) are not part of it.
 
 use half::f16;
 
@@ -52,8 +50,6 @@ pub mod normvision;
 pub mod pool;
 pub mod reduce;
 pub mod resize;
-pub mod sam;
-pub mod siglip;
 pub mod softmax;
 
 pub use activation::{
@@ -106,15 +102,6 @@ pub use reduce::{
 pub use resize::{
     bilinear_ksize, build_kernel, upsample_bilinear, upsample_bilinear_plan, upsample_bilinear_ref,
     upsample_desc, upsample_nearest, upsample_nearest_plan, upsample_nearest_ref,
-};
-pub use sam::{
-    SAM_MAGIC, SAM_MAX_LAYERS, SAM_VERSION, SamContext, SamGeometry, SamLayerWeights, SamModel,
-    SamNeckWeights, sam_encode, sam_encode_ctx, sam_encode_ref, sam_load,
-};
-pub use siglip::{
-    SIGLIP_MAGIC, SIGLIP_MAX_TAPS, SIGLIP_VERSION, SiglipAct, SiglipContext, SiglipGeometry,
-    SiglipLayerWeights, SiglipModel, SiglipVariant, siglip_encode, siglip_encode_ctx,
-    siglip_encode_ref, siglip_load,
 };
 pub use softmax::{
     cross_entropy, cross_entropy_ref, logsoftmax, logsoftmax_ref, softmax, softmax_ref,
