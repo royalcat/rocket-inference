@@ -1422,6 +1422,10 @@ same 6/6 byte-identical outputs; emb2 is **1.12x** on its own `forward` timer (m
 not a regression. P1's parity-era qwen3 samples (84.8 vs 70.8 s, busier board) were
 noise; on this quiet window the seam's saved host traffic is the visible 1.39x.
 
+(Later, R5 put Clef-Omni on the same `--plan` switch and kept its `ROCKET_CLEF_PLAN` as a
+family alias, so `--plan on|off` is no longer rejected for it; see the root
+`AGENTS.md` R5 bullet and `clef-omni.md` "Plan switch (R5)".)
+
 ## 25. Plan seam, R1: the driver owns the block plan (2026-11-30, branch `plan-layer`)
 
 R0 moved the seam's host kernels into `rocket-npu`; R1 moves the **block itself** there,

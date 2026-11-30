@@ -2623,9 +2623,10 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   `plan: off`, `plan: auto (off, ROCKET_PLAN=0)`). Precedence is resolved once in
   `src/util/plan.rs` (`PlanSwitch`, unit-tested): an explicit `--plan on|off` wins over
   everything, `ROCKET_PLAN=1`/`=0` overrides `auto` (any value but `0` is on, the
-  historical reading), and `auto` with neither is **on** for the two families with an
-  executor (`Family::supports_plan`: qwen3, embeddinggemma) and off elsewhere.
-  `--plan on|off` is rejected for intent/gemma4/decision/clef (`--plan auto` stays
+  historical reading), and `auto` with neither is **on** for the families with an
+  executor (`Family::supports_plan`: qwen3, embeddinggemma, and clef since R5) and off
+  elsewhere.
+  `--plan on|off` is rejected for intent/gemma4/decision (`--plan auto` stays
   accepted as the generic default); `--plan on` for a supported family whose path cannot
   register is not an error — the loader prints its skip reason. The resolved switch
   travels in the two loaders' `NpuOpts` (`plan: PlanSwitch`) instead of each reading the
@@ -2706,8 +2707,9 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   Vec<Option<BlockPlan>>`, built in `set_engine` from the layer's small tensors: `Mlp::None`,
   `Qkv::Fused(WeightSlot(0))`, `o = WeightSlot(1)`, `AttnMask::Causal`, `attn_scale =
   1/sqrt(head_dim)`, `layer_scalar = 1.0`; a plan holds no weights. `ROCKET_CLEF_PLAN=0`
-  forces the legacy path and prints `clef: plan seam off (...)`, the default registers and
-  prints `clef: plan seam on 48/48 layers`. `engine_layer_forward[_multi]` gain
+  (now the alias of `--plan off`, see R5) forces the legacy path and prints `clef: plan
+  seam off (...)`, the default registers and prints `clef: plan seam on 48/48 layers`.
+  `engine_layer_forward[_multi]` gain
   `plan: Option<&BlockPlan>`; when the engine's dense serves slots, `plan_attention_hid`
   passes the plan one `PlanRecord` per lens entry (RoPE tables from the new
   `Rope::rows(pos0, rows)`), the warm pass's `Prefix`, `chunk: 0` (whole-record calls keep
@@ -2768,6 +2770,43 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   wall inside board noise. The 491 MiB anon at open is the f32 head (~416 MiB, 109M
   params), the 48 layers' small tensors (~50 MiB) and the tokenizer — not the pack's
   weights. Details: `docs/experiments/clef-omni.md` "Memory accounting (R3)".
+- **Plan seam (R5, 2026-11-30, `plan-layer`): Clef on the shared `--plan` switch.** The
+  bespoke `ROCKET_CLEF_PLAN` reader is gone; Clef resolves the same `PlanSwitch` as qwen3
+  and embeddinggemma (`Family::supports_plan` includes `Clef`, so `--plan off|on` is
+  accepted and every embedding/decide/serve run prints the startup `plan:` line).
+  `ClefModel::{load,load_with}` resolve the switch from the environment for direct
+  embedders, `load_placed`/`load_kind` take it from `ResolvedLoad.plan`;
+  `Backbone::set_engine(engine, plan) -> usize` builds the 48 `BlockPlan`s only when the
+  switch is on **and** the dense backend serves the plan's weight slots (the NPU engine;
+  `CpuDense`/`EmuDense` keep `supports_plan = false`), and returns the count the loader
+  prints. The lines are `clef: plan seam on 48/48 layers (--plan auto)` /
+  `clef: plan seam off (--plan off), the legacy layer path runs on all 48 layers` /
+  `clef: plan seam skipped (the CPU engine has no plan slots; --plan on), the legacy layer
+  path runs on all 48 layers` ("emulated" for `ROCKET_CLEF_EMU=1`; a layer whose small
+  tensors are missing keeps the legacy path and logs its own line, which shows as
+  `on 47/48`). `util::plan` keeps `ROCKET_CLEF_PLAN` as a **family alias** of
+  `ROCKET_PLAN`: under `--plan auto` it behaves exactly like the generic variable (`0` =
+  off, any other value = on) and the family variable wins when both are set; an explicit
+  `--plan on|off` beats both. `PlanSource::Env(&'static str)` carries the variable's name,
+  so the lines name the runner (`plan: auto (off, ROCKET_CLEF_PLAN=0)`); only Clef reads
+  the alias (`Family::plan_env_alias`), so exporting it does not switch the other
+  families. Board gates (one binary in `/root/rocket-r5/`, pack
+  `/mnt/nvme/models/clef-pack-g128`, services running, `taskset -c 0-3`, 152-token
+  request): default → `plan: auto (on)` + `plan seam on 48/48`, `--plan off` → `plan: off`
+  + `seam off (--plan off)`, `ROCKET_CLEF_PLAN=0` → `plan: auto (off,
+  ROCKET_CLEF_PLAN=0)` + `seam off (ROCKET_CLEF_PLAN=0)`, `ROCKET_CLEF_PLAN=0 --plan on` →
+  `plan: on` + `seam on 48/48 (--plan on)` (the flag wins) and `ROCKET_PLAN=0` → `plan:
+  auto (off, ROCKET_PLAN=0)` + `seam off (ROCKET_PLAN=0)`; **all five NPU arms** wrote the
+  same JSON (`sha256 be2e77a2…`, the R3 hash) in 55.9-61.8 s (plan 58.5 s / legacy
+  55.9-61.8 s, board noise). `--device cpu --plan on` printed `plan seam skipped (the CPU
+  engine has no plan slots; --plan on)` and answered normally (183.7 s, `sha256
+  d90c2c33…`, the CPU-dequant pack path). `serve` on port 8397 (default switch) logged
+  `plan: auto (on)` + `plan seam on 48/48 layers (--plan auto)`, answered
+  `/v1/systemone` 200 (`experts_read=4841`, the R3 figure) and was stopped.
+  `plan_selftest 1024 13` (the Burn side) still PASSes with 0 differing of 13,312 /
+  1,082,368. Housekeeping: `plan_from_env()` and its `ROCKET_CLEF_PLAN` read are deleted;
+  the docs' older `ROCKET_CLEF_PLAN=0|1` commands still work through the alias.
+  Details: `docs/experiments/clef-omni.md` "Plan switch (R5)".
 
 ## Vulkan GPU probe (closed, negative; log §13)
 
@@ -4295,7 +4334,10 @@ drops them), `--attn-kernel fused|blocked` and `--vision-attn-kernel
 fused|blocked` (the CPU attention kernels used when that attention stage is not
 offloaded), `--chunk`/`--key-block` (qwen3 blocked tiles), `--attn-chunk`
 (chunked attention width, default 1024), `--dtype`, `--quant none|q8`
-(Q8-resident CPU weights; `--quant q8` does not touch NPU-packed weights) and
+(Q8-resident CPU weights; `--quant q8` does not touch NPU-packed weights),
+`--plan auto|on|off` (the block-plan seam of qwen3, embeddinggemma and clef;
+default `auto` = on, `ROCKET_PLAN=1`/`0` overrides it and clef also reads its
+historical `ROCKET_CLEF_PLAN=1`/`0`) and
 `--defer-towers`.
 
 `--defer-towers` applies to `embeddinggemma` and `gemma4` (their vision/audio

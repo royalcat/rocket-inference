@@ -26,6 +26,7 @@ use super::cache;
 use super::math::{dot, matmul_nt};
 use super::media::{MediaFeatures, Positions};
 use super::st::{SafeFile, TensorInfo};
+use crate::util::plan::PlanSwitch;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rocket_npu::plan::{AttnMask, BlockPlan, DenseSpec, Mlp, Qkv, WeightSlot};
@@ -868,30 +869,39 @@ impl Backbone {
 
     /// Route the attention projections and the MoE through `engine` (see
     /// [`super::engine`]). An engine whose dense backend serves the block plan's
-    /// weight slots also gets one [`BlockPlan`] per layer (R2b; `ROCKET_CLEF_PLAN=0`
-    /// keeps the legacy per-op path).
-    pub fn set_engine(&mut self, engine: Box<dyn super::engine::LayerEngine>) {
-        self.plans = self.build_plans(engine.dense());
+    /// weight slots also gets one [`BlockPlan`] per layer when `plan` is on
+    /// (R2b); returns how many layers got one, so the caller prints the
+    /// `plan seam on/skipped` line.
+    pub fn set_engine(
+        &mut self,
+        engine: Box<dyn super::engine::LayerEngine>,
+        plan: PlanSwitch,
+    ) -> usize {
+        self.plans = self.build_plans(engine.dense(), plan);
         self.engine = Some(engine);
+        self.plan_count()
+    }
+
+    /// The number of layers whose attention sub-block runs through a [`BlockPlan`]
+    /// (0 keeps every layer on the legacy per-op path).
+    pub fn plan_count(&self) -> usize {
+        self.plans.iter().filter(|p| p.is_some()).count()
     }
 
     /// One block plan per layer, or an empty vector when the dense backend does not
-    /// serve slots or the plan is disabled.
-    fn build_plans(&self, dense: Option<&dyn super::engine::Dense>) -> Vec<Option<BlockPlan>> {
+    /// serve slots or the plan is switched off.
+    fn build_plans(
+        &self,
+        dense: Option<&dyn super::engine::Dense>,
+        plan: PlanSwitch,
+    ) -> Vec<Option<BlockPlan>> {
         let Some(dense) = dense else {
             return Vec::new();
         };
-        if !dense.supports_plan() {
+        if !dense.supports_plan() || !plan.on {
             return Vec::new();
         }
         let layers = self.cfg.layers;
-        if !super::engine::plan_from_env() {
-            eprintln!(
-                "clef: plan seam off (ROCKET_CLEF_PLAN=0), the legacy layer path runs on all \
-                 {layers} layers"
-            );
-            return Vec::new();
-        }
         let cfg = &self.cfg;
         let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
         let mut plans = Vec::with_capacity(layers);
@@ -932,8 +942,6 @@ impl Backbone {
                 }
             }
         }
-        let on = plans.iter().filter(|p| p.is_some()).count();
-        eprintln!("clef: plan seam on {on}/{layers} layers");
         plans
     }
 

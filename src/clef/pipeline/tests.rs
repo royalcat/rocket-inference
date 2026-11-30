@@ -3,10 +3,18 @@ use crate::clef::Invalid;
 use crate::clef::encode::EncodedQuestion;
 use crate::clef::encode::encode_record;
 use crate::clef::testutil::{autoround_dir, f32s, model_dir, read_npz};
+use crate::util::plan::PlanSwitch;
 use serde_json::json;
 use std::path::PathBuf;
 
 const DUMP_DIR: &str = "/tmp/opencode/clef/dump";
+
+/// The plan switch of the tests: the family default (`--plan auto`, no
+/// environment override). The CPU and emulated engines have no plan slots, so
+/// only an NPU board run registers plans either way.
+fn test_plan() -> PlanSwitch {
+    PlanSwitch::for_family(crate::family::Family::Clef)
+}
 
 fn eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -262,8 +270,8 @@ fn clef_emu_answers_match_the_oracle_and_the_cpu_pack_path() {
     let ids = std::env::var("CLEF_IDS")
         .unwrap_or_else(|_| "checkout-errors,invoice,long-incident".into());
     let threads = default_threads();
-    let cpu = ClefModel::load_kind(&dir, threads, EngineKind::Cpu).unwrap();
-    let emu = ClefModel::load_kind(&dir, threads, EngineKind::Emu).unwrap();
+    let cpu = ClefModel::load_kind(&dir, threads, EngineKind::Cpu, test_plan()).unwrap();
+    let emu = ClefModel::load_kind(&dir, threads, EngineKind::Emu, test_plan()).unwrap();
     let layer_log = std::env::var_os("CLEF_LAYER_LOG").is_some();
     let (mut worst_o, mut sum_o, mut worst_c, mut sum_c, mut n) = (0f64, 0f64, 0f64, 0f64, 0usize);
     for id in ids.split(',') {
@@ -403,7 +411,8 @@ fn clef_batch_equals_single_records_on_the_emulated_engine() {
     }
     let ids = std::env::var("CLEF_IDS")
         .unwrap_or_else(|_| "checkout-errors,invoice,long-incident,noul-only".into());
-    let model = ClefModel::load_kind(&dir, default_threads(), EngineKind::Emu).unwrap();
+    let model =
+        ClefModel::load_kind(&dir, default_threads(), EngineKind::Emu, test_plan()).unwrap();
     let mut reqs: Vec<ClefRequest> = ids.split(',').map(fixture).collect();
     // a media request: refused up front, must not take the others down
     reqs.push(
@@ -531,7 +540,7 @@ fn mixed_media_batch_gate(dir: &Path, kind: EngineKind, tol: f64) {
         eprintln!("skipping: no checkpoint at {}", dir.display());
         return;
     }
-    let model = ClefModel::load_kind(dir, default_threads(), kind).unwrap();
+    let model = ClefModel::load_kind(dir, default_threads(), kind, test_plan()).unwrap();
     let requests = mixed_requests();
     let refs: Vec<&ClefRequest> = requests.iter().collect();
 

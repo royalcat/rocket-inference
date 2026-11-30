@@ -1578,12 +1578,6 @@ pub fn emu_from_env() -> bool {
     std::env::var("ROCKET_CLEF_EMU").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-/// `ROCKET_CLEF_PLAN=0` forces the legacy per-op layer path; the block plan is used
-/// otherwise (when the dense backend serves its weight slots).
-pub fn plan_from_env() -> bool {
-    std::env::var("ROCKET_CLEF_PLAN").ok().as_deref() != Some("0")
-}
-
 /// `ROCKET_CLEF_DEPTH` read-ahead buffers (default 8, 4.57 MiB each).
 pub fn depth_from_env() -> usize {
     std::env::var("ROCKET_CLEF_DEPTH")

@@ -36,9 +36,10 @@ decision_config.json readout head, or the GGUF architecture of a local *.gguf);
 
 Each stage runs on the CPU or the NPU:
   --device auto|cpu|npu        default placement (default auto)
-  --plan auto|on|off           block-plan executor (qwen3, embeddinggemma;
-                               default auto = on; also ROCKET_PLAN=1/0, which
-                               auto follows; an explicit flag wins)
+  --plan auto|on|off           block-plan executor (qwen3, embeddinggemma,
+                               clef; default auto = on; also ROCKET_PLAN=1/0,
+                               which auto follows, plus clef's historical
+                               ROCKET_CLEF_PLAN=1/0; an explicit flag wins)
   --text-device ...            text-backbone projections
   --text-attn-device ...       text-backbone attention (qwen3, embeddinggemma)
   --vision-device ...          vision-tower projections (embeddinggemma)
@@ -120,9 +121,11 @@ placement:
   --device / --text-device / --text-attn-device / --vision-device /
   --vision-attn-device / --decode-device   auto|cpu|npu
   --npu-threads / --npu-dtype / --int8-group / --keep-cpu-weights
-  --plan auto|on|off           block-plan executor (qwen3, embeddinggemma;
-                               default auto = on; ROCKET_PLAN=1/0 overrides
-                               auto, an explicit --plan flag overrides both)
+  --plan auto|on|off           block-plan executor (qwen3, embeddinggemma,
+                               clef; default auto = on; ROCKET_PLAN=1/0
+                               overrides auto, clef also reads its historical
+                               ROCKET_CLEF_PLAN=1/0, an explicit --plan flag
+                               overrides both)
 
 model and memory:
   --model-dir / -hf / --family auto|qwen3|embeddinggemma|intent|gemma4|decision|clef /
@@ -278,6 +281,10 @@ output:
 
 placement / model:
   --device / --text-device auto|cpu|npu
+  --plan auto|on|off           clef: the thinker's dense attention sub-block
+                               runs per block-plan call (default auto = on on
+                               the NPU engine; ROCKET_PLAN=1/0 overrides auto,
+                               clef also reads ROCKET_CLEF_PLAN=1/0)
   --model-dir / --family / --cpu-backend / --npu-threads / --npu-dtype /
   --int8-group / --embed-int8 (default) / --embed-f16 / --defer-towers/--no-defer-towers /
     --kv-cache-dir / --kv-cache-mb (Clef-Omni only; d3's full-attention layers
@@ -513,7 +520,7 @@ pub struct LoadArgs {
     pub attn_chunk: Option<usize>,
     pub embed_f16: Option<bool>,
     pub embed_int8: Option<bool>,
-    /// `--plan auto|on|off` (block-plan executor: qwen3, embeddinggemma).
+    /// `--plan auto|on|off` (block-plan executor: qwen3, embeddinggemma, clef).
     pub plan: Option<PlanMode>,
     /// `--kv-cache-dir` (prefix K/V cache: Clef-Omni, qwen3 and Gemma 4).
     pub kv_cache_dir: Option<PathBuf>,
@@ -767,7 +774,7 @@ impl LoadArgs {
         if self.plan.is_some_and(|m| m != PlanMode::Auto) && !family.supports_plan() {
             bail!(
                 "--plan does not apply to the {} model (it has no block-plan executor; \
-                 only qwen3 and embeddinggemma do)",
+                 only qwen3, embeddinggemma and clef do)",
                 family.name()
             );
         }
@@ -1521,20 +1528,25 @@ mod tests {
         let r = resolve(&["--plan", "on"], Family::Emb2).unwrap();
         assert!(r.plan.on);
         assert_eq!(r.plan.line(), "plan: on");
+        // Clef is on the same switch (R5): the flag is accepted and the startup
+        // line is printed like the other two plan families.
+        let r = resolve(&["--plan", "off"], Family::Clef).unwrap();
+        assert!(!r.plan.on);
+        assert!(r.preset_lines().iter().any(|l| l == "plan: off"));
+        let r = resolve(&["--plan", "on"], Family::Clef).unwrap();
+        assert!(r.plan.on);
         // `auto` is the default. Its arm depends on the test shell's environment
-        // (ROCKET_PLAN), so assert the mode and that a supported family prints a
-        // plan line; the precedence itself is pinned by `util::plan`'s tests.
-        let r = resolve(&[], Family::Qwen3Embed).unwrap();
-        assert_eq!(r.plan.mode, PlanMode::Auto);
-        assert!(r.preset_lines().iter().any(|l| l.starts_with("plan:")));
+        // (ROCKET_PLAN / ROCKET_CLEF_PLAN), so assert the mode and that a
+        // supported family prints a plan line; the precedence itself is pinned by
+        // `util::plan`'s tests.
+        for family in [Family::Qwen3Embed, Family::Clef] {
+            let r = resolve(&[], family).unwrap();
+            assert_eq!(r.plan.mode, PlanMode::Auto);
+            assert!(r.preset_lines().iter().any(|l| l.starts_with("plan:")));
+        }
         // A family without a plan executor rejects an explicit choice; `auto` is
         // the generic default and resolves to off without printing a plan line.
-        for family in [
-            Family::Intent,
-            Family::Gemma4,
-            Family::Decision,
-            Family::Clef,
-        ] {
+        for family in [Family::Intent, Family::Gemma4, Family::Decision] {
             assert!(resolve(&["--plan", "on"], family).is_err());
             assert!(resolve(&["--plan", "off"], family).is_err());
             let r = resolve(&["--plan", "auto"], family).unwrap();

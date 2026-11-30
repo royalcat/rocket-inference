@@ -6,12 +6,20 @@ use crate::clef::model::{ForwardOpts, Tap};
 use crate::clef::pipeline::{ClefModel, EngineKind};
 use crate::clef::request::ClefRequest;
 use crate::clef::testutil::{Npz, autoround_dir, f32s, model_dir, read_npz_keys};
+use crate::util::plan::PlanSwitch;
 use serde_json::Value;
 use std::path::PathBuf;
 use tokenizers::Tokenizer;
 
 const DUMP_DIR: &str = "/tmp/opencode/clef/dump";
 const NL: u32 = 198;
+
+/// The plan switch of the tests: the family default (`--plan auto`, no
+/// environment override). The CPU and emulated engines have no plan slots.
+fn test_plan() -> PlanSwitch {
+    PlanSwitch::for_family(crate::family::Family::Clef)
+}
+
 const ALL_FIXTURES: &[&str] = &[
     "media-image-small",
     "media-image-cat",
@@ -551,7 +559,7 @@ fn media_backbone_matches_the_oracle_on_the_bf16_cpu_path() {
         eprintln!("skipping: no BF16 checkpoint at {}", dir.display());
         return;
     }
-    let model = ClefModel::load_kind(&dir, 8, EngineKind::Cpu).unwrap();
+    let model = ClefModel::load_kind(&dir, 8, EngineKind::Cpu, test_plan()).unwrap();
     let ids = std::env::var("CLEF_IDS")
         .unwrap_or_else(|_| "media-image-small,media-audio-5s,media-video-audio-small".into());
     run_gate(&model, &ids, true);
@@ -567,7 +575,7 @@ fn media_backbone_matches_the_oracle_on_the_emulated_int8_path() {
         eprintln!("skipping: no AutoRound checkpoint at {}", dir.display());
         return;
     }
-    let model = ClefModel::load_kind(&dir, 8, EngineKind::Emu).unwrap();
+    let model = ClefModel::load_kind(&dir, 8, EngineKind::Emu, test_plan()).unwrap();
     let ids = std::env::var("CLEF_IDS")
         .unwrap_or_else(|_| "media-image-small,media-audio-5s,media-video-audio-small".into());
     run_gate(&model, &ids, false);

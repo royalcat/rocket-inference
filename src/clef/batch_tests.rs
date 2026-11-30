@@ -15,6 +15,7 @@ use super::model::{
 use super::pack::f32_to_f16_bits;
 use super::pack::format::{Dims, ExpertRecordMut};
 use super::pack::reader::AlignedBuf;
+use crate::util::plan::PlanSwitch;
 use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -256,15 +257,18 @@ fn emu_backbone(m: &Arc<Mini>, consumers: usize) -> Backbone {
     let workers: Vec<Box<dyn ExpertWorker>> = (0..consumers)
         .map(|_| Box::new(EmuWorker::new(DIMS)) as Box<dyn ExpertWorker>)
         .collect();
-    bb.set_engine(Box::new(PackEngine::new(
-        "mini emu".into(),
-        m.cfg.clone(),
-        MemReader::new(m.cfg.layers, m.cfg.experts),
-        Box::new(MiniDense::new(m)),
-        workers,
-        4,
-        true,
-    )));
+    bb.set_engine(
+        Box::new(PackEngine::new(
+            "mini emu".into(),
+            m.cfg.clone(),
+            MemReader::new(m.cfg.layers, m.cfg.experts),
+            Box::new(MiniDense::new(m)),
+            workers,
+            4,
+            true,
+        )),
+        PlanSwitch::for_family(crate::family::Family::Clef),
+    );
     bb
 }
 

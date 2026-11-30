@@ -308,6 +308,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 &model_dir,
                 crate::clef::pipeline::default_threads(),
                 device,
+                load.plan,
             )?;
             if let Some(opts) = &load.kv_cache {
                 model.install_kv_cache(opts);

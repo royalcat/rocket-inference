@@ -1559,3 +1559,73 @@ see: the in-flight MoE buffers are the `OrderedAcc` 32 MiB budget plus each work
 `xe`/`out` (`s × hidden × 4 B` = 6.6 MB per worker at 801 rows), i.e. ~50 MiB, which is
 freed before the post-layer read. It is not retained: once the request finishes, anon
 settles at 495-496 MiB (the opened figure plus the output buffer).
+
+## Plan switch (R5, 2026-11-30)
+
+Clef used a bespoke `ROCKET_CLEF_PLAN` reader (`clef::engine::plan_from_env`) while qwen3
+and EmbeddingGemma 2 already took the shared `--plan auto|on|off` switch. R5 puts Clef on
+the same switch and keeps the environment variable as an alias, so the board commands in
+this document (and in the R2b/R3 notes above) keep working unchanged.
+
+**Resolution** (`src/util/plan.rs`). `Family::supports_plan` now includes `Clef`, so
+`--plan on|off` is accepted for it and every `embed`/`decide`/`serve` run prints the
+startup `plan:` line next to `placement:`/`preset:`. Precedence is unchanged for the flag
+and `ROCKET_PLAN`, with one addition: under `--plan auto`, Clef also reads
+`ROCKET_CLEF_PLAN` (`0` = off, any other value = on), and the family variable is the more
+specific one, so it wins when both are set; an explicit `--plan on|off` beats both. Only
+Clef reads the alias (`Family::plan_env_alias`), so a shell exporting `ROCKET_CLEF_PLAN`
+does not touch the other families. `PlanSource::Env(&'static str)` records which variable
+ran, so the lines name it: `plan: auto (off, ROCKET_CLEF_PLAN=0)` /
+`plan: auto (off, ROCKET_PLAN=0)`.
+
+**Load path.** `ClefModel::{load,load_with}` resolve the switch from the environment
+(direct embedders); `load_placed`/`load_kind` take it from `ResolvedLoad.plan` (the CLI and
+`serve`). `Backbone::set_engine(engine, plan) -> usize` builds the 48 `BlockPlan`s only
+when the switch is on **and** the engine's dense backend serves the plan's weight slots
+(`NpuDense`; `CpuDense`/`EmuDense` keep `supports_plan = false`), and returns the count
+the loader prints. A layer whose small tensors are missing keeps the legacy path with its
+own line, so a partial registration shows as `on 47/48`. `plan_from_env()` is deleted.
+
+The load line is one of:
+
+```
+clef: plan seam on 48/48 layers (--plan auto)
+clef: plan seam off (--plan off), the legacy layer path runs on all 48 layers
+clef: plan seam skipped (the CPU engine has no plan slots; --plan on), the legacy layer path runs on all 48 layers
+```
+
+(the skip form says `the emulated engine has no plan slots` under `ROCKET_CLEF_EMU=1`; an
+`auto` that resolves on prints `(--plan auto)` as the reason). `ROCKET_CLEF_PLAN` is not
+part of the K/V cache's variant key: the plan is bit-identical to the legacy path (R2b),
+so the two arms share a namespace.
+
+**Board gate** (one binary in `/root/rocket-r5/`, pack `/mnt/nvme/models/clef-pack-g128`,
+live services running, `taskset -c 0-3`, the 152-token request `/tmp/clef_req.json`):
+
+| arm | startup line | seam line | JSON |
+|---|---|---|---|
+| default (no flag, no env) | `plan: auto (on)` | `on 48/48 layers (--plan auto)` | `be2e77a2…` |
+| `--plan off` | `plan: off` | `off (--plan off)` | `be2e77a2…` |
+| `ROCKET_CLEF_PLAN=0` | `plan: auto (off, ROCKET_CLEF_PLAN=0)` | `off (ROCKET_CLEF_PLAN=0)` | `be2e77a2…` |
+| `ROCKET_CLEF_PLAN=0 --plan on` | `plan: on` | `on 48/48 layers (--plan on)` | `be2e77a2…` |
+| `ROCKET_PLAN=0` | `plan: auto (off, ROCKET_PLAN=0)` | `off (ROCKET_PLAN=0)` | `be2e77a2…` |
+| `--device cpu --plan on` | `plan: on` | `skipped (the CPU engine has no plan slots; --plan on)` | `d90c2c33…` |
+
+The five NPU arms are the same JSON as the R3 round (`be2e77a2…`) in 55.9-61.8 s (plan
+58.5 s, legacy 55.9-61.8 s — board noise, as in R2b/R3); the CPU arm is the CPU-dequant
+pack path, not comparable to the int8 arms. `serve` on port 8397 with the default switch
+logged `plan: auto (on)` + `plan seam on 48/48 layers (--plan auto)`, answered
+`/v1/systemone` with `200` and `experts_read=4841`, and was stopped afterwards.
+
+```sh
+# reproduce (board; binary at /root/rocket-r5/rocket-inference)
+cd /root/rocket-r5
+REQ="$(cat /tmp/clef_req.json)"
+env -u ROCKET_CLEF_PLAN -u ROCKET_PLAN taskset -c 0-3 ./rocket-inference decide \
+  --pack-dir /mnt/nvme/models/clef-pack-g128 --request "$REQ" --out default_152.json
+env -u ROCKET_CLEF_PLAN -u ROCKET_PLAN taskset -c 0-3 ./rocket-inference decide \
+  --pack-dir /mnt/nvme/models/clef-pack-g128 --plan off --request "$REQ" --out off_152.json
+env -u ROCKET_PLAN ROCKET_CLEF_PLAN=0 taskset -c 0-3 ./rocket-inference decide \
+  --pack-dir /mnt/nvme/models/clef-pack-g128 --request "$REQ" --out alias0_152.json
+cmp default_152.json off_152.json && cmp default_152.json alias0_152.json
+```

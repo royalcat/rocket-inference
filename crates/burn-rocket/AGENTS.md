@@ -117,7 +117,8 @@ record** with `capture_rows = 0` for the driver's multi-record call (`PlanRecord
 R2b), not for Burn tensors. Clef is that consumer: its `Dense` backend serves the plan's
 two dense slots (the fused q|k|v weight and `o`), and `engine_layer_forward_multi`
 replays one `BlockPlan` per layer (`Mlp::None`, causal, `chunk: 0`) between its norms,
-router and expert stream (`ROCKET_CLEF_PLAN=0` keeps the legacy per-op path). `Backend`'s
+router and expert stream (`--plan off`, or the `ROCKET_CLEF_PLAN=0` alias of it, keeps the
+legacy per-op path). `Backend`'s
 two kernels have defaults (the same `plan::exec` functions), so `EngineOps` is unchanged.
 Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
 bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 13,312 and

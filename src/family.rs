@@ -151,10 +151,17 @@ impl Family {
         matches!(self, Self::Emb2 | Self::Gemma4)
     }
 
-    /// A block-plan executor (`--plan`): qwen3's decoder block and
-    /// EmbeddingGemma 2's text layer each run per extension call.
+    /// A block-plan executor (`--plan`): qwen3's decoder block,
+    /// EmbeddingGemma 2's text layer and Clef-Omni's attention sub-block each
+    /// run per extension call.
     pub fn supports_plan(self) -> bool {
-        matches!(self, Self::Qwen3Embed | Self::Emb2)
+        matches!(self, Self::Qwen3Embed | Self::Emb2 | Self::Clef)
+    }
+
+    /// A family-specific alias of `ROCKET_PLAN` that `--plan auto` also reads
+    /// (Clef's board scripts predate the generic switch).
+    pub fn plan_env_alias(self) -> Option<&'static str> {
+        matches!(self, Self::Clef).then_some("ROCKET_CLEF_PLAN")
     }
 
     /// The f16 embedding/LM-head table (intent and decision keep a large tied table).
