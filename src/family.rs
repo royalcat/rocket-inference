@@ -151,6 +151,12 @@ impl Family {
         matches!(self, Self::Emb2 | Self::Gemma4)
     }
 
+    /// A block-plan executor (`--plan`): qwen3's decoder block and
+    /// EmbeddingGemma 2's text layer each run per extension call.
+    pub fn supports_plan(self) -> bool {
+        matches!(self, Self::Qwen3Embed | Self::Emb2)
+    }
+
     /// The f16 embedding/LM-head table (intent and decision keep a large tied table).
     pub fn supports_embed_f16(self) -> bool {
         matches!(self, Self::Intent | Self::Decision)

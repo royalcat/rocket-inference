@@ -11,6 +11,7 @@ use anyhow::{Result, bail};
 use burn::tensor::DType;
 
 use crate::family::Family;
+use crate::util::plan::{PlanMode, PlanSwitch};
 
 /// Top-level usage text (`rocket-inference help`).
 pub const USAGE: &str = "\
@@ -35,6 +36,9 @@ decision_config.json readout head, or the GGUF architecture of a local *.gguf);
 
 Each stage runs on the CPU or the NPU:
   --device auto|cpu|npu        default placement (default auto)
+  --plan auto|on|off           block-plan executor (qwen3, embeddinggemma;
+                               default auto = on; also ROCKET_PLAN=1/0, which
+                               auto follows; an explicit flag wins)
   --text-device ...            text-backbone projections
   --text-attn-device ...       text-backbone attention (qwen3, embeddinggemma)
   --vision-device ...          vision-tower projections (embeddinggemma)
@@ -116,6 +120,9 @@ placement:
   --device / --text-device / --text-attn-device / --vision-device /
   --vision-attn-device / --decode-device   auto|cpu|npu
   --npu-threads / --npu-dtype / --int8-group / --keep-cpu-weights
+  --plan auto|on|off           block-plan executor (qwen3, embeddinggemma;
+                               default auto = on; ROCKET_PLAN=1/0 overrides
+                               auto, an explicit --plan flag overrides both)
 
 model and memory:
   --model-dir / -hf / --family auto|qwen3|embeddinggemma|intent|gemma4|decision|clef /
@@ -163,6 +170,7 @@ placement / model / memory:
   --vision-attn-device auto|cpu|npu
   --model-dir / -hf / --family / --cpu-backend / --dtype / --quant /
   --npu-threads / --npu-dtype / --int8-group / --defer-towers/--no-defer-towers /
+  --plan auto|on|off (default auto = on; ROCKET_PLAN=1/0 overrides auto) /
   --attn-kernel / --attn-chunk / --chunk / --key-block /
   --vision-attn-kernel / --kv-cache-dir / --kv-cache-mb (qwen3 uses the cache;
   embeddinggemma has no prefix cache because its attention is bidirectional)
@@ -505,6 +513,8 @@ pub struct LoadArgs {
     pub attn_chunk: Option<usize>,
     pub embed_f16: Option<bool>,
     pub embed_int8: Option<bool>,
+    /// `--plan auto|on|off` (block-plan executor: qwen3, embeddinggemma).
+    pub plan: Option<PlanMode>,
     /// `--kv-cache-dir` (prefix K/V cache: Clef-Omni, qwen3 and Gemma 4).
     pub kv_cache_dir: Option<PathBuf>,
     /// `--kv-cache-mb`; `0` = unlimited.
@@ -611,6 +621,9 @@ impl LoadArgs {
         }
         a.embed_f16 = f.take_flag("--embed-f16");
         a.embed_int8 = f.take_flag("--embed-int8");
+        a.plan = f
+            .take_choice("--plan", &["auto", "on", "off"])?
+            .map(|v| PlanMode::parse(&v));
         // Prefix K/V cache. Generic spelling so other models can adopt it; only Clef
         // wires it up today. Env fallbacks apply when the matching flag is absent,
         // and the env budget is ignored unless a cache dir exists.
@@ -751,6 +764,13 @@ impl LoadArgs {
         if self.embed_f16 == Some(true) && self.embed_int8 == Some(true) {
             bail!("--embed-f16 and --embed-int8 select different token tables; pick one");
         }
+        if self.plan.is_some_and(|m| m != PlanMode::Auto) && !family.supports_plan() {
+            bail!(
+                "--plan does not apply to the {} model (it has no block-plan executor; \
+                 only qwen3 and embeddinggemma do)",
+                family.name()
+            );
+        }
         if self.npu_dtype.is_some() && !family.supports_npu_dtype() {
             bail!(
                 "--npu-dtype only applies to the embeddinggemma, gemma4 (QAT) and decision text \
@@ -847,6 +867,7 @@ impl LoadArgs {
             ("--attn-chunk", self.attn_chunk.is_some()),
             ("--npu-threads", self.npu_threads.is_some()),
             ("--keep-cpu-weights", self.keep_cpu.is_some()),
+            ("--plan", self.plan.is_some_and(|m| m != PlanMode::Auto)),
         ] {
             if given {
                 set_by_flags.push(flag);
@@ -941,6 +962,7 @@ impl LoadArgs {
         let attn_kernel = self.attn_kernel.unwrap_or(AttnKernel::Fused);
         let vision_attn_kernel = self.vision_attn_kernel.unwrap_or(AttnKernel::Fused);
         let (embed_f16, embed_int8) = resolve_embed_table(family, self.embed_f16, self.embed_int8)?;
+        let plan = crate::util::plan::resolve(self.plan, family);
 
         Ok(ResolvedLoad {
             model_dir,
@@ -970,6 +992,7 @@ impl LoadArgs {
             attn_chunk: self.attn_chunk.unwrap_or(preset.attn_chunk),
             embed_f16,
             embed_int8,
+            plan,
             kv_cache: self
                 .kv_cache_dir
                 .clone()
@@ -1140,6 +1163,9 @@ pub struct ResolvedLoad {
     pub embed_f16: bool,
     /// Store the tied table as block-wise int8 (`--embed-int8`, the decision default).
     pub embed_int8: bool,
+    /// The block-plan seam switch (`--plan` / `ROCKET_PLAN`); `on` attempts to
+    /// register the executor for the families that have one.
+    pub plan: PlanSwitch,
     /// The disk-backed prefix K/V cache, when `--kv-cache-dir` (or its env fallback)
     /// was given. Only the Clef family installs it today.
     pub kv_cache: Option<crate::util::kv_cache::Options>,
@@ -1260,6 +1286,9 @@ impl ResolvedLoad {
             )
         });
         lines.extend(self.hints.iter().map(|h| format!("hint: {h}")));
+        if self.family.supports_plan() {
+            lines.push(self.plan.line());
+        }
         lines
     }
 
@@ -1475,6 +1504,43 @@ mod tests {
         .unwrap();
         assert!(!r.placement.text);
         assert!(!r.placement.text_attn);
+    }
+
+    #[test]
+    fn plan_resolves_and_is_family_scoped() {
+        // An explicit flag wins and is reported on the startup line.
+        let r = resolve(&["--plan", "off"], Family::Qwen3Embed).unwrap();
+        assert!(!r.plan.on);
+        assert_eq!(r.plan.line(), "plan: off");
+        assert!(r.preset_lines().iter().any(|l| l == "plan: off"));
+        assert!(
+            r.preset_lines()
+                .iter()
+                .any(|l| l.contains("overridden by --plan"))
+        );
+        let r = resolve(&["--plan", "on"], Family::Emb2).unwrap();
+        assert!(r.plan.on);
+        assert_eq!(r.plan.line(), "plan: on");
+        // `auto` is the default. Its arm depends on the test shell's environment
+        // (ROCKET_PLAN), so assert the mode and that a supported family prints a
+        // plan line; the precedence itself is pinned by `util::plan`'s tests.
+        let r = resolve(&[], Family::Qwen3Embed).unwrap();
+        assert_eq!(r.plan.mode, PlanMode::Auto);
+        assert!(r.preset_lines().iter().any(|l| l.starts_with("plan:")));
+        // A family without a plan executor rejects an explicit choice; `auto` is
+        // the generic default and resolves to off without printing a plan line.
+        for family in [
+            Family::Intent,
+            Family::Gemma4,
+            Family::Decision,
+            Family::Clef,
+        ] {
+            assert!(resolve(&["--plan", "on"], family).is_err());
+            assert!(resolve(&["--plan", "off"], family).is_err());
+            let r = resolve(&["--plan", "auto"], family).unwrap();
+            assert!(!r.plan.on);
+            assert!(!r.preset_lines().iter().any(|l| l.starts_with("plan:")));
+        }
     }
 
     #[test]

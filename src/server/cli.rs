@@ -94,6 +94,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 threads: load.npu_threads,
                 text: load.placement.text,
                 attn: load.placement.text_attn,
+                plan: load.plan,
             });
             let (model, cfg) =
                 qwen3_load::load_model(&mut ckpt, load.dtype, load.quant_q8, npu, &device)?;
@@ -136,6 +137,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                 vision_attn: load.placement.vision_attn,
                 int8: load.npu_dtype == crate::cli::NpuDtype::Int8,
                 i8_group: load.int8_group,
+                plan: load.plan,
             });
             let (model, _cfg) = emb2_load::load_model(
                 &model_dir,

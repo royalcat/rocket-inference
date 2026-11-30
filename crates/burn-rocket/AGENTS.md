@@ -79,6 +79,32 @@ Moved here verbatim from the old `README.md` on 2026-11-17 (headings demoted one
   routing. The `RocketCtx`/`RocketFaCtx` compatibility wrappers expose the old
   surface. See `examples/probe.rs` for a runnable smoke test.
 
+**Plan ops (P1/P2 plan seam)**: `plan_register` / `plan_run` run one qwen3 decoder
+block per extension call, and `gemma_plan_register` / `gemma_plan_run` do the same for
+one **EmbeddingGemma 2 text block** (`TextLayer::forward`: pre-norm bidirectional
+attention with qk-norms, the GELU-gated MLP, the PLE residual sub-block and
+`x * layer_scalar`). A qwen3 plan holds four resident `WeightId`s (q|k|v, o, gate|up,
+down), the four RMSNorm gammas, the block geometry and the causal chunk width, and
+`plan_run` replays the block's per-op sequence (`rms_norm -> q|k|v -> qk-norm -> rope ->
+causal attention -> o -> residual -> rms_norm -> gate|up -> silu*up -> down ->
+residual`) with the same kernels the individual ops use, so it is **bit-identical** to
+the per-op path. The Gemma registration takes the ids as a `[9]` f32 tensor (Burn has no
+tensor-of-handles and the op arity is at the extension limit) and the seven norm gammas
++ layer scalar as one `params` tensor (`[5*hidden + 2*head_dim + 1]`); `gemma_plan_run`
+takes the block's per-layer input and the attention chunk width per call and replays
+`rms_norm -> q|k|v -> qk-norm -> v-norm -> rope -> bidirectional attention (sliding
+band or none, whole-sequence or per query chunk) -> o -> residual -> gelu MLP ->
+residual -> PLE gate/gelu/projection/norm -> residual -> layer scalar`, with
+`crate::host::gelu_mul`, `rms_norm_values` (scale-free for `v`), `rope_values` and
+`attention_values`. Activations are f32 (the f32 NPU body); a plan lives for the process
+lifetime, like the weights, and the two families have separate id spaces.
+Gate: `src/bin/plan_selftest.rs` (synthetic block, plan vs the public-op composition,
+bit equality on the device) — board `RESULT: PASS`, qwen3 0 differing of 1,792 and
+270,592 values (dense and chunked attention paths), EmbeddingGemma 2 geometry
+0 differing of 6,656 (s=13, dense) and 279,040 (s=545, chunk 512, ragged tail), sliding
+and full. `stats()` reports `plan_calls`/`plan_values` and
+`gemma_plan_calls`/`gemma_plan_values`.
+
 The ops are **inference-only**: the extension macro generates no autodiff and calling
 them with an autodiff context panics inside Burn. The driver contexts are not
 thread-safe; the extension routes every call through one global engine behind a mutex

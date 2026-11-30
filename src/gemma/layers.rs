@@ -359,6 +359,16 @@ fn npu_lookup(param: &Param<Tensor<2>>) -> Option<burn_rocket::WeightId> {
     guard.as_ref().and_then(|m| m.get(&param.id.val()).copied())
 }
 
+/// The resident NPU weight registered for `param`, if any.
+///
+/// The plan seam (EmbeddingGemma 2 text backbone, `--plan`) needs the
+/// handles themselves: `lin` resolves them by `ParamId` internally, but the
+/// block plan is registered once at load and must name every projection.
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+pub fn npu_weight_id(param: &Param<Tensor<2>>) -> Option<burn_rocket::WeightId> {
+    npu_lookup(param)
+}
+
 /// Generation mode: registered NPU weights are used only inside prefill.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
 static NPU_PREFILL_ONLY: AtomicBool = AtomicBool::new(false);

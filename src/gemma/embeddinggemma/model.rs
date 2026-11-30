@@ -63,6 +63,9 @@ pub struct TextSpec {
     pub hidden_size: usize,
     pub embedding_dim: usize,
     pub ple_dim: usize,
+    /// MLP width; read by the plan registration (NPU builds only).
+    #[cfg_attr(not(all(feature = "npu", target_arch = "aarch64")), allow(dead_code))]
+    pub intermediate_size: usize,
     pub num_layers: usize,
     pub eps: f64,
     pub sliding_window: usize,
@@ -101,6 +104,7 @@ impl TextSpec {
             hidden_size: cfg.hidden_size,
             embedding_dim: cfg.embedding_dim,
             ple_dim: cfg.hidden_size_per_layer_input,
+            intermediate_size: cfg.intermediate_size,
             num_layers: cfg.num_hidden_layers,
             eps: cfg.rms_norm_eps,
             sliding_window: cfg.sliding_window,
@@ -145,6 +149,19 @@ impl RopeTable {
         let cos = self.cos.clone().slice(s![0..s, ..]);
         let sin = self.sin.clone().slice(s![0..s, ..]);
         crate::gemma::layers::rope_apply(x, cos, sin)
+    }
+
+    /// The cos/sin rows `[0, s)` as `[s, head_dim / 2]` — the slice [`apply`]
+    /// uses, for a caller that needs the tables themselves (the plan seam hands
+    /// them to one block-level op instead of the tensor-level [`apply`]).
+    ///
+    /// [`apply`]: Self::apply
+    #[cfg_attr(not(all(feature = "npu", target_arch = "aarch64")), allow(dead_code))]
+    pub fn rows(&self, s: usize) -> (Tensor<2>, Tensor<2>) {
+        (
+            self.cos.clone().slice(s![0..s, ..]),
+            self.sin.clone().slice(s![0..s, ..]),
+        )
     }
 }
 
@@ -406,6 +423,11 @@ pub struct TextLayer {
     post_feedforward_layernorm: RmsNorm,
     ple_block: TextPleBlock,
     layer_scalar: Param<Tensor<1>>,
+    /// Set when the plan seam is active (`--plan` on, f32 body with NPU
+    /// attention and the fused glue): one extension op runs this whole block.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    #[module(skip)]
+    plan: Option<u64>,
 }
 
 impl TextLayer {
@@ -442,7 +464,86 @@ impl TextLayer {
                 .init(device),
             ple_block: TextPleBlock::new(cfg, device),
             layer_scalar: Param::from_tensor(Tensor::ones([1], device)),
+            #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+            plan: None,
         }
+    }
+
+    /// Register this layer's plan (the plan seam, `--plan`).
+    ///
+    /// Returns `false` when any of the nine projections is not a resident NPU
+    /// weight, so the caller leaves that layer on the per-op path. The seven
+    /// norm gammas and `layer_scalar` travel in one `params` tensor and the nine
+    /// weight handles in one `ids` tensor: Burn has no tensor-of-handles and the
+    /// op arity is at the extension limit.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    fn register_plan(&mut self, spec: &TextSpec, ls: &LayerSpec) -> bool {
+        use crate::gemma::layers::npu_weight_id;
+
+        let (Some(q), Some(k), Some(v), Some(o)) = (
+            npu_weight_id(&self.self_attn.q_proj.weight),
+            npu_weight_id(&self.self_attn.k_proj.weight),
+            npu_weight_id(&self.self_attn.v_proj.weight),
+            npu_weight_id(&self.self_attn.o_proj.weight),
+        ) else {
+            return false;
+        };
+        let (Some(gate), Some(up), Some(down)) = (
+            npu_weight_id(&self.mlp.gate_proj.weight),
+            npu_weight_id(&self.mlp.up_proj.weight),
+            npu_weight_id(&self.mlp.down_proj.weight),
+        ) else {
+            return false;
+        };
+        let (Some(ple_gate), Some(ple_proj)) = (
+            npu_weight_id(&self.ple_block.per_layer_input_gate.weight),
+            npu_weight_id(&self.ple_block.per_layer_projection.weight),
+        ) else {
+            return false;
+        };
+
+        let device = self.layer_scalar.val().device();
+        let mut params: Vec<f32> = Vec::with_capacity(5 * spec.hidden_size + 2 * ls.head_dim + 1);
+        for gamma in [
+            self.input_layernorm.gamma.val(),
+            self.post_attention_layernorm.gamma.val(),
+            self.self_attn.q_norm.gamma.val(),
+            self.self_attn.k_norm.gamma.val(),
+            self.pre_feedforward_layernorm.gamma.val(),
+            self.post_feedforward_layernorm.gamma.val(),
+            self.ple_block.post_per_layer_input_norm.gamma.val(),
+            self.layer_scalar.val(),
+        ] {
+            params.extend(
+                gamma
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("plan norm gamma / layer scalar f32"),
+            );
+        }
+        let ids: Vec<f32> = [q, k, v, o, gate, up, down, ple_gate, ple_proj]
+            .iter()
+            .map(|w| w.id() as f32)
+            .collect();
+
+        let id = burn_rocket::gemma_plan_register(
+            Tensor::<1>::from_data(TensorData::new(ids, [9]), &device),
+            Tensor::<1>::from_data(
+                TensorData::new(params, [5 * spec.hidden_size + 2 * ls.head_dim + 1]),
+                &device,
+            ),
+            spec.hidden_size,
+            ls.n_heads,
+            ls.n_kv_heads,
+            ls.head_dim,
+            spec.intermediate_size,
+            spec.ple_dim,
+            spec.sliding_window,
+            ls.sliding,
+            spec.eps,
+        );
+        self.plan = Some(id);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -456,6 +557,17 @@ impl TextLayer {
         eps: f64,
         chunk: usize,
     ) -> Tensor<3> {
+        #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+        if let Some(plan) = self.plan {
+            // A one-record pass: the plan replays this exact block (same kernels,
+            // same order). A batched pass (never used by the embedding paths)
+            // stays on the per-op code below.
+            let [b, s, _] = x.dims();
+            if b == 1 {
+                let (cos, sin) = rope.rows(s);
+                return burn_rocket::gemma_plan_run(x, ple_i, cos, sin, chunk, plan);
+            }
+        }
         let residual = x.clone();
         let t = Instant::now();
         let h = crate::gemma::layers::rms_norm(&self.input_layernorm, x);
@@ -865,6 +977,24 @@ impl TextModel {
         for layer in &mut self.layers {
             layer.self_attn.npu_attn = on;
         }
+    }
+
+    /// Register every text layer's block plan (the plan seam, `--plan`).
+    ///
+    /// Returns `(planned, total)`; a layer whose nine projections are not all
+    /// resident NPU weights stays on the per-op path (and the caller reports the
+    /// count). Only the loader may call this: it requires the packed weights,
+    /// the NPU attention flag and the fused glue to be in place already.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn register_plans(&mut self) -> (usize, usize) {
+        let spec = &self.spec;
+        let mut planned = 0;
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            if layer.register_plan(spec, &spec.layers[i]) {
+                planned += 1;
+            }
+        }
+        (planned, self.layers.len())
     }
 
     /// RoPE tables for the sequence length `max_seq`: sliding and full layers

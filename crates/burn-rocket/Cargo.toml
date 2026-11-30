@@ -32,3 +32,8 @@ burn = { version = "=0.22.0", default-features = false, features = [
 [[example]]
 name = "probe"
 required-features = ["npu"]
+
+# Device gate for the plan seam (synthetic block vs the per-op composition).
+[[bin]]
+name = "plan_selftest"
+required-features = ["npu"]

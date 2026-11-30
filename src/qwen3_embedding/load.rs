@@ -13,6 +13,7 @@ use burn::tensor::TensorData;
 
 use crate::qwen3_embedding::model::{Qwen3Config, Qwen3Embedding};
 use crate::util::checkpoint::{AnyCheckpoint, Checkpoint};
+use crate::util::plan::PlanSwitch;
 use crate::util::rss_mib;
 
 /// NPU stages for qwen3: the projections and the attention are independent.
@@ -22,6 +23,8 @@ pub struct NpuOpts {
     pub threads: usize,
     pub text: bool,
     pub attn: bool,
+    /// Attempt the block-plan seam (`--plan` / `ROCKET_PLAN`).
+    pub plan: PlanSwitch,
 }
 
 pub fn load_model(
@@ -63,6 +66,7 @@ pub fn load_model(
                 dtype,
                 opts.threads,
                 opts.attn,
+                opts.plan,
                 device,
                 t0,
             );
@@ -190,6 +194,7 @@ fn load_npu_projections(
     dtype: DType,
     npu_threads: usize,
     npu_attn: bool,
+    plan: PlanSwitch,
     device: &Device,
     t0: Instant,
 ) -> Result<(Qwen3Embedding, Qwen3Config)> {
@@ -241,6 +246,34 @@ fn load_npu_projections(
     if npu_attn {
         model.set_npu_attn(true);
         println!("NPU: attention offload enabled (n_head=16, n_kv=8, head_dim=128)");
+    }
+
+    // Plan seam (P1): one extension call per decoder block. The executor replays
+    // the block's per-op sequence with the same kernels, so it is bit-identical;
+    // it is only registered for the f32 body with full offload, and anything else
+    // (bf16 body, CPU attention, a cached K/V prefix) keeps the per-op path.
+    // `--plan` (default auto) decides whether to attempt it; `ROCKET_PLAN` is
+    // the A/B override, resolved once in `util::plan`.
+    if plan.on {
+        if dtype == DType::F32 && npu_attn && crate::util::glue::glue() {
+            let chunk = crate::util::causal::causal_chunk();
+            let mut planned = 0usize;
+            for layer in 0..cfg.num_hidden_layers {
+                if model.register_layer_plan(layer, chunk) {
+                    planned += 1;
+                }
+            }
+            println!(
+                "NPU: plan seam on {planned}/{} blocks ({}, chunk {chunk})",
+                cfg.num_hidden_layers,
+                plan.reason()
+            );
+        } else {
+            println!(
+                "NPU: plan seam skipped ({}, needs --dtype f32 + NPU attention + fused glue)",
+                plan.reason()
+            );
+        }
     }
     if dtype == DType::F32 {
         model.embed_table_to_f16();

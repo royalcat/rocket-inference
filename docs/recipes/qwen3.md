@@ -44,6 +44,21 @@ of the CPU time of the CPU-only path.
 come from the model dtype. One-shot runs use the same flags:
 `rocket-inference bench --model-dir $M --text-file data/bench_text.txt --reps 2`.
 
+## Plan seam (`--plan`)
+
+The decoder block runs as one extension call instead of the per-op sequence.
+`--plan auto` is the default and turns the seam **on** for qwen3;
+`--plan off` selects the per-op path. `ROCKET_PLAN=1`/`=0` overrides `auto`
+for A/Bs, and an explicit `--plan on|off` wins over the environment. The seam is
+bit-identical; a run whose body dtype or attention placement cannot register
+prints `NPU: plan seam skipped (...)` and keeps the per-op path. The startup
+output shows the resolved switch as a `plan:` line.
+
+Board, 2,777 tokens, `--device npu --dtype f32`, three samples per arm:
+per-op 65.3 / 64.8 / 66.1 s (42.0–42.9 tok/s) vs plan 46.5 / 47.5 / 47.0 s
+(58.5–59.7 tok/s) — **1.39× wall** — and all six output vectors byte-identical.
+Details: [`../experiments/experiment-log.md`](../experiments/experiment-log.md) §24.
+
 ## Prefix K/V cache (long documents)
 
 `--kv-cache-dir /mnt/nvme/qwen3-kv [--kv-cache-mb 4096]` (env `ROCKET_KV_CACHE_DIR` /

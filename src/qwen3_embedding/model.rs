@@ -186,6 +186,41 @@ impl Qwen3Embedding {
         }
     }
 
+    /// Register one layer's decoder-block plan (the plan seam, `--plan`).
+    /// Returns `false` when the layer cannot be described as a plan (its weights
+    /// are not fully offloaded), so the caller leaves it on the per-op path.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn register_layer_plan(&mut self, layer: usize, causal_chunk: usize) -> bool {
+        let hidden = self.hidden_size();
+        let l = &mut self.layers[layer];
+        let (Some(qkv), Some(gate_up)) = (l.self_attn.qkv_fused, l.mlp.gateup_fused) else {
+            return false;
+        };
+        let (Proj::Npu(o), Proj::Npu(down)) = (&l.self_attn.o_proj, &l.mlp.down_proj) else {
+            return false;
+        };
+        let (o, down) = (*o, *down);
+        let id = burn_rocket::plan_register(
+            l.input_layernorm.gamma.val(),
+            l.post_attention_layernorm.gamma.val(),
+            l.self_attn.q_norm.gamma.val(),
+            l.self_attn.k_norm.gamma.val(),
+            qkv,
+            o,
+            gate_up,
+            down,
+            hidden,
+            l.self_attn.n_heads,
+            l.self_attn.n_kv_heads,
+            l.self_attn.head_dim,
+            l.mlp.intermediate_size,
+            causal_chunk,
+            l.input_layernorm.epsilon,
+        );
+        l.plan = Some(id);
+        true
+    }
+
     pub fn hidden_size(&self) -> usize {
         let [_, d] = self.embed_tokens.weight.shape().dims();
         d
@@ -430,6 +465,11 @@ struct Qwen3Layer {
     mlp: Qwen3Mlp,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
+    /// Set when the plan seam is active (`--plan`): one NPU call runs
+    /// this block instead of the per-op sequence.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    #[module(skip)]
+    plan: Option<u64>,
 }
 
 impl Qwen3Layer {
@@ -443,6 +483,8 @@ impl Qwen3Layer {
             post_attention_layernorm: RmsNormConfig::new(cfg.hidden_size)
                 .with_epsilon(cfg.rms_norm_eps)
                 .init(device),
+            #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+            plan: None,
         }
     }
 
@@ -459,6 +501,19 @@ impl Qwen3Layer {
         prefix: Option<&(Tensor<3>, Tensor<3>)>,
         capture: Option<(&mut kv_cache::Capture, usize, usize)>,
     ) -> Tensor<3> {
+        #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+        if let Some(plan) = self.plan
+            && pos0 == 0
+            && prefix.is_none()
+            && capture.is_none()
+        {
+            // A pass from position 0 with no cached prefix: the plan replays this
+            // exact block (same kernels, same order), one extension op per layer.
+            let [_, s, _] = x.dims();
+            let cos = rope.cos_rows(pos0, s);
+            let sin = rope.sin_rows(pos0, s);
+            return burn_rocket::plan_run(x, cos, sin, plan);
+        }
         let t = Instant::now();
         let residual = x.clone();
         let h = fused_rms_norm(&self.input_layernorm, x);
@@ -563,7 +618,14 @@ impl Qwen3Attention {
                 let v = qkv
                     .slice(s![.., .., qw + kw..qw + kw + vw])
                     .reshape([b, s, kv, d]);
-                (self.q_norm.forward(q), self.k_norm.forward(k), v)
+                // The fused glue kernel, as in the per-projection branch below:
+                // the plan seam replays the block with it, and the two branches
+                // of this function must not use different qk-norm kernels.
+                (
+                    fused_rms_norm(&self.q_norm, q),
+                    fused_rms_norm(&self.k_norm, k),
+                    v,
+                )
             });
 
         #[cfg(not(all(feature = "npu", target_arch = "aarch64")))]

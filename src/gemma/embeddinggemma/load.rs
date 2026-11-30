@@ -20,6 +20,7 @@ use crate::gemma::config::Emb2Config;
 use crate::gemma::embeddinggemma::model::{AudioTowers, Emb2Model, VisionTowers};
 use crate::server::telemetry;
 use crate::util::checkpoint::{AnyCheckpoint, Checkpoint};
+use crate::util::plan::PlanSwitch;
 use crate::util::rss_mib;
 
 /// NPU stages for EmbeddingGemma 2. The text backbone, the attention and the
@@ -45,6 +46,8 @@ pub struct NpuOpts {
     /// readback (and thus the speed) scales with `K / group`. 32 is the most
     /// accurate; wider groups trade accuracy for speed.
     pub i8_group: usize,
+    /// Attempt the block-plan seam (`--plan` / `ROCKET_PLAN`).
+    pub plan: PlanSwitch,
 }
 
 impl NpuOpts {
@@ -206,7 +209,7 @@ pub fn load_model(
             )?;
         }
         if opts.text {
-            return load_npu_text(model, cfg, opts, device);
+            return load_npu_text(model, cfg, opts, dtype, device);
         }
         if opts.attn {
             model.text_mut().set_npu_attn(true);
@@ -614,6 +617,7 @@ fn load_npu_text(
     mut model: Emb2Model,
     cfg: Emb2Config,
     opts: NpuOpts,
+    dtype: DType,
     device: &Device,
 ) -> Result<(Emb2Model, Emb2Config)> {
     // The text projections were packed into resident memory while the store
@@ -623,6 +627,30 @@ fn load_npu_text(
         model.text_mut().set_npu_attn(true);
     }
     crate::gemma::layers::set_npu_glue(true);
+
+    // Plan seam (P2): one extension call per text block. The executor replays the
+    // block's per-op sequence with the same kernels, so a plan run is
+    // bit-identical; only the f32 body with NPU attention and the fused glue
+    // registers (a bf16 body or CPU attention keeps the per-op path, and a
+    // missing packed weight skips just that layer). The int8 text pack is
+    // excluded: its weights live in the int8 registry, not the resident fp16 one
+    // the plan's ids name. `--plan` (default auto) decides whether to attempt it;
+    // `ROCKET_PLAN` is the A/B override, resolved once in `util::plan`.
+    if opts.plan.on {
+        if dtype == DType::F32 && opts.attn && !opts.int8 && crate::util::glue::glue() {
+            let (planned, total) = model.text_mut().register_plans();
+            println!(
+                "text: plan seam on {planned}/{total} layers ({})",
+                opts.plan.reason()
+            );
+        } else {
+            println!(
+                "text: plan seam skipped ({}, needs --dtype f32 + NPU attention + fp16 text + fused glue)",
+                opts.plan.reason()
+            );
+        }
+    }
+
     crate::util::trim_heap();
     Ok((model, cfg))
 }

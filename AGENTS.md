@@ -2551,6 +2551,97 @@ example's `src/qwen3_embedding/model.rs` (`stage_stats`).
   projection tensors by that key after `load_from` has taken the rest.
 - Reverting the board NPU clock: `rmmod rocket && modprobe rocket` (or reboot) restores
   the stock 200 MHz in-tree module; nothing in `/lib/modules` was modified.
+- **Plan seam (P1, 2026-11-29, `plan-layer`)**: `burn_rocket::{plan_register, plan_run}`
+  are the first coarse-granularity ops — one extension call per qwen3 decoder block
+  instead of eight. A plan holds the block's four resident `WeightId`s (q|k|v, o,
+  gate|up, down), the four RMSNorm gammas, the geometry and the causal chunk width;
+  `plan_run(x, cos, sin, plan)` replays the block's per-op sequence with the same
+  kernels (`rms_norm_impl`/`matmul_impl`/`rope_impl`/`attention_impl`/`silu_mul_impl`),
+  so the output is **bit-identical** and the seams stay internal. Registered only for
+  the f32 qwen3 body with `--npu` + NPU attention + fused glue; a cached K/V prefix
+  keeps the layer on the per-op path, and bf16/CPU-attention runs never register.
+  Switch: `--plan auto|on|off` (default `auto` = on since the P3 rollout;
+  `--plan off` or `ROCKET_PLAN=0` selects the per-op path, `ROCKET_PLAN=1` turns
+  `auto` on, and an explicit `--plan on|off` wins over the environment).
+  `ROCKET_PLAN_LOG=1` prints one line per block. Gate:
+  `crates/burn-rocket/src/bin/plan_selftest` (build
+  `-p burn-rocket --target aarch64-unknown-linux-gnu --bin plan_selftest`) compares a
+  plan run against the equivalent public-op composition on the device — board
+  `RESULT: PASS`, at the qwen3 geometry 0 differing of 13,312 (dense) and 1,082,368
+  (chunked s=1,057) values, and on the small fixture 0 of 1,792 / 270,592. The gate
+  binary runs the qwen3 geometry by default (shape args select others).
+  `burn_rocket::stats()` gained `plan_calls`/`plan_values` (the f32 activator traffic
+  the executor still pays). Real-checkpoint gate (board, once refinery stopped):
+  `ROCKET_PLAN=0` vs `1` on `embed --device npu --dtype f32` is **byte-identical** at
+  13 and 2,777 tokens (chunked attention included, repeated in swapped order), with
+  the two arms within board noise on wall (84.8 vs 70.8 s, 74.8 vs 71.8 s) — P1 is a
+  correctness seam, not a speed win. Finding: the fused-qkv branch of
+  `Qwen3Attention::project` called `self.q_norm.forward` (flex `RmsNorm`) while the
+  per-projection branch and the plan use `fused_rms_norm`; the branches are now
+  aligned, which shifts the default qwen3 NPU embedding slightly versus older binaries
+  (13 tokens: cosine 0.99999823, max|d| 0.0155 — same formula, different accumulation
+  order). `ROCKET_GLUE=0` keeps the composite form and never registers a plan.
+  Details: log §22.
+- **Plan seam (P2, 2026-11-30, `plan-layer`): EmbeddingGemma 2 text backbone.** The
+  second family on the seam: `burn_rocket::{gemma_plan_register, gemma_plan_run}` cover one
+  `TextLayer::forward` per extension call — pre-norm bidirectional attention with
+  qk-norms and a sliding band (512) or no mask, the GELU-gated MLP, the PLE residual
+  sub-block and `x * layer_scalar`. The op takes the nine resident `WeightId`s as a
+  `[9]` f32 tensor (no tensor-of-handles, and the arity is at the extension limit) and
+  the seven norm gammas + scalar as one `[5*hidden + 2*head_dim + 1]` params tensor;
+  registration validates every id and its `(K, N)` against the geometry. The executor
+  reuses the P2 values kernels (`rms_norm_values`, scale-free for `v`, `matmul_values`,
+  `rope_values`, `gemma_plan_attention` over `attention_values`, `gelu_mul_values` =
+  `crate::host::gelu_mul`), so it is **bit-identical**; the attention schedule is
+  `TextAttention::forward`'s (whole sequence at/below the chunk width, else query
+  chunks with `k0 = q0 - window`, `k1 = q1 + window` on a sliding layer and the whole
+  key axis on a full one), and the chunk width is passed per run (`--attn-chunk`), not
+  baked into the plan. App side: `gemma::layers::npu_weight_id` (the `ParamId` registry
+  lookup), `RopeTable::rows`, a `#[module(skip)] plan: Option<u64>` on `TextLayer`, and
+  `TextModel::register_plans` called from the emb2 NPU text loader. Registered only when
+  the seam is on (`--plan auto`, the default; `--plan off` / `ROCKET_PLAN=0` off), the
+  body is f32, the text stage is on the NPU, NPU attention is on
+  and the glue is active (`--device npu --dtype f32` on an NPU build); the load prints
+  `text: plan seam on 24/24 layers (--plan auto)` (a layer missing a packed weight is
+  skipped and counted). Gate: `plan_selftest gemma [s] [chunk] [sliding 0|1]` — board
+  `RESULT: PASS`, 0 differing of 6,656 (s=13, one call) / 279,040 (s=545, chunk 512,
+  ragged tail) / 262,144 (s=512, dense at the chunk), sliding and full. The gate covers
+  the resident fp16 pack; `--npu-dtype int8` text keeps the per-op path (its weights live
+  in the int8 registry, not the fp16 one the plan ids name), while `--quant q8` with
+  `--npu` text still packs fp16 and registers. Real model (board,
+  `/root/models/embeddinggemma-2`,
+  `ROCKET_PLAN=0` vs `1`, `--device npu --dtype f32 --attn-chunk 512`): byte-identical
+  (`cmp`) at 14 tokens and at 2,587 tokens (chunked), each pair repeated in swapped
+  order. `stats()` gained `gemma_plan_calls`/`gemma_plan_values`; the qwen3 pair was
+  re-run on the same binary and is still byte-identical (13 and 2,777 tokens, both
+  orders). Details: log §23.
+- **Plan seam (P3 rollout, 2026-11-30, `plan-layer`): the `--plan` flag and the clean
+  A/B.** The env-only switch is now a first-class load flag, `--plan auto|on|off`
+  (default `auto`), listed by `help` and on every embedding command; the startup output
+  gains one `plan:` line next to `placement:`/`preset:` (e.g. `plan: auto (on)`,
+  `plan: off`, `plan: auto (off, ROCKET_PLAN=0)`). Precedence is resolved once in
+  `src/util/plan.rs` (`PlanSwitch`, unit-tested): an explicit `--plan on|off` wins over
+  everything, `ROCKET_PLAN=1`/`=0` overrides `auto` (any value but `0` is on, the
+  historical reading), and `auto` with neither is **on** for the two families with an
+  executor (`Family::supports_plan`: qwen3, embeddinggemma) and off elsewhere.
+  `--plan on|off` is rejected for intent/gemma4/decision/clef (`--plan auto` stays
+  accepted as the generic default); `--plan on` for a supported family whose path cannot
+  register is not an error — the loader prints its skip reason. The resolved switch
+  travels in the two loaders' `NpuOpts` (`plan: PlanSwitch`) instead of each reading the
+  env; their lines now read `NPU: plan seam on 28/28 blocks (--plan auto, chunk 1024)` /
+  `text: plan seam on 24/24 layers (--plan auto)`, and the skip forms name the reason.
+  Measured on an otherwise idle board (cores 0-3, `home-llm-gateway-embed-1` and
+  `-decision-1` stopped, load ~2-8, three samples per arm, all six vectors
+  `cmp`-identical): qwen3 2,777 tokens `--device npu --dtype f32` per-op
+  65.297/64.789/66.092 s (42.5/42.9/42.0 tok/s) vs plan 46.539/47.474/47.018 s
+  (59.7/58.5/59.1 tok/s) = **1.39x wall**; embeddinggemma-2 2,587 tokens
+  `--attn-chunk 512` `forward` 23.22/24.34/24.51 s vs 21.21/22.48/21.65 s = **1.12x**.
+  Under the emb2 plan the per-op stage timers read 0 (the block time sits inside
+  `forward` minus `ple`), as expected. Board gates: default (no flag, no env) registers
+  28/28 and 24/24 and matches `ROCKET_PLAN=0`; `--plan off` and `--plan auto` +
+  `ROCKET_PLAN=0` skip registration and match; `serve` (ports 8399/8390) returns 200 and
+  logs the `plan:`/seam lines. Details: log §24; recipes `docs/recipes/qwen3.md`,
+  `docs/recipes/embeddinggemma2.md`.
 
 ## Vulkan GPU probe (closed, negative; log §13)
 
