@@ -69,6 +69,18 @@ pub struct Phases {
     pub npu_thread: f64,
     pub glue_thread: f64,
     pub read_io_thread: f64,
+    /// The driver's resident int8 matmul phase counters, summed over every context of
+    /// the request (worker-summed except `i8_fanout`, which is per call). They split
+    /// [`Self::npu_thread`] into pack/emit/submit/wait/de-tile, which is what decides
+    /// whether a group-width change or a host kernel is the next lever.
+    pub i8_pack: f64,
+    pub i8_emit: f64,
+    pub i8_submit: f64,
+    pub i8_wait: f64,
+    pub i8_detile: f64,
+    pub i8_fanout: f64,
+    pub i8_calls: u64,
+    pub i8_jobs: u64,
     pub combine: f64,
     pub moe: f64,
     pub qkv: f64,
@@ -252,6 +264,12 @@ pub trait ClefStore: ExpertReader {
     ) -> Result<(std::borrow::Cow<'_, [i8]>, Vec<f32>)>;
     /// `<module>` dequantized to f32 `[n, k]`.
     fn dequant_linear(&self, module: &str, n: usize, k: usize) -> Result<Vec<f32>>;
+    /// The K-group of the resident attention projections (they are packed separately
+    /// from the experts, so a pack may use a wider group for them). Defaults to the
+    /// gate|up group of a v1 pack.
+    fn resident_group(&self) -> usize {
+        self.dims().gu_group
+    }
 }
 
 impl ClefStore for PackDir {
@@ -262,7 +280,7 @@ impl ClefStore for PackDir {
         k: usize,
     ) -> Result<(std::borrow::Cow<'_, [i8]>, Vec<f32>)> {
         use super::st::Dtype;
-        let g = self.dims.group;
+        let g = self.resident_group;
         let ct = self.tensor(&format!("{module}.codes"))?;
         let st = self.tensor(&format!("{module}.scales"))?;
         if ct.dtype != Dtype::I8
@@ -467,11 +485,6 @@ impl<'a> OrderedAcc<'a> {
 // ---------------------------------------------------------------------------------------
 // the reader stream
 
-struct Cmd {
-    layer: usize,
-    experts: Vec<usize>,
-}
-
 struct Item {
     /// Position in the stream (the converters deliver in this order).
     seq: u64,
@@ -480,25 +493,44 @@ struct Item {
     buf: std::result::Result<AlignedBuf, String>,
 }
 
-/// A request's reader thread plus its queues.
+/// One expert read for the reader pool.
+struct Task {
+    seq: u64,
+    layer: usize,
+    expert: usize,
+}
+
+/// A request's reader threads plus its queues.
 struct Stream {
-    cmd_tx: Option<Sender<Cmd>>,
+    /// One task channel per reader (the queue hands experts out round-robin).
+    cmd_tx: Option<Vec<Sender<Task>>>,
     full_rx: Option<Mutex<Receiver<Item>>>,
     free_tx: Option<Sender<AlignedBuf>>,
-    reader: Option<std::thread::JoinHandle<()>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
     converters: Vec<std::thread::JoinHandle<()>>,
     /// The next layer that has not been queued yet (layers are queued in order).
     next_queue: usize,
+    /// The next stream position; assigned by the queue, consumed by the converters'
+    /// in-order ticket.
+    next_seq: u64,
     read_ns: Arc<AtomicU64>,
 }
 
 impl Stream {
-    fn start(reader: Arc<dyn ExpertReader>, depth: usize, consumers: usize) -> Self {
+    fn start(
+        reader: Arc<dyn ExpertReader>,
+        depth: usize,
+        consumers: usize,
+        readers: usize,
+    ) -> Self {
         let depth = depth.max(1);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let readers = readers.max(1);
         let (full_tx, full_rx): (SyncSender<Item>, Receiver<Item>) = mpsc::sync_channel(depth);
         let (free_tx, free_rx) = mpsc::channel::<AlignedBuf>();
-        let conv = if reader.needs_finish() {
+        let free_rx = Arc::new(Mutex::new(free_rx));
+        // Converters unpack when the reader has CPU work to finish (shard store); with a
+        // pool of pack readers they are also the stage that restores the stream order.
+        let unpack = if reader.needs_finish() {
             std::env::var("ROCKET_CLEF_CONVERTERS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -507,52 +539,65 @@ impl Stream {
         } else {
             0
         };
+        let conv = unpack.max(if readers > 1 { 1 } else { 0 });
         // One request's buffers: they are large (an AutoRound record is ~9.4 MB), so
         // they are allocated per request and dropped with the stream rather than kept
         // resident between requests (a pool of `depth + consumers + converters` of
         // them cost ~100 MB idle for no measurable wall win).
-        for _ in 0..depth + consumers + conv {
+        for _ in 0..depth + consumers + conv + readers {
             free_tx.send(reader.new_buffer()).ok();
         }
         let read_ns = Arc::new(AtomicU64::new(0));
-        let ns = read_ns.clone();
-        // Raw items go to the converters when the reader has CPU work to finish.
+        // Raw items go to the converters when there is a CPU half or a pool to reorder.
         let (raw_tx, raw_rx) = mpsc::sync_channel::<Item>(depth);
         let reader_out = if conv > 0 { raw_tx } else { full_tx.clone() };
-        let rd = reader.clone();
-        let handle = std::thread::Builder::new()
-            .name("clef-reader".into())
-            .spawn(move || {
-                let mut seq = 0u64;
-                for cmd in cmd_rx {
-                    for e in cmd.experts {
-                        let Ok(mut buf) = free_rx.recv() else { return };
-                        let t = Instant::now();
-                        let r = rd.read(cmd.layer, e, &mut buf);
-                        ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        let item = Item {
-                            seq,
-                            layer: cmd.layer,
-                            expert: e,
-                            buf: r.map(|()| buf).map_err(|e| format!("{e:#}")),
-                        };
-                        seq += 1;
-                        if reader_out.send(item).is_err() {
-                            return;
+        let mut cmd_txs = Vec::with_capacity(readers);
+        let mut handles = Vec::with_capacity(readers);
+        for i in 0..readers {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<Task>();
+            cmd_txs.push(cmd_tx);
+            let rd = reader.clone();
+            let ns = read_ns.clone();
+            let free_rx = free_rx.clone();
+            let out = reader_out.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("clef-reader-{i}"))
+                    .spawn(move || {
+                        for t in cmd_rx {
+                            let Ok(mut buf) =
+                                free_rx.lock().unwrap_or_else(|p| p.into_inner()).recv()
+                            else {
+                                return;
+                            };
+                            let t0 = Instant::now();
+                            let r = rd.read(t.layer, t.expert, &mut buf);
+                            ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            let item = Item {
+                                seq: t.seq,
+                                layer: t.layer,
+                                expert: t.expert,
+                                buf: r.map(|()| buf).map_err(|e| format!("{e:#}")),
+                            };
+                            if out.send(item).is_err() {
+                                return;
+                            }
                         }
-                    }
-                }
-            })
-            .expect("spawn the expert reader");
+                    })
+                    .expect("spawn the expert reader"),
+            );
+        }
         // Converters: unpack in parallel, deliver in stream order (a layer's items never
-        // overtake the previous layer's last expert).
+        // overtake the previous layer's last expert). With a pool of readers the items
+        // arrive out of order, so a reorder buffer holds the gaps instead of waiting on
+        // the head (a head-of-line wait would deadlock the single converter).
         let raw_rx = Arc::new(Mutex::new(raw_rx));
-        let ticket = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
+        let reorder = Arc::new(Mutex::new((0u64, std::collections::BTreeMap::new())));
         let mut converters = Vec::new();
         for i in 0..conv {
-            let (raw_rx, ticket, full_tx, reader, ns) = (
+            let (raw_rx, reorder, full_tx, reader, ns) = (
                 raw_rx.clone(),
-                ticket.clone(),
+                reorder.clone(),
                 full_tx.clone(),
                 reader.clone(),
                 read_ns.clone(),
@@ -571,15 +616,20 @@ impl Stream {
                                 }
                                 ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             }
-                            let (m, cv) = &*ticket;
-                            let mut g = lock(m);
-                            while *g != it.seq {
-                                g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
-                            }
-                            let sent = full_tx.send(it).is_ok();
-                            *g += 1;
-                            cv.notify_all();
-                            drop(g);
+                            let sent = {
+                                let mut g = lock(&reorder);
+                                let (next, map) = &mut *g;
+                                map.insert(it.seq, it);
+                                let mut sent = true;
+                                while let Some(it) = map.remove(next) {
+                                    if full_tx.send(it).is_err() {
+                                        sent = false;
+                                        break;
+                                    }
+                                    *next += 1;
+                                }
+                                sent
+                            };
                             if !sent {
                                 return;
                             }
@@ -589,20 +639,30 @@ impl Stream {
             );
         }
         Self {
-            cmd_tx: Some(cmd_tx),
+            cmd_tx: Some(cmd_txs),
             full_rx: Some(Mutex::new(full_rx)),
             free_tx: Some(free_tx),
-            reader: Some(handle),
+            readers: handles,
             converters,
             next_queue: 0,
+            next_seq: 0,
             read_ns,
         }
     }
 
     fn queue(&mut self, layer: usize, experts: Vec<usize>) {
         debug_assert_eq!(layer, self.next_queue);
-        if let Some(tx) = &self.cmd_tx {
-            tx.send(Cmd { layer, experts }).ok();
+        if let Some(txs) = &self.cmd_tx {
+            let n = txs.len();
+            for (i, expert) in experts.into_iter().enumerate() {
+                let t = Task {
+                    seq: self.next_seq,
+                    layer,
+                    expert,
+                };
+                self.next_seq += 1;
+                txs[i % n].send(t).ok();
+            }
         }
         self.next_queue = layer + 1;
     }
@@ -610,11 +670,11 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // Unblock the reader wherever it waits (queue full / no free buffer / no command).
+        // Unblock the readers wherever they wait (queue full / no free buffer / no command).
         drop(self.full_rx.take());
         drop(self.free_tx.take());
         drop(self.cmd_tx.take());
-        if let Some(h) = self.reader.take() {
+        for h in self.readers.drain(..) {
             let _ = h.join();
         }
         for h in self.converters.drain(..) {
@@ -638,6 +698,9 @@ pub struct PackEngine {
     workers: Mutex<Vec<Box<dyn ExpertWorker>>>,
     stream: Mutex<Option<Stream>>,
     depth: usize,
+    /// Expert-reader threads (one read at a time each; the command queue hands experts
+    /// out round-robin and the converters restore the stream order).
+    readers: usize,
     speculate: bool,
     keep_bytes: usize,
     /// Resident device bytes at build: the packed attention projections plus every
@@ -666,6 +729,9 @@ impl PackEngine {
         assert!(!workers.is_empty());
         let worker_bo: Vec<usize> = workers.iter().map(|w| w.bo_bytes()).collect();
         let resident_bo_bytes = bo_total(dense.bo_bytes(), &worker_bo);
+        // The load-time pack (the attention projections and the expert slots) is not a
+        // request phase: start the counters clean for the first request.
+        rocket_npu::matmul::phase_reset();
         Self {
             label,
             cfg,
@@ -674,6 +740,7 @@ impl PackEngine {
             workers: Mutex::new(workers),
             stream: Mutex::new(None),
             depth,
+            readers: readers_from_env(),
             speculate,
             keep_bytes: crate::util::mem::clef_keep_scratch_mib() * 1024 * 1024,
             resident_bo_bytes,
@@ -689,7 +756,7 @@ impl PackEngine {
     fn ensure_stream<'a>(&self, g: &'a mut Option<Stream>) -> &'a mut Stream {
         g.get_or_insert_with(|| {
             let consumers = lock(&self.workers).len();
-            Stream::start(self.reader.clone(), self.depth, consumers)
+            Stream::start(self.reader.clone(), self.depth, consumers, self.readers)
         })
     }
 
@@ -949,7 +1016,9 @@ impl LayerEngine for PackEngine {
             }
         };
         self.reader.release_layer(layer);
-        self.reader.release_resident();
+        // The attention projections are streamed from `resident.safetensors` at the top
+        // of every layer, so their pages stay hot: only the whole-request release below
+        // drops them.
         // the next layer's reads overlap the combine's tail, the tap and the attention
         self.hint_layer(layer + 1, s);
         let moe = t_all.elapsed().as_secs_f64();
@@ -986,6 +1055,16 @@ impl LayerEngine for PackEngine {
         };
         let mut p = std::mem::take(&mut *lock(&self.phases));
         p.read_io_thread = read_io;
+        let i8 = rocket_npu::matmul::phase_stats();
+        p.i8_pack = i8.pack_s;
+        p.i8_emit = i8.emit_s;
+        p.i8_submit = i8.submit_s;
+        p.i8_wait = i8.wait_s;
+        p.i8_detile = i8.detile_s;
+        p.i8_fanout = i8.fanout_s;
+        p.i8_calls = i8.calls;
+        p.i8_jobs = i8.jobs;
+        rocket_npu::matmul::phase_reset();
         p.bo_mib = crate::util::mem::bytes_to_mib(self.resident_bo_bytes);
         *lock(&self.last) = Some(p.clone());
         {
@@ -996,7 +1075,9 @@ impl LayerEngine for PackEngine {
             }
         }
         self.dense.trim(self.keep_bytes);
-        self.reader.release_resident();
+        // The resident file holds the streamed attention projections (and, in CPU
+        // modes, the dequantized weights): keep its pages, they are read every layer
+        // and every request. Only the expert files (27 GiB) are dropped per layer.
         if crate::util::mem::mem_log_enabled() {
             eprintln!(
                 "clef: npu BOs {:.0} MiB resident after the trim ({:.0} MiB at build, {} MiB scope)",
@@ -1010,6 +1091,8 @@ impl LayerEngine for PackEngine {
                 "clef phases [{}] tokens={tokens} layers={} experts={} rows={} | wall: moe={:.2}s \
                  qkv={:.2}s oproj={:.2}s attn={:.2}s router={:.2}s combine={:.2}s | thread-s: \
                  read_wait={:.2} rewrite={:.2} quant={:.2} npu={:.2} glue={:.2} read_io={:.2} | \
+                 i8: pack={:.2} emit={:.2} submit={:.2} wait={:.2} detile={:.2} fanout={:.2} \
+                 calls={} jobs={} | \
                  peak_anon={:.0} MiB peak_file={:.0} MiB peak_shmem={:.0} MiB npu_bo={:.0} MiB",
                 self.label,
                 p.layers,
@@ -1027,6 +1110,14 @@ impl LayerEngine for PackEngine {
                 p.npu_thread,
                 p.glue_thread,
                 p.read_io_thread,
+                p.i8_pack,
+                p.i8_emit,
+                p.i8_submit,
+                p.i8_wait,
+                p.i8_detile,
+                p.i8_fanout,
+                p.i8_calls,
+                p.i8_jobs,
                 p.peak_anon_mib,
                 p.peak_file_mib,
                 p.peak_shmem_mib,
@@ -1064,6 +1155,7 @@ impl LayerEngine for PackEngine {
     fn abort_request(&self) {
         *lock(&self.stream) = None;
         *lock(&self.phases) = Phases::default();
+        rocket_npu::matmul::phase_reset();
     }
 }
 
@@ -1429,11 +1521,12 @@ impl ExpertWorker for EmuWorker {
         let Dims {
             hidden: h,
             inter: i,
-            group: g,
+            gu_group: gg,
+            down_group: dg,
         } = self.dims;
         let t0 = Instant::now();
-        let (mut aq, mut a_s) = (vec![0i8; m * h], vec![0f32; m * h / g]);
-        quantize_rows(x, h, g, &mut aq, &mut a_s, false);
+        let (mut aq, mut a_s) = (vec![0i8; m * h], vec![0f32; m * h / gg]);
+        quantize_rows(x, h, gg, &mut aq, &mut a_s, false);
         let mut gu_s = vec![0f32; rec.gu_scales.len()];
         f16_scales_to_f32(rec.gu_scales, &mut gu_s);
         t.quant += t0.elapsed().as_secs_f64();
@@ -1447,7 +1540,7 @@ impl ExpertWorker for EmuWorker {
             rec.gu_codes,
             &gu_s,
             2 * i,
-            g,
+            gg,
             &mut gu,
             false,
         );
@@ -1461,13 +1554,13 @@ impl ExpertWorker for EmuWorker {
         }
         t.glue += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
-        let (mut aq2, mut a_s2) = (vec![0i8; m * i], vec![0f32; m * i / g]);
-        quantize_rows(&act, i, g, &mut aq2, &mut a_s2, false);
+        let (mut aq2, mut a_s2) = (vec![0i8; m * i], vec![0f32; m * i / dg]);
+        quantize_rows(&act, i, dg, &mut aq2, &mut a_s2, false);
         let mut dn_s = vec![0f32; rec.down_scales.len()];
         f16_scales_to_f32(rec.down_scales, &mut dn_s);
         t.quant += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
-        emu_matmul_gw(&aq2, &a_s2, m, i, rec.down_codes, &dn_s, h, g, out, false);
+        emu_matmul_gw(&aq2, &a_s2, m, i, rec.down_codes, &dn_s, h, dg, out, false);
         t.npu += t0.elapsed().as_secs_f64();
         Ok(())
     }
@@ -1487,12 +1580,15 @@ impl EmuDense {
 
 impl Dense for EmuDense {
     fn label(&self) -> String {
-        "int8 g128 W8A8 (host emulation)".into()
+        format!(
+            "int8 {} W8A8 (host emulation)",
+            self.pack.dims().group_label()
+        )
     }
 
     fn qkv(&self, layer: usize, n: &[f32], s: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let (h, d) = (self.cfg.hidden, self.cfg.head_dim);
-        let g = self.pack.dims().group;
+        let g = self.pack.resident_group();
         let (mut aq, mut a_s) = (vec![0i8; s * h], vec![0f32; s * h / g]);
         quantize_rows(n, h, g, &mut aq, &mut a_s, true);
         let pre = format!("thinker.model.layers.{layer}.self_attn.");
@@ -1512,7 +1608,7 @@ impl Dense for EmuDense {
 
     fn o_proj(&self, layer: usize, ctx: &[f32], s: usize) -> Result<Vec<f32>> {
         let (h, kk) = (self.cfg.hidden, self.cfg.heads * self.cfg.head_dim);
-        let g = self.pack.dims().group;
+        let g = self.pack.resident_group();
         let (mut aq, mut a_s) = (vec![0i8; s * kk], vec![0f32; s * kk / g]);
         quantize_rows(ctx, kk, g, &mut aq, &mut a_s, true);
         let name = format!("thinker.model.layers.{layer}.self_attn.o_proj");
@@ -1594,6 +1690,17 @@ pub fn depth_from_env() -> usize {
         .unwrap_or(8)
 }
 
+/// Expert-reader threads (`ROCKET_CLEF_READERS`, default 2). One thread issues one
+/// O_DIRECT read at a time; two keep the NVMe queue busy without thrashing it (four was
+/// measured 2.5x worse on the shared board). The converters restore the stream order.
+pub fn readers_from_env() -> usize {
+    std::env::var("ROCKET_CLEF_READERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&d: &usize| (1..=4).contains(&d))
+        .unwrap_or(2)
+}
+
 /// Build the host-emulation engine over an opened pack.
 pub fn emu_engine(
     pack: Arc<dyn ClefStore>,
@@ -1610,7 +1717,10 @@ pub fn emu_engine(
         .map(|_| Box::new(EmuWorker::new(dims)) as Box<dyn ExpertWorker>)
         .collect();
     PackEngine::new(
-        format!("int8 g{} W8A8 host emulation, streamed experts", dims.group),
+        format!(
+            "int8 {} W8A8 host emulation, streamed experts",
+            dims.group_label()
+        ),
         cfg,
         pack,
         dense,

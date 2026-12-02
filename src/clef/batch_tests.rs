@@ -22,11 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DIMS: Dims = Dims {
-    hidden: 64,
-    inter: 32,
-    group: 32,
-};
+const DIMS: Dims = Dims::uniform(64, 32, 32);
 const VOCAB: usize = 50;
 
 fn cfg() -> TextConfig {
@@ -203,7 +199,7 @@ struct MiniDense {
 impl MiniDense {
     fn new(m: &Mini) -> Self {
         let c = &m.cfg;
-        let g = DIMS.group;
+        let g = DIMS.gu_group;
         let quant = |w: &[f32], n: usize, k: usize| {
             let (mut q, mut s) = (vec![0i8; n * k], vec![0f32; n * k / g]);
             quantize_rows(w, k, g, &mut q, &mut s, false);
@@ -227,7 +223,7 @@ impl MiniDense {
 
     fn mm(&self, layer: usize, which: usize, x: &[f32], s: usize) -> Vec<f32> {
         let (codes, scales, n, k) = &self.w[layer][which];
-        let g = DIMS.group;
+        let g = DIMS.gu_group;
         let (mut aq, mut a_s) = (vec![0i8; s * k], vec![0f32; s * k / g]);
         quantize_rows(x, *k, g, &mut aq, &mut a_s, true);
         let mut out = vec![0f32; s * n];

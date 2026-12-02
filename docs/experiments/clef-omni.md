@@ -1753,3 +1753,114 @@ restored healthy):
 The process now returns to ~50-130 MiB anon between requests; the remaining anon is the
 tokenizer, the head's small f32 tensors (norms/biases), the one store's index and the
 allocator's live heap. Peak during a pass is the f32 activations, unchanged.
+
+## Performance pass 2 (2026-12-02)
+
+Window: `home-llm-gateway-embed-1` / `-decision-1` stopped, 600 MHz module, but the
+board's production transcode was running (`ffmpeg` 175 %, `deposit` 86 %, load 20-32), so
+the absolute walls are inflated and drifted between runs; the interleaved deltas are what
+to read. The packs: g128 (the shipped AutoRound pack) and the g256 RTN pack of
+"clef-pack.md" (format v2).
+
+### Instrumentation
+
+`clef phases` now also prints the driver's resident-int8 counters, reset per request:
+`i8: pack= emit= submit= wait= detile= fanout= calls= jobs=` (worker-summed except
+`fanout`, which is per call). At 174 tokens on the g128 pack, before the host fixes, the
+line read `moe=63.0 attn=12.5`, `fanout=20.6`, `rewrite=71.0` thread-s, `npu=70.9` — the
+per-call pool wake and the expert-slot scatter were as large as the device wait.
+
+### Host-path fixes (all bit-identical)
+
+- `layout::detile_accum_i8_scaled_t` (and the dense `detile_accum_i32`) are NEON: four
+  columns per step, `mul` then `add` (never FMA), with the weight scales transposed once
+  per call into `[ng][N]` so a cube chunk is a contiguous load.
+- `I8Context::run_workers` runs a one-worker context inline (the streamed-expert slots):
+  the pool's wake+join was ~2 ms per call and the stream issues ~10 k per short request.
+  `rewrite_weight` skips the per-refill scope for one worker and scatters its N-tiles with
+  rayon.
+- `Clef`'s `M_CLASSES` ladder is finer above 96 rows (144/160/224/448 added): a 150-row
+  expert bucket was padded to 192 and paid 28 % more readback.
+- `ROCKET_CLEF_READERS` (default 2): the reader pool hands experts out round-robin and
+  the converters reorder through a map (a head-of-line wait deadlocks the single reorder
+  thread when items arrive out of order). `CLEF_PACK_CACHE=1` keeps the buffered pages
+  instead of `fadvise(DONTNEED)` per read.
+- The resident attention file is no longer dropped per layer or per request; the
+  streamed projections read it every layer.
+
+150-token request, g128 pack, plan on, same window: readers 1 -> 2: `moe` 50.3 -> 41.0 s,
+`read_io` 51.7 -> 80.5 thread-s; readers 4: 102.8 s (`read_io` 398.7 thread-s) — the
+board's NVMe thrashes. `fanout` fell 20.6 -> 0.3 s and `rewrite` 71 -> 48-49 thread-s.
+
+### Streamed attention projections
+
+The 48 layers' fused q|k|v and `o` weights used to be resident (927 MiB of BOs). They are
+now two slots (19.3 MiB) rewritten from `resident.safetensors` at the top of each layer;
+`npu_bo` at build 941 -> **33 MiB**, after a request 225 MiB, peak anon 167-185 MiB. The
+48 rewrites cost ~2-5 s per request inside `attn` on this loaded window; the file pages
+stay cached (peak_file ~0.9 GiB).
+
+### The g256 pack
+
+`clef-pack` format v2 (see `clef-pack.md`): per-section groups (`gu_group`,
+`down_group`), a separate `resident_group` for the attention projections, per-tensor
+source groups read from the scales shapes, and bf16 token tables. The g256 source is an
+AutoRound 0.17 RTN export of the BF16 thinker on the dev host (CPU, `--alg_configs rtn
+--iters 0`, peak RAM 38.8 GB, 12 min of block quantization); pack build 40 s, verify 27-32 s.
+Weight fidelity vs BF16 (`--compare-bf16`, layer 0): q/k/v/o cosine 0.999946-0.999968,
+experts 0.999966-0.999975, `rms rel` 0.7-1.0 % — at least as close as the original g128
+AutoRound pack. Resident file 1.51 GiB (was 2.06 GiB with f32 tables), lm_head 0.58 GiB.
+
+### The g256 answer gate (board, g128 vs g256, `ROCKET_CLEF_READERS=2`)
+
+`checkout-errors` (295 tokens): department **technical** in both, max |dp| **0.0127**;
+urgency score 1.8781 -> 1.8787; outage p(true) 0.9547 -> 0.9533.
+`long-incident` (800 tokens): owner **payments** in both, max |dp| **0.0129**; severity
+score 2.2406 -> 2.2492; double_charge 0.9690 -> 0.9692; owners_assigned 0.0163 ->
+0.0161. Every top-1 is unchanged; the choice probability moves ~1.3 %, which is the same
+size as the int8 pack's own drift vs the f32 oracle on these records (0.0100/0.0136), so
+the RTN g256 pack sits inside the existing band. The two packs in the same 800-token
+window: `moe` 71.8 -> 53.1 s (-26 %), `npu` 131.6 -> 91.0 thread-s (-31 %), `detile`
+56.0 -> 28.1 (-50 %), `rewrite` 59.5 -> 44.6, `attn` 41.6 -> 34.6 s (-17 %); `read_io`
+is unchanged (same bytes). A tuned AutoRound run (SignRound instead of `--alg_configs
+rtn --iters 0`) is expected to shrink the 1.3 % shift before g512/384 is considered.
+### g512/256: the rung passes with a single-pass source
+
+- `--group_size 512` does not divide the down projection's K=768, so AutoRound falls back
+  to **384**, and its 384 export is corrupt: dequantizing the export's `down_proj`
+  directly gives cosine 0.99994 on K 0..383 and **0.673** on K 384..767 (whole tensor
+  0.837 vs BF16); the packer's `--compare-bf16` reports the same. It is an AutoRound/export
+  bug, not a packer bug (g256 and g512 export correctly).
+- A `--layer_config` down override must use the **model's** spelling
+  (`thinker.model.language_model.layers.*.mlp.experts.*.down_proj`): the checkpoint
+  spelling (`thinker.model.layers.*`) silently matches nothing, so both the first 384 and
+  the first 256 attempts left down at the 384 fallback. The corrected run
+  (`--group_size 512`, model-spelled `down=256`) exports down at g256 (direct dequant
+  cosine 0.999953) and gate|up/attention at g512.
+- Weight report vs BF16: q/k/v/o 0.999934-0.999960, experts 0.999958-0.999975;
+  `rms rel` 0.7-1.1 % — the same band as g256 and g128.
+- Answer gate (dev-host emulation; it is bit-identical to the board NPU path — the g256
+  emu reproduced the board g256 numbers exactly, 0.0127 / 1.8787 / 0.9533):
+  `checkout-errors` top-1 unchanged, max |dp| **0.0042**, urgency score 0.0058, outage
+  0.0033; `long-incident` owner top-1 unchanged, max |dp| **0.0026**, severity score
+  0.049, double_charge 0.0029, owners_assigned 0.0014. The choice probabilities are
+  inside the 5e-3 target and better than the g256 pack (0.0127/0.0129). Requantizing the
+  g256 source to 512/256 instead is the bad route (0.0373).
+- Pack: 29.4 GiB, 55 files, groups 512/256/512, build ~1 min, verify 22 s. On the board
+  the compute path is the fastest of the three packs: `npu` thread-s **28.3** (295 tok) /
+  **78.3** (800 tok) vs g256's 39.8/91.0 and g128's 54.4/131.6; `detile` 5.2/18.2 vs
+  8.8/28.1 and 17.8/56.0. The 800-token wall (116.6 s) is not comparable: that window's
+  disk was saturated (read_io 228 thread-s, `ffmpeg`/`deposit`), so the run was read-bound
+  rather than compute-bound. The board answers match the emulation exactly on both records
+  (295: 0.0042 / 1.8839 / 0.9514; 800: 0.0026 / 2.2899 / 0.9661), so the emu remains a
+  bit-identical gate for pack experiments.
+
+### Measured so far (board, loaded window; deltas only)
+
+| case | before | after host fixes | readers=2 |
+|---|---|---|---|
+| 174-token moe | 63.0 s | 50.3 s | 41.0 s |
+| 174-token attn | 12.5 s | 10.9 s | 8.5 s |
+| i8 fanout | 20.6 s | 0.3 s | 0.4 s |
+| i8 rewrite | 71.0 s | 49.3 s | 47.7 s |
+| build / live `npu_bo` | 941 / 1127 MiB | 33 / 225 MiB | 33 / 225 MiB |

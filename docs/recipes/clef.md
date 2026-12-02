@@ -20,8 +20,12 @@ An optional repacked copy (`--pack-dir`) reads faster; it is never created autom
 ## Serve
 
 ```sh
-# board, NPU
+# board, NPU, int8 AutoRound checkpoint streamed directly
 rocket-inference serve -hf moeshawky/clef-omni-int8-autoround --device npu \
+    --max-tokens 4096 --port 8385
+
+# board, NPU, repacked (faster; see "Packs")
+rocket-inference serve --pack-dir /mnt/nvme/models/clef-pack-g256 --device npu \
     --max-tokens 4096 --port 8385
 
 # any host, CPU
@@ -43,7 +47,7 @@ rocket-inference decide --model-dir /path/to/clef-omni \
 | Stage | Where | Why |
 |---|---|---|
 | thinker (48 MoE layers) | NPU with the int8 checkpoint, otherwise CPU (f32) | the 66 GiB model does not fit in memory, so experts are streamed from disk one layer at a time |
-| attention projections | NPU, int8, resident (about 0.9 GiB) | row-independent matmuls |
+| attention projections | NPU, int8, streamed through two rewrite slots (19 MiB of BOs) | row-independent matmuls |
 | attention scores, router, norms, head | CPU | no NPU kernel yet |
 | vision / audio towers | opened on the first request that needs them | about 1 GiB and 1.2 GiB of NPU buffers |
 
@@ -51,12 +55,30 @@ With a BF16 checkpoint the program runs on the CPU and prints a `hint:` line tha
 
 ## What it trades away
 
-- Latency: every pass has a floor of about 30 s on the board, because every expert in a layer
-  gets used. A 300-token record takes about 52 s.
+- Latency: every pass reads all 128 experts of every layer (~27 GiB), so short records have
+  a disk floor of about 25-45 s on the board (two reader threads by default). A 300-token
+  record was ~35-40 s and an 800-token one ~53 s of MoE on a loaded board with the g256 pack;
+  the live embedding/decision services share the NPU and the disks.
 - Exact weights: the int8 checkpoint is within about 0.01–0.03 of the BF16 probabilities, with
   the same top choice on every checked question.
-- Memory is held low (under 1 GiB of RAM) by reading from the disk, so a slow disk slows
-  every request.
+- Memory is held low (under 1 GiB of anonymous RAM) by reading from the disk, so a slow
+  disk slows every request.
+
+## Packs
+
+`rocket-inference clef-pack` (hidden command) turns an AutoRound export into the streaming
+format; `docs/experiments/clef-pack.md` has the format and the AutoRound commands.
+
+| pack | experts | accuracy | when |
+|---|---|---|---|
+| AutoRound g128 (the checkpoint's own) | 4.57 MiB/expert | the reference; top-1 all fixtures, max |dp| 0.0136 vs the f32 oracle | the shipped default |
+| g256 RTN from BF16 | 4.71 MiB/expert | top-1 unchanged vs g128, max |dp| 0.0127-0.0129, scores within 0.009 | ~26 % less MoE, ~17 % less attention in the same window |
+| g512/256 (single-pass AutoRound) | same bytes | top-1 unchanged, max |dp| 0.0026-0.0042 on the choice questions, scores within 0.05, noul within 0.003 | the fastest measured; use `--group_size 512` with a model-spelled `down=256` layer override (see `clef-pack.md`) |
+
+`ROCKET_CLEF_READERS=2` (default) parallelizes the expert reads; 4 was measured worse on
+the shared board. `CLEF_PACK_CACHE=1` keeps the buffered pages instead of dropping them
+(only useful when the pack fits the page cache). `ROCKET_CLEF_DEPTH` and
+`ROCKET_CLEF_CONSUMERS` are unchanged.
 
 ## Tune it
 

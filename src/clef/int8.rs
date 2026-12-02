@@ -67,8 +67,14 @@ pub fn f16_scales_to_f32(src: &[u16], dst: &mut [f32]) {
 
 /// Row counts of the NPU matmul shape classes. The driver caches one scratch per exact
 /// `(M,K,N,group)`, so a call's rows are padded up to a class (and chunked at the largest)
-/// to keep the number of distinct shapes small (<= 14 per weight shape).
-pub const M_CLASSES: [usize; 14] = [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512];
+/// to keep the number of distinct shapes small. The ladder is ~1/8 apart above 96 rows:
+/// a coarse step is not free, because the padded rows are read back and scaled exactly
+/// like real ones (a 150-row expert bucket paid 28 % at the old 128/192 split). A batch
+/// uses a handful of these classes, not all of them.
+pub const M_CLASSES: [usize; 24] = [
+    4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384,
+    448, 512,
+];
 pub const CHUNK_ROWS: usize = 512;
 
 /// Smallest class that holds `m` rows (`m <= CHUNK_ROWS`).

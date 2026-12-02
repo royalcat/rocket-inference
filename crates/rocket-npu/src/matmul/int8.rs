@@ -539,6 +539,17 @@ impl I8Context {
                 return Err(Error::tiling("int8/weight-layout"));
             }
         }
+        // One worker (the streamed-expert slots): no scope, and the tiles go out in
+        // parallel. Thousands of these run per pass, so a thread spawn per refill is
+        // worth avoiding and the scatter's tiles are independent.
+        if plans.len() == 1 {
+            let (n0, _nsub, plan) = &plans[0];
+            let bo = &mut w.bos[0];
+            bo.prep(0)?;
+            scatter_weight_slice(plan, i8_words(bo), &b[*n0 * k..], k);
+            bo.fini()?;
+            return Ok(());
+        }
         let results: Vec<Result<()>> = thread::scope(|scope| {
             let handles: Vec<_> = plans
                 .iter()
@@ -607,6 +618,33 @@ impl I8Context {
             }
         }
 
+        // The group-wise de-tile reads the four weight scales of a cube chunk; the
+        // caller's `[N, ng]` layout strides them by `ng`, so transpose once per call
+        // into `[ng, N]` (the per-element arithmetic is unchanged and bit-identical).
+        let bt: Vec<f32> = if ng > 0 {
+            let mut bt = vec![0f32; n * ng];
+            for col in 0..n {
+                for gi in 0..ng {
+                    bt[gi * n + col] = b_scale[col * ng + gi];
+                }
+            }
+            bt
+        } else {
+            Vec::new()
+        };
+        let bt: &[f32] = &bt;
+        // A one-worker context (the streamed-expert slots) runs inline: the pool's
+        // wake+join was ~2 ms per call on the loaded board and the expert stream issues
+        // thousands of them. The kernels are the same, so the result is bit-identical.
+        if workers.len() == 1 {
+            let worker = &mut workers[0];
+            let t_pack = Instant::now();
+            worker.pack_input(k, a)?;
+            add_ns(&PH_PACK, t_pack);
+            worker.compute(m, k, n, ng, a_scale, bt, n, &w.bos[0])?;
+            PH_CALLS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let t_scope = Instant::now();
         let slowest = AtomicU64::new(0);
         let slowest_ref = &slowest;
@@ -624,7 +662,7 @@ impl I8Context {
                             let t_pack = Instant::now();
                             worker.pack_input(k, a)?;
                             add_ns(&PH_PACK, t_pack);
-                            worker.compute(m, k, n, ng, a_scale, b_scale, wt)
+                            worker.compute(m, k, n, ng, a_scale, bt, n, wt)
                         })();
                         slowest_ref.fetch_max(t_w.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         *slot = Some(r);
@@ -751,6 +789,7 @@ impl Worker {
     }
 
     /// Wait for the batch queued in buffer `buf`, then de-tile and accumulate it.
+    #[allow(clippy::too_many_arguments)]
     fn drain(
         &mut self,
         buf: usize,
@@ -758,7 +797,8 @@ impl Worker {
         plan: &Plan,
         ng: usize,
         a_scale: &[f32],
-        b_scale: &[f32],
+        bt: &[f32],
+        bt_n: usize,
     ) -> Result<()> {
         let dense = ng == 0;
         let t_wait = Instant::now();
@@ -773,7 +813,7 @@ impl Worker {
                 if dense {
                     layout::detile_accum_i32(&mut self.iacc, self.nsub, slot, m0, n0, mtile, ntile);
                 } else {
-                    layout::detile_accum_i8_scaled(
+                    layout::detile_accum_i8_scaled_t(
                         &mut self.facc,
                         self.nsub,
                         slot,
@@ -781,7 +821,12 @@ impl Worker {
                         n0,
                         mtile,
                         ntile,
-                        |row, col| a_scale[row * ng + g] * b_scale[(n0_base + col) * ng + g],
+                        a_scale,
+                        bt,
+                        bt_n,
+                        n0_base,
+                        ng,
+                        g,
                     );
                 }
             }
@@ -798,7 +843,8 @@ impl Worker {
         _n: usize,
         ng: usize,
         a_scale: &[f32],
-        b_scale: &[f32],
+        bt: &[f32],
+        bt_n: usize,
         wt: &Bo,
     ) -> Result<()> {
         let plan = self.plan;
@@ -884,7 +930,7 @@ impl Worker {
                         // The batch just queued runs while the previous one is
                         // read back and de-tiled.
                         if let Some((buf, m_prev)) = pending.take() {
-                            self.drain(buf, &m_prev, &plan, ng, a_scale, b_scale)?;
+                            self.drain(buf, &m_prev, &plan, ng, a_scale, bt, bt_n)?;
                         }
                         pending = Some((cur, std::mem::take(&mut meta)));
                         meta = Vec::with_capacity(BATCH);
@@ -896,7 +942,7 @@ impl Worker {
             }
         }
         if let Some((buf, m_prev)) = pending.take() {
-            self.drain(buf, &m_prev, &plan, ng, a_scale, b_scale)?;
+            self.drain(buf, &m_prev, &plan, ng, a_scale, bt, bt_n)?;
         }
         let _ = k;
         Ok(())
@@ -924,24 +970,31 @@ fn plan_for(canon_mt: usize, m: usize, k: usize, n: usize, group: usize) -> Resu
 /// Scatter one worker's `[nsub, K]` slice of codes into its weight BO words
 /// (`(N/32, K/32, 32, 32)` per K-tile). Shared by pack and rewrite.
 fn scatter_weight_slice(plan: &Plan, words: &mut [i8], b: &[i8], k: usize) {
-    for ni in 0..plan.nnt {
-        let n0 = ni * plan.nt;
-        let ntile = plan.n_tile(ni);
-        for ki in 0..plan.nkt {
-            let k0 = ki * plan.kt;
-            let ktile = plan.k_tile(ki);
-            let off = (ni * plan.nkt + ki) * plan.wt_slot;
-            layout::wt_scatter_tile_i8(
-                &mut words[off..off + plan.wt_slot],
-                b,
-                k,
-                n0,
-                k0,
-                ntile,
-                ktile,
-            );
-        }
-    }
+    use rayon::prelude::*;
+    // N-tiles are disjoint slices of the BO; a refill of a streamed expert slot is
+    // 4.7 MB and runs on every expert, so the tiles are scattered in parallel.
+    let chunk = plan.nkt * plan.wt_slot;
+    words[..plan.nnt * chunk]
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ni, w)| {
+            let n0 = ni * plan.nt;
+            let ntile = plan.n_tile(ni);
+            for ki in 0..plan.nkt {
+                let k0 = ki * plan.kt;
+                let ktile = plan.k_tile(ki);
+                let off = ki * plan.wt_slot;
+                layout::wt_scatter_tile_i8(
+                    &mut w[off..off + plan.wt_slot],
+                    b,
+                    k,
+                    n0,
+                    k0,
+                    ntile,
+                    ktile,
+                );
+            }
+        });
 }
 
 fn sig_from(plan: &Plan, n0: usize, nsub: usize, wt_bytes: usize) -> Sig {

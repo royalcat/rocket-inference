@@ -3,3 +3,6 @@
 vendor/
 __pycache__/
 *.pyc
+
+# locally prepared model artifacts (large, never committed)
+/models/

@@ -13,6 +13,7 @@ pub mod autoround;
 pub mod build;
 pub mod format;
 pub mod reader;
+pub mod requant;
 
 #[allow(unused_imports)]
 pub use reader::{PackDir, PackedExperts, PackedWeights};
@@ -60,6 +61,16 @@ pub struct ModelInfo {
     pub experts: usize,
     pub moe_intermediate: usize,
     pub group: usize,
+    /// Format v2: the gate|up K-group (falls back to `group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gu_group: Option<usize>,
+    /// Format v2: the down K-group (falls back to `gu_group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_group: Option<usize>,
+    /// Format v2: the K-group of the resident attention projections (falls back to
+    /// `gu_group`). They are requantized separately, so they may differ from the experts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_group: Option<usize>,
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
@@ -138,18 +149,22 @@ impl Manifest {
         if self.format != FORMAT_NAME {
             bail!("manifest format `{}` is not `{FORMAT_NAME}`", self.format);
         }
-        if self.version != format::FORMAT_VERSION {
+        if self.version < format::MIN_FORMAT_VERSION || self.version > format::FORMAT_VERSION {
             bail!(
-                "manifest version {} unsupported (this build reads {})",
+                "manifest version {} unsupported (this build reads {}..={})",
                 self.version,
+                format::MIN_FORMAT_VERSION,
                 format::FORMAT_VERSION
             );
         }
         let m = &self.model;
+        let gu_group = m.gu_group.unwrap_or(m.group);
+        let down_group = m.down_group.unwrap_or(gu_group);
         let dims = format::Dims {
             hidden: m.hidden,
             inter: m.moe_intermediate,
-            group: m.group,
+            gu_group,
+            down_group,
         };
         dims.validate()?;
         let l = dims.layout();

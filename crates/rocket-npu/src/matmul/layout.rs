@@ -484,10 +484,25 @@ pub fn detile_accum_i32(
             let src = &slot[base..base + 4 * rb];
             for (r, sv) in src.as_chunks::<4>().0.iter().enumerate() {
                 let d = &mut acc[(m0 + r0 + r) * n + n0 + g * 4..][..4];
-                d[0] += sv[0] as i64;
-                d[1] += sv[1] as i64;
-                d[2] += sv[2] as i64;
-                d[3] += sv[3] as i64;
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use core::arch::aarch64::*;
+                    // SAFETY: `sv` is four i32 and `d` four i64; the widening adds cover
+                    // exactly those lanes.
+                    unsafe {
+                        let v = vld1q_s32(sv.as_ptr());
+                        let p = d.as_mut_ptr();
+                        vst1q_s64(p, vaddq_s64(vld1q_s64(p), vmovl_s32(vget_low_s32(v))));
+                        vst1q_s64(p.add(2), vaddq_s64(vld1q_s64(p.add(2)), vmovl_high_s32(v)));
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    d[0] += sv[0] as i64;
+                    d[1] += sv[1] as i64;
+                    d[2] += sv[2] as i64;
+                    d[3] += sv[3] as i64;
+                }
             }
         }
         r0 += rb;
@@ -535,6 +550,98 @@ pub fn detile_accum_i8_scaled(
         for col in full * 4..ntile {
             acc[(m0 + row) * n + n0 + col] +=
                 scale(m0 + row, n0 + col) * slot[out_idx_i8(h, col + 1, row + 1)] as f32;
+        }
+    }
+}
+
+/// [`detile_accum_i8_scaled`] over caller-supplied scale slices.
+///
+/// `bt` is the `[ng, bt_n]` transpose of the `[N, ng]` weight-scale matrix, and
+/// `col_base` is this worker's first column in it, so the four weight scales of a cube
+/// chunk are one contiguous load instead of four strided gathers. The arithmetic is
+/// element-for-element the same as the closure form — `(a * b) * p` then add, never a
+/// fused multiply-add — so the result is bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn detile_accum_i8_scaled_t(
+    acc: &mut [f32],
+    n: usize,
+    slot: &[i32],
+    m0: usize,
+    n0: usize,
+    mtile: usize,
+    ntile: usize,
+    a_scale: &[f32],
+    bt: &[f32],
+    bt_n: usize,
+    col_base: usize,
+    ng: usize,
+    g: usize,
+) {
+    let h = mtile;
+    const RB: usize = 16;
+    let full = ntile / 4;
+    let mut r0 = 0;
+    while r0 < mtile {
+        let rb = RB.min(mtile - r0);
+        for gi in 0..full {
+            let base = gi * h * 4 + 4 * r0;
+            let src = &slot[base..base + 4 * rb];
+            let c = n0 + gi * 4;
+            let bo = g * bt_n + col_base + c;
+            let b = &bt[bo..bo + 4];
+            detile4_scaled(acc, n, src, m0 + r0, c, rb, a_scale, b, ng, g);
+        }
+        r0 += rb;
+    }
+    for row in 0..mtile {
+        for col in full * 4..ntile {
+            let s = a_scale[(m0 + row) * ng + g] * bt[g * bt_n + col_base + n0 + col];
+            acc[(m0 + row) * n + n0 + col] += s * slot[out_idx_i8(h, col + 1, row + 1)] as f32;
+        }
+    }
+}
+
+/// The 4-column inner loop of [`detile_accum_i8_scaled_t`]: `rb` rows, each a
+/// `[4]` int32 chunk. NEON on aarch64, scalar elsewhere (bit-identical).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn detile4_scaled(
+    acc: &mut [f32],
+    n: usize,
+    src: &[i32],
+    row0: usize,
+    c: usize,
+    rb: usize,
+    a_scale: &[f32],
+    b: &[f32],
+    ng: usize,
+    g: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `src` holds `rb` chunks of four i32, `b` four f32 and each destination
+        // row `row0 + r` covers `c..c + 4` of `acc` (the caller's cube geometry).
+        unsafe {
+            let bv = vld1q_f32(b.as_ptr());
+            for r in 0..rb {
+                let sv = src.as_chunks::<4>().0.get_unchecked(r);
+                let p = vcvtq_f32_s32(vld1q_s32(sv.as_ptr()));
+                let a = vdupq_n_f32(*a_scale.get_unchecked((row0 + r) * ng + g));
+                let v = vmulq_f32(vmulq_f32(a, bv), p);
+                let d = acc.as_mut_ptr().add((row0 + r) * n + c);
+                vst1q_f32(d, vaddq_f32(vld1q_f32(d), v));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (r, sv) in src.as_chunks::<4>().0.iter().take(rb).enumerate() {
+            let a = a_scale[(row0 + r) * ng + g];
+            let d = &mut acc[(row0 + r) * n + c..][..4];
+            for j in 0..4 {
+                d[j] += (a * b[j]) * (sv[j] as f32);
+            }
         }
     }
 }
@@ -1326,5 +1433,36 @@ mod tf32_tests {
         plain[(m0 + 2) * n + n0 + 1] = 7.0;
         detile_accum_f32(&mut plain, n, &slot, m0, n0, mt, nt);
         assert_eq!(plain, acc);
+    }
+
+    #[test]
+    fn the_transposed_scale_de_tile_matches_the_closure_form() {
+        let (n, nsub, ng, g) = (40usize, 24usize, 3usize, 1usize);
+        let b: Vec<f32> = (0..n * ng).map(|i| 0.01 + i as f32 * 0.003).collect();
+        let mut bt = vec![0f32; ng * n];
+        for c in 0..n {
+            for k in 0..ng {
+                bt[k * n + c] = b[c * ng + k];
+            }
+        }
+        let a: Vec<f32> = (0..8 * ng).map(|i| 0.5 + i as f32 * 0.25).collect();
+        // n0 is the tile's offset inside the worker's slice, col_base its offset in `b`;
+        // nt is ragged so the scalar tail is exercised too.
+        let (mt, nt, m0, n0, col_base) = (5usize, 9usize, 2usize, 4usize, 8usize);
+        let mut slot = vec![0i32; (nt.div_ceil(4)) * mt * 4];
+        for row in 0..mt {
+            for col in 0..nt {
+                slot[out_idx_i8(mt, col + 1, row + 1)] = (row * 13 + col * 7) as i32 - 50;
+            }
+        }
+        let mut want = vec![0f32; (m0 + mt + 1) * nsub];
+        let mut got = want.clone();
+        detile_accum_i8_scaled(&mut want, nsub, &slot, m0, n0, mt, nt, |row, col| {
+            a[row * ng + g] * b[(col_base + col) * ng + g]
+        });
+        detile_accum_i8_scaled_t(
+            &mut got, nsub, &slot, m0, n0, mt, nt, &a, &bt, n, col_base, ng, g,
+        );
+        assert_eq!(got, want);
     }
 }

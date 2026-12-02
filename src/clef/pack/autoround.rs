@@ -223,10 +223,62 @@ impl Source {
         &self.files
     }
 
+    /// The checkpoint's spelling of `name`.
+    ///
+    /// `moeshawky/clef-omni-int8-autoround` stores the thinker's text tower as
+    /// `thinker.model.layers.*` (and the towers as `thinker.visual.*` /
+    /// `thinker.audio_tower.*`), while a `transformers>=5` model (and an AutoRound
+    /// export written from one) names the same tensors
+    /// `thinker.model.language_model.layers.*` / `thinker.model.visual.*` /
+    /// `thinker.model.audio_tower.*`. The pack keeps the checkpoint spelling; the
+    /// source may use either, so both are accepted.
+    fn aliases(name: &str) -> Vec<String> {
+        let mut v = Vec::new();
+        let mut push = |a: String| {
+            if a != name {
+                v.push(a);
+            }
+        };
+        if let Some(rest) = name.strip_prefix("thinker.model.language_model.") {
+            push(format!("thinker.model.{rest}"));
+        } else if let Some(rest) = name.strip_prefix("thinker.model.")
+            && (rest.starts_with("layers.")
+                || rest.starts_with("embed_tokens")
+                || rest.starts_with("norm"))
+        {
+            push(format!("thinker.model.language_model.{rest}"));
+        }
+        if let Some(rest) = name.strip_prefix("thinker.model.visual.") {
+            push(format!("thinker.visual.{rest}"));
+        } else if let Some(rest) = name.strip_prefix("thinker.visual.") {
+            push(format!("thinker.model.visual.{rest}"));
+        }
+        if let Some(rest) = name.strip_prefix("thinker.model.audio_tower.") {
+            push(format!("thinker.audio_tower.{rest}"));
+        } else if let Some(rest) = name.strip_prefix("thinker.audio_tower.") {
+            push(format!("thinker.model.audio_tower.{rest}"));
+        }
+        v
+    }
+
+    /// The index key for `name`, trying the checkpoint and transformers spellings.
+    fn key(&self, name: &str) -> Result<&String> {
+        if let Some((k, _)) = self.map.get_key_value(name) {
+            return Ok(k);
+        }
+        for a in Self::aliases(name) {
+            if let Some((k, _)) = self.map.get_key_value(&a) {
+                return Ok(k);
+            }
+        }
+        bail!("{name}: not in the shard index")
+    }
+
     /// Absolute file offsets of `name` inside its shard.
     pub fn locate(&self, name: &str) -> Result<Loc> {
-        let (f, t) = self.get(name)?;
-        let shard = self.map[name];
+        let key = self.key(name)?;
+        let (f, t) = self.get(key)?;
+        let shard = self.map[key];
         Ok(Loc {
             shard,
             start: (f.data_start() + t.start) as u64,
@@ -235,7 +287,7 @@ impl Source {
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.map.contains_key(name)
+        self.key(name).is_ok()
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -243,14 +295,17 @@ impl Source {
     }
 
     pub fn get(&self, name: &str) -> Result<(&SafeFile, &TensorInfo)> {
+        let key = self
+            .key(name)
+            .with_context(|| format!("{name}: not in the shard index"))?;
         let i = *self
             .map
-            .get(name)
+            .get(key)
             .with_context(|| format!("{name}: not in the shard index"))?;
         let f = &self.files[i];
         let t = f
             .tensors
-            .get(name)
+            .get(key)
             .with_context(|| format!("{name}: missing from its shard"))?;
         Ok((f, t))
     }
@@ -287,6 +342,29 @@ impl Source {
     /// Drop every shard's resident mapped pages from this process.
     pub fn release(&self) {
         self.files.iter().for_each(SafeFile::release);
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::Source;
+
+    #[test]
+    fn the_transformers_spelling_resolves_both_ways() {
+        let a = Source::aliases("thinker.model.layers.3.self_attn.q_proj.weight");
+        assert!(
+            a.contains(&"thinker.model.language_model.layers.3.self_attn.q_proj.weight".into())
+        );
+        let b = Source::aliases("thinker.model.language_model.layers.3.self_attn.q_proj.weight");
+        assert!(b.contains(&"thinker.model.layers.3.self_attn.q_proj.weight".into()));
+        let c = Source::aliases("thinker.model.embed_tokens.weight");
+        assert!(c.contains(&"thinker.model.language_model.embed_tokens.weight".into()));
+        let d = Source::aliases("thinker.visual.merger_list.0.ln_q.weight");
+        assert!(d.contains(&"thinker.model.visual.merger_list.0.ln_q.weight".into()));
+        let e = Source::aliases("thinker.model.audio_tower.layers.0.self_attn.k_proj.weight");
+        assert!(e.contains(&"thinker.audio_tower.layers.0.self_attn.k_proj.weight".into()));
+        // The lm head and the talker have no alias.
+        assert!(Source::aliases("thinker.lm_head.weight").is_empty());
     }
 }
 

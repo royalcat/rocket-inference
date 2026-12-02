@@ -101,11 +101,7 @@ impl ShardStore {
     pub fn open(dir: &Path) -> Result<Self> {
         let cfg = TextConfig::from_model_dir(dir)?;
         let group = group_size(dir)?;
-        let dims = Dims {
-            hidden: cfg.hidden,
-            inter: cfg.inter,
-            group,
-        };
+        let dims = Dims::uniform(cfg.hidden, cfg.inter, group);
         dims.validate()?;
         let src = Source::open_filtered(dir, |n| n.starts_with("thinker."))
             .with_context(|| format!("open the AutoRound index/shards in {}", dir.display()))?;
@@ -142,7 +138,7 @@ impl ShardStore {
                 );
             }
         }
-        let (h, d, g) = (cfg.hidden, cfg.head_dim, self.dims.group);
+        let (h, d, g) = (cfg.hidden, cfg.head_dim, self.dims.gu_group);
         let check = |name: &str, dtype: Dtype, shape: &[usize]| -> Result<()> {
             let t = self.src.info(name)?;
             if t.dtype != dtype || t.shape != shape {
@@ -299,12 +295,12 @@ impl ShardStore {
                 scales: tensor(m, "scales")?,
                 n,
                 k,
-                group: d.group,
+                group: d.gu_group,
             })
         };
         let rec = ExpertRecordMut::split(d, head);
         let gu_n = d.inter * d.hidden;
-        let gu_s = d.inter * (d.hidden / d.group) * 2;
+        let gu_s = d.inter * (d.hidden / d.gu_group) * 2;
         let (g_codes, u_codes) = rec.gu_codes.split_at_mut(gu_n);
         let (g_sc, u_sc) = rec.gu_scales.split_at_mut(gu_s);
         for (m, codes, sc) in [("gate_proj", g_codes, g_sc), ("up_proj", u_codes, u_sc)] {
@@ -337,7 +333,7 @@ impl ShardStore {
 
     /// `<module>` unpacked to `[n, k]` int8 codes and `[n, k/group]` f16 scale bytes.
     fn unpack_linear(&self, module: &str, n: usize, k: usize) -> Result<(Vec<i8>, Vec<u8>)> {
-        let g = self.dims.group;
+        let g = self.dims.gu_group;
         let q = self.src.qlinear(module, n, k, g)?;
         let mut codes = vec![0i8; n * k];
         let mut scales = vec![0u8; n * (k / g) * 2];
@@ -416,7 +412,7 @@ impl ClefStore for ShardStore {
 
     fn dequant_linear(&self, module: &str, n: usize, k: usize) -> Result<Vec<f32>> {
         use rayon::prelude::*;
-        let g = self.dims.group;
+        let g = self.dims.gu_group;
         let (codes, scales) = self.unpack_linear(module, n, k)?;
         // SAFETY: i8 and u8 share a layout.
         let cb = unsafe { std::slice::from_raw_parts(codes.as_ptr().cast::<u8>(), codes.len()) };

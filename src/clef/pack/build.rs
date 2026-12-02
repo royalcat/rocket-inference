@@ -47,7 +47,14 @@ safetensors file and a manifest (docs/experiments/clef-pack.md).
   --verify-only           verify an existing pack (--out) against --src without packing
   --compare-bf16 <dir>    no packing: dequantize experts 0 and E-1 and the four attention
                           projections of every layer in --layers (default 0..1) and report
-                          the error against the BF16 checkpoint in <dir>";
+                          the error against the BF16 checkpoint in <dir>
+  --group <g>             K-group of the written gate|up experts (default: the source's);
+                          a bare --group also re-groups down and the resident attention
+                          512 hits the driver's readback floor for K=2048
+  --down-group <g>        K-group of the written down experts (default: the source's down
+                          group, or --group; 384/768 hit the floor at K=768)
+  --resident-group <g>    K-group of the written attention projections (default: the
+                          source's, or --group)";
 
 struct Args {
     src: PathBuf,
@@ -58,12 +65,16 @@ struct Args {
     verify: bool,
     verify_only: bool,
     compare_bf16: Option<PathBuf>,
+    group: Option<usize>,
+    down_group: Option<usize>,
+    resident_group: Option<usize>,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let (mut src, mut out, mut tok, mut threads) = (None, None, None, 8usize);
     let (mut layers, mut verify, mut verify_only) = (None, false, false);
     let mut compare = None;
+    let (mut group, mut down_group, mut resident_group) = (None, None, None);
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
         match a.as_str() {
@@ -79,6 +90,17 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--verify" => verify = true,
             "--verify-only" => verify_only = true,
             "--compare-bf16" => compare = Some(PathBuf::from(val("--compare-bf16")?)),
+            "--group" => group = Some(val("--group")?.parse().context("--group")?),
+            "--down-group" => {
+                down_group = Some(val("--down-group")?.parse().context("--down-group")?)
+            }
+            "--resident-group" => {
+                resident_group = Some(
+                    val("--resident-group")?
+                        .parse()
+                        .context("--resident-group")?,
+                )
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -95,6 +117,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
         layers,
         verify,
         verify_only,
+        group,
+        down_group,
+        resident_group,
     })
 }
 
@@ -106,7 +131,8 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
     pool.install(|| {
         let src =
             Source::open(&a.src).with_context(|| format!("open source {}", a.src.display()))?;
-        let plan = Plan::from_source(&src, &a.src)?;
+        let mut plan = Plan::from_source(&src, &a.src)?;
+        plan.set_target(&a)?;
         let layers = a.layers.clone().unwrap_or(0..plan.cfg.layers);
         if layers.end > plan.cfg.layers || layers.start >= layers.end {
             bail!("--layers {layers:?} outside 0..{}", plan.cfg.layers);
@@ -122,7 +148,7 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
             pack(&a, &src, &plan, layers.clone())?;
         }
         if a.verify || a.verify_only {
-            verify(&a.out, &src, &plan, layers)?;
+            verify(&a.out, &src, &mut plan, layers)?;
         }
         Ok(())
     })
@@ -134,47 +160,124 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
 struct Plan {
     cfg: TextConfig,
     vocab: usize,
+    /// The source checkpoint's geometry (per-section groups, derived from the tensors).
+    src_dims: Dims,
+    /// K-group of the source's attention projections.
+    src_resident: usize,
+    /// The geometry of the pack being written.
     dims: Dims,
+    /// K-group of the written attention projections.
+    resident_group: usize,
     quant: serde_json::Value,
 }
 
 impl Plan {
+    /// Resolve the written groups from the flags (default: the source's) and validate
+    /// them against the geometries the driver packs.
+    fn set_target(&mut self, a: &Args) -> Result<()> {
+        let sd = self.src_dims;
+        let gu = a.group.unwrap_or(sd.gu_group);
+        // A bare `--group` re-groups both expert sections (and the resident tensors);
+        // without one, the source's own per-section groups are kept.
+        let down = a
+            .down_group
+            .unwrap_or(if a.group.is_some() { gu } else { sd.down_group });
+        let resident = a.resident_group.unwrap_or(if a.group.is_some() {
+            gu
+        } else {
+            self.src_resident
+        });
+        let dims = Dims {
+            hidden: sd.hidden,
+            inter: sd.inter,
+            gu_group: gu,
+            down_group: down,
+        };
+        dims.validate()?;
+        let qn = self.cfg.heads * self.cfg.head_dim;
+        for (name, g, ks) in [
+            ("group", gu, &[sd.hidden][..]),
+            ("down-group", down, &[sd.inter][..]),
+            ("resident-group", resident, &[sd.hidden, qn][..]),
+        ] {
+            for &k in ks {
+                if !k.is_multiple_of(g) || !g.is_multiple_of(32) {
+                    bail!("--{name} {g} must divide {k} and be a multiple of 32");
+                }
+            }
+        }
+        self.dims = dims;
+        self.resident_group = resident;
+        Ok(())
+    }
+
     fn from_source(src: &Source, dir: &Path) -> Result<Self> {
         let cfg = TextConfig::from_model_dir(dir)?;
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         let q = raw["quantization_config"].clone();
-        let group = q["group_size"]
-            .as_u64()
-            .context("quantization_config.group_size")? as usize;
-        if q["bits"] != 8 || q["sym"] != true {
+        if q["group_size"].as_u64().is_none() {
+            bail!("quantization_config.group_size is missing");
+        }
+        if q["bits"] != 8 {
             bail!(
-                "only symmetric 8-bit AutoRound is supported (bits={}, sym={})",
-                q["bits"],
+                "only 8-bit AutoRound exports are supported (bits={})",
+                q["bits"]
+            );
+        }
+        if q["sym"] == false {
+            bail!(
+                "only symmetric AutoRound exports are supported (sym={})",
                 q["sym"]
             );
         }
-        if !q["packing_format"]
-            .as_str()
-            .is_some_and(|p| p.contains("auto_gptq"))
+        // An AutoRound auto_gptq export may leave `packing_format` out of its config;
+        // the per-tensor shapes (qweight `[K/4, N]`, qzeros `[K/group, N/4]`) are what
+        // `qlinear` actually verifies.
+        if let Some(p) = q["packing_format"].as_str()
+            && !p.contains("auto_gptq")
+            && !p.contains("gptq")
         {
-            bail!("unsupported packing_format {}", q["packing_format"]);
+            bail!("unsupported packing_format {p}");
         }
-        if q["block_name_to_quantize"] != "thinker.model.layers" {
-            bail!("unexpected quantized block {}", q["block_name_to_quantize"]);
+        if let Some(b) = q["block_name_to_quantize"].as_str()
+            && !b.starts_with("thinker")
+        {
+            bail!("unexpected quantized block {b}");
         }
         let vocab = raw["thinker_config"]["text_config"]["vocab_size"]
             .as_u64()
             .context("text_config.vocab_size")? as usize;
+        // The config's `group_size` is only a hint (a per-layer config can set a
+        // different one); the scales tensor's first dimension is authoritative.
+        let group_of = |module: &str, k: usize| -> Result<usize> {
+            let t = src.info(&format!("{module}.scales"))?;
+            let ng = match t.shape.as_slice() {
+                [ng, _] => *ng,
+                _ => bail!("{module}.scales: unexpected shape {:?}", t.shape),
+            };
+            if ng == 0 || !k.is_multiple_of(ng) {
+                bail!("{module}: {ng} groups do not divide K={k}");
+            }
+            Ok(k / ng)
+        };
+        let pre = "thinker.model.layers.0.";
+        let gu_group = group_of(&format!("{pre}mlp.experts.0.gate_proj"), cfg.hidden)?;
+        let down_group = group_of(&format!("{pre}mlp.experts.0.down_proj"), cfg.inter)?;
+        let qn = cfg.heads * cfg.head_dim;
+        let q_group = group_of(&format!("{pre}self_attn.q_proj"), cfg.hidden)?;
+        let o_group = group_of(&format!("{pre}self_attn.o_proj"), qn)?;
+        if q_group != o_group {
+            bail!("per-tensor attention groups differ (q {q_group}, o {o_group}); not supported");
+        }
         let dims = Dims {
             hidden: cfg.hidden,
             inter: cfg.inter,
-            group,
+            gu_group,
+            down_group,
         };
         dims.validate()?;
-        if cfg.heads * cfg.head_dim % group != 0 {
-            bail!("group {group} does not divide the attention width");
-        }
+        let resident_group = q_group;
         for t in [
             "thinker.model.embed_tokens.weight",
             "thinker.model.norm.weight",
@@ -187,7 +290,10 @@ impl Plan {
         Ok(Self {
             cfg,
             vocab,
+            src_dims: dims,
+            src_resident: resident_group,
             dims,
+            resident_group,
             quant: q,
         })
     }
@@ -220,22 +326,63 @@ fn layer_attn(cfg: &TextConfig, l: usize) -> Vec<(String, usize, usize)> {
     ]
 }
 
+/// Unpack one source qlinear and write it at `dst_group` (copied verbatim when the
+/// groups match, so a plain repack stays bit-identical).
+#[allow(clippy::too_many_arguments)]
+fn requant_linear(
+    src: &Source,
+    module: &str,
+    n: usize,
+    k: usize,
+    src_group: usize,
+    dst_group: usize,
+    codes: &mut [i8],
+    scales: &mut [u8],
+) -> Result<()> {
+    let q = src
+        .qlinear(module, n, k, src_group)
+        .with_context(|| module.to_string())?;
+    if src_group == dst_group {
+        return autoround::unpack(&q, codes, scales).with_context(|| module.to_string());
+    }
+    let mut sc = vec![0i8; n * k];
+    let mut ss = vec![0u8; n * (k / src_group) * 2];
+    autoround::unpack(&q, &mut sc, &mut ss).with_context(|| module.to_string())?;
+    super::requant::requant_matrix(&sc, &ss, n, k, src_group, dst_group, codes, scales)
+        .with_context(|| module.to_string())
+}
+
 /// Fill one expert's `stride`-byte region from the source (gate | up fused on N).
 fn fill_expert(src: &Source, plan: &Plan, layer: usize, e: usize, region: &mut [u8]) -> Result<()> {
     let d = plan.dims;
     let rec = ExpertRecordMut::split(d, region);
     let p = format!("thinker.model.layers.{layer}.mlp.experts.{e}.");
     let gu_n = d.inter * d.hidden;
-    let gu_s = d.inter * (d.hidden / d.group) * 2;
+    let gu_s = d.inter * (d.hidden / d.gu_group) * 2;
     let (g_codes, u_codes) = rec.gu_codes.split_at_mut(gu_n);
     let (g_sc, u_sc) = rec.gu_scales.split_at_mut(gu_s);
     for (name, codes, sc) in [("gate_proj", g_codes, g_sc), ("up_proj", u_codes, u_sc)] {
-        let q = src.qlinear(&format!("{p}{name}"), d.inter, d.hidden, d.group)?;
-        autoround::unpack(&q, codes, sc).with_context(|| format!("{p}{name}"))?;
+        requant_linear(
+            src,
+            &format!("{p}{name}"),
+            d.inter,
+            d.hidden,
+            plan.src_dims.gu_group,
+            d.gu_group,
+            codes,
+            sc,
+        )?;
     }
-    let q = src.qlinear(&format!("{p}down_proj"), d.hidden, d.inter, d.group)?;
-    autoround::unpack(&q, rec.down_codes, rec.down_scales)
-        .with_context(|| format!("{p}down_proj"))?;
+    requant_linear(
+        src,
+        &format!("{p}down_proj"),
+        d.hidden,
+        d.inter,
+        plan.src_dims.down_group,
+        d.down_group,
+        rec.down_codes,
+        rec.down_scales,
+    )?;
     Ok(())
 }
 
@@ -287,6 +434,35 @@ fn tensor_bytes(dtype: Dtype, shape: &[usize]) -> u64 {
 }
 
 /// The safetensors header for `tensors` (offsets already assigned), padded to 8 bytes.
+/// The dtype a copied (non-quantized) tensor is written as.
+///
+/// AutoRound keeps the token tables in f32 (`keep_special_fp32_params`); their values
+/// are bf16-exact upcasts, so writing them back as bf16 is lossless and halves the two
+/// largest resident tensors.
+fn table_dtype(name: &str, src: Dtype) -> Dtype {
+    if src == Dtype::F32 && (name == "thinker.model.embed_tokens.weight" || name == LM_HEAD_TENSOR)
+    {
+        Dtype::Bf16
+    } else {
+        src
+    }
+}
+
+fn copy_bytes<'a>(
+    src: &'a Source,
+    name: &str,
+    t: &crate::clef::st::TensorInfo,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let b = src.bytes(name, t.dtype, &t.shape)?;
+    if table_dtype(name, t.dtype) == Dtype::Bf16 && t.dtype == Dtype::F32 {
+        Ok(std::borrow::Cow::Owned(crate::clef::st::f32_bytes_to_bf16(
+            b,
+        )))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(b))
+    }
+}
+
 fn st_header(tensors: &[OutTensor], format: &str) -> Vec<u8> {
     let mut m = serde_json::Map::new();
     m.insert(
@@ -382,7 +558,7 @@ fn pack(a: &Args, src: &Source, plan: &Plan, layers: Range<usize>) -> Result<()>
     // ---- resident file: embeddings, norms, router gates, int8 attention
     let mut tl: Vec<OutTensor> = Vec::new();
     // Plan: bf16 copies first (embed, norm), then per layer in order.
-    let g = plan.dims.group;
+    let g = plan.resident_group;
     let mut order: Vec<(String, Option<(usize, usize)>)> = Vec::new(); // (name, Some((n,k)) = quantized module)
     for n in [
         "thinker.model.embed_tokens.weight",
@@ -402,7 +578,12 @@ fn pack(a: &Args, src: &Source, plan: &Plan, layers: Range<usize>) -> Result<()>
         match q {
             None => {
                 let t = src.info(name)?;
-                assign(&mut tl, name.clone(), t.dtype, t.shape.clone());
+                assign(
+                    &mut tl,
+                    name.clone(),
+                    table_dtype(name, t.dtype),
+                    t.shape.clone(),
+                );
             }
             Some((n, k)) => {
                 assign(&mut tl, format!("{name}.codes"), Dtype::I8, vec![*n, *k]);
@@ -424,13 +605,22 @@ fn pack(a: &Args, src: &Source, plan: &Plan, layers: Range<usize>) -> Result<()>
         match q {
             None => {
                 let t = src.info(name)?;
-                rf.write(src.bytes(name, t.dtype, &t.shape)?)?;
+                rf.write(&copy_bytes(src, name, t)?)?;
             }
             Some((n, k)) => {
-                let ql = src.qlinear(name, *n, *k, g)?;
                 let mut codes = vec![0i8; n * k];
                 let mut scales = vec![0u8; n * (k / g) * 2];
-                autoround::unpack(&ql, &mut codes, &mut scales).with_context(|| name.clone())?;
+                requant_linear(
+                    src,
+                    name,
+                    *n,
+                    *k,
+                    plan.src_resident,
+                    g,
+                    &mut codes,
+                    &mut scales,
+                )
+                .with_context(|| name.clone())?;
                 // SAFETY: i8 and u8 share a layout.
                 rf.write(unsafe {
                     std::slice::from_raw_parts(codes.as_ptr().cast::<u8>(), codes.len())
@@ -452,16 +642,17 @@ fn pack(a: &Args, src: &Source, plan: &Plan, layers: Range<usize>) -> Result<()>
     // ---- lm_head as its own mmap-able file
     {
         let t = src.info(LM_HEAD_TENSOR)?;
+        let dt = table_dtype(LM_HEAD_TENSOR, t.dtype);
         let one = [OutTensor {
             name: LM_HEAD_TENSOR.to_string(),
-            dtype: t.dtype,
+            dtype: dt,
             shape: t.shape.clone(),
             start: 0,
-            end: tensor_bytes(t.dtype, &t.shape),
+            end: tensor_bytes(dt, &t.shape),
         }];
         let mut f = HashFile::create(&a.out.join(LM_HEAD))?;
         f.write(&st_header(&one, "clef-pack-lm-head"))?;
-        f.write(src.bytes(LM_HEAD_TENSOR, t.dtype, &t.shape)?)?;
+        f.write(&copy_bytes(src, LM_HEAD_TENSOR, t)?)?;
         files.push(f.finish(LM_HEAD)?);
         src.release();
     }
@@ -527,6 +718,9 @@ fn pack(a: &Args, src: &Source, plan: &Plan, layers: Range<usize>) -> Result<()>
             experts: cfg.experts,
             moe_intermediate: cfg.inter,
             group: g,
+            gu_group: Some(plan.dims.gu_group),
+            down_group: Some(plan.dims.down_group),
+            resident_group: Some(g),
             heads: cfg.heads,
             kv_heads: cfg.kv_heads,
             head_dim: cfg.head_dim,
@@ -610,7 +804,7 @@ fn skipped_summary(src: &Source) -> Vec<SkippedInfo> {
 /// Dequantized AutoRound weights vs the BF16 originals: error relative to the weight scale.
 fn compare_bf16(src: &Source, plan: &Plan, bf16: &Path, layers: Range<usize>) -> Result<()> {
     let shards = crate::clef::model::Shards::open(bf16)?;
-    let (cfg, g) = (&plan.cfg, plan.dims.group);
+    let cfg = &plan.cfg;
     let mut jobs: Vec<(String, usize, usize)> = Vec::new();
     for l in layers {
         jobs.extend(layer_attn(cfg, l));
@@ -627,6 +821,15 @@ fn compare_bf16(src: &Source, plan: &Plan, bf16: &Path, layers: Range<usize>) ->
     );
     let (mut worst_max, mut sum_mean) = (0f64, 0f64);
     for (module, n, k) in &jobs {
+        let g = if module.contains(".mlp.experts.") {
+            if module.ends_with("down_proj") {
+                plan.src_dims.down_group
+            } else {
+                plan.src_dims.gu_group
+            }
+        } else {
+            plan.src_resident
+        };
         let q = src.qlinear(module, *n, *k, g)?;
         let mut codes = vec![0i8; n * k];
         let mut sc = vec![0u8; n * (k / g) * 2];
@@ -697,9 +900,13 @@ fn hash_file(path: &Path) -> Result<(u64, String)> {
     Ok((n, hex(&h.finalize())))
 }
 
-fn verify(out: &Path, src: &Source, plan: &Plan, layers: Range<usize>) -> Result<()> {
+fn verify(out: &Path, src: &Source, plan: &mut Plan, layers: Range<usize>) -> Result<()> {
     let t0 = Instant::now();
     let pack = PackDir::open(out).with_context(|| format!("open pack {}", out.display()))?;
+    // Verify against the geometry the pack actually declares, so `--verify-only` needs
+    // no group flags.
+    plan.dims = pack.dims;
+    plan.resident_group = pack.resident_group;
     let m = &pack.manifest;
     if m.source.index_sha256 != src.index_sha256 {
         bail!(
@@ -762,13 +969,14 @@ fn verify(out: &Path, src: &Source, plan: &Plan, layers: Range<usize>) -> Result
     }
 
     // 3. resident tensors
-    let g = plan.dims.group;
+    let g = plan.resident_group;
     let res = pack.resident();
     let mut names = 0usize;
     let check_copy = |name: &str| -> Result<()> {
         let t = src.info(name)?;
         let r = pack.tensor(name)?;
-        if res.bytes(r) != src.bytes(name, t.dtype, &t.shape)? {
+        let want = copy_bytes(src, name, t)?;
+        if r.dtype != table_dtype(name, t.dtype) || res.bytes(r) != &want[..] {
             bail!("resident {name} differs from the source");
         }
         Ok(())
@@ -782,10 +990,18 @@ fn verify(out: &Path, src: &Source, plan: &Plan, layers: Range<usize>) -> Result
             names += 1;
         }
         for (module, n, k) in layer_attn(cfg, l) {
-            let q = src.qlinear(&module, n, k, g)?;
             let mut codes = vec![0i8; n * k];
             let mut scales = vec![0u8; n * (k / g) * 2];
-            autoround::unpack(&q, &mut codes, &mut scales)?;
+            requant_linear(
+                src,
+                &module,
+                n,
+                k,
+                plan.src_resident,
+                g,
+                &mut codes,
+                &mut scales,
+            )?;
             let c = res.bytes(pack.tensor(&format!("{module}.codes"))?);
             let s = res.bytes(pack.tensor(&format!("{module}.scales"))?);
             // SAFETY: i8/u8 share a layout.
@@ -802,7 +1018,8 @@ fn verify(out: &Path, src: &Source, plan: &Plan, layers: Range<usize>) -> Result
     let t = src.info(LM_HEAD_TENSOR)?;
     pack.lm_head().context("open the pack's lm_head")?;
     let lmf = crate::clef::st::SafeFile::open(&out.join(&m.lm_head.file))?;
-    if lmf.bytes(&lmf.tensors[LM_HEAD_TENSOR]) != src.bytes(LM_HEAD_TENSOR, t.dtype, &t.shape)? {
+    let want = copy_bytes(src, LM_HEAD_TENSOR, t)?;
+    if lmf.bytes(&lmf.tensors[LM_HEAD_TENSOR]) != &want[..] {
         bail!("lm_head differs from the source");
     }
     eprintln!(

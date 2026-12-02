@@ -188,6 +188,27 @@ pub fn widen(dtype: Dtype, b: &[u8]) -> Vec<f32> {
 /// linear per request straight from its mmapped checkpoint, where a serial pass over
 /// ~109M parameters would be visible. `out` keeps its capacity, so a reused scratch
 /// only ever pays for the largest tensor it held.
+/// Round-to-nearest-even `f32` -> bf16 bits. A bf16 checkpoint upcast to f32 casts
+/// back exactly, so this is lossless for the tables AutoRound keeps in f32.
+pub fn f32_to_bf16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    if v.is_nan() {
+        return ((b >> 16) | 0x40) as u16;
+    }
+    let lsb = (b >> 16) & 1;
+    (b.wrapping_add(0x7fff + lsb) >> 16) as u16
+}
+
+/// `f32` little-endian bytes -> bf16 little-endian bytes.
+pub fn f32_bytes_to_bf16(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for c in b.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(*c);
+        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+    }
+    out
+}
+
 pub fn widen_into(dtype: Dtype, b: &[u8], out: &mut Vec<f32>) {
     match dtype {
         Dtype::F32 => {

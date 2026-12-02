@@ -4,11 +4,7 @@ use crate::clef::pack::format::ExpertRecordMut;
 use crate::clef::pack::{f32_to_f16_bits, reader::dequant_expert};
 use std::time::Duration;
 
-const DIMS: Dims = Dims {
-    hidden: 64,
-    inter: 32,
-    group: 32,
-};
+const DIMS: Dims = Dims::uniform(64, 32, 32);
 const EXPERTS: usize = 8;
 const TOPK: usize = 2;
 
@@ -447,7 +443,7 @@ fn read_and_worker_failures_surface_and_the_engine_recovers() {
 fn the_emulated_expert_matches_a_naive_w8a8_reference() {
     let rec_bytes = make_record(77);
     let rec = ExpertRecord::parse(DIMS, &rec_bytes).unwrap();
-    let (h, i, g) = (DIMS.hidden, DIMS.inter, DIMS.group);
+    let (h, i, g) = (DIMS.hidden, DIMS.inter, DIMS.gu_group);
     let m = 5;
     let x = activations(m, 8);
     let mut out = vec![0f32; m * h];

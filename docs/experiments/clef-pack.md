@@ -166,3 +166,99 @@ header round trip + corruption rejection, int32 8-bit unpack on hand-built words
 `PackedExperts`/`PackedWeights` vs a naive dequant of a synthetic 2-layer 4-expert
 AutoRound checkpoint, the backbone on the pack bit-identical to the backbone on the
 dequantized weights, `--verify-only` catching a flipped byte, manifest validation.
+
+## Format v2: per-section groups (2026-12-02)
+
+The pack used to store one K-group for both expert sections (v1, g128). v2 makes the
+gate|up and down groups independent and adds a group for the resident attention
+projections. The reason is the runtime's readback: a group-wise int8 matmul reads back
+one int32 partial per K-tile per output element (`4 * max(ng, nkt)` bytes, and the driver
+picks `kt = group`), so `g128` at `K=2048` pays 16 partials per element and `g512` four.
+`g512` for `K=2048`/`K=4096` and `g384` for `K=768` is the floor; coarser buys nothing
+unless the device applies the scales itself.
+
+What changes:
+
+- **Layer header** (`version = 2`): field 5 is `gu_group`, field 13 is `down_group`;
+  v1 files (14 fields, no field 13) read as `down_group = gu_group`. The four section
+  offsets, `record_bytes` and `stride` follow from the two groups.
+- **Manifest**: `model.gu_group` / `model.down_group` / `model.resident_group` (all
+  optional; a v1 manifest falls back to `model.group`). `version` 1 or 2 is accepted.
+- **Resident attention projections** carry one group for q|k|v and `o` (a pack whose
+  source uses different attention groups is refused).
+- **Source groups are read from the tensors**, not from `quantization_config`: the
+  scales shape `[K/group, N]` is authoritative, so an AutoRound export with a per-layer
+  `--layer_config` works.
+- **Requantization**: `clef-pack --group <g> [--down-group <g>] [--resident-group <g>]`
+  writes the requested groups. When a section's target equals its source group the bytes
+  are copied verbatim (a plain repack stays bit-identical); otherwise the codes are
+  dequantized and re-quantized per target group with a per-group scale search (six
+  multipliers around `max|w|/127`, the f16-rounded scale is what the MSE is scored with).
+  `--verify` re-derives every expert and resident tensor through the same path.
+- **Token tables**: AutoRound keeps `embed_tokens`/`lm_head` in f32
+  (`keep_special_fp32_params`); the pack now writes them as bf16. Their values are
+  bf16-exact upcasts, so this is lossless, and it halves the two largest resident
+  tensors (g256: resident 2.06 -> 1.51 GiB, lm_head 1.16 -> 0.58 GiB).
+
+### Producing a wider-group source with AutoRound (dev host, CPU)
+
+`auto-round` 0.17 supports the Qwen3-Omni thinker MoE (`special_model_handler/qwen_omni.py`,
+`modeling/fused_moe/qwen3_omni.py`). On a 62 GB machine the 61 GiB BF16 thinker fits with
+the default `--low_cpu_mem_usage` offloader (peak reported 38.8 GB; cap the unit with
+`systemd-run --user --scope -p MemoryMax=...`). `--alg_configs rtn --iters 0` is a
+round-to-nearest export; the AutoRound SignRound tuning is the same command without those
+flags (much slower). Per-module groups use a regex `--layer_config`:
+
+```sh
+AR_WORK_SPACE=/mnt/ar-ws systemd-run --user --scope -p MemoryHigh=48G -p MemoryMax=57G \
+  auto-round quantize --model /path/clef-omni-bf16 --bits 8 --group_size 512 \
+  --layer_config '{"thinker.model.layers.*.mlp.experts.*.down_proj": {"bits": 8, "group_size": 384}}' \
+  --ignore_layers "thinker.model.visual,thinker.model.audio_tower,talker,code2wav" \
+  --format auto_gptq --output_dir /path/clef-ar-g512 --device_map cpu \
+  --low_cpu_mem_usage --alg_configs rtn --iters 0 --nsamples 8 --seqlen 256 \
+  --model_dtype bfloat16
+
+# the export lands in <output_dir>/<model-name>-w8g<group>/
+rocket-inference clef-pack --src /path/clef-ar-g512/<export> \
+  --out /path/clef-pack-g512 --threads 8 \
+  --tokenizer-from /path/clef-omni-bf16 --verify
+```
+
+The export's tensor names follow the checkpoint (`thinker.model.layers.*`); a
+transformers>=5-spelled source (`thinker.model.language_model.layers.*`,
+`thinker.model.visual.*`) is accepted too (the reader maps both spellings).
+
+`AR_DISK_STREAM_MODEL=1` (a meta skeleton materialized block by block) exists for
+checkpoints larger than RAM, but for this model it leaves every block on meta: the
+transformers module tree names the text tower `thinker.model.language_model.layers.*`
+while the checkpoint stores `thinker.model.layers.*`, and the streaming loader does not
+apply the checkpoint conversion mapping. The normal `--low_cpu_mem_usage` path is what
+the commands above use.
+
+Measured with a g256 RTN export (`--compare-bf16`, layer 0): q/k/v/o cosine
+0.999946-0.999968, experts 0.999966-0.999975, `rms rel` 0.7-1.0 % — at least as close to
+BF16 as the original AutoRound g128 pack (0.99993-0.99997). Pack build 40 s, verify 27-32 s.
+
+Requantizing a **g256 source** to `--group 512 --down-group 256` (the fallback when no
+new AutoRound run is available) builds and verifies, but it is a second quantization:
+on `checkout-errors` it moves the department probability by **0.0373** against the g128
+pack (the g256 source itself is 0.0127), with the top-1 unchanged. A single-pass
+AutoRound source is the better route; the requantizer is for formats whose source
+already matches (identity) or for a coarse-first pass where the shift is acceptable.
+
+**Group 384 is broken in the AutoRound 0.17 export, and `--layer_config` must use the
+model's module names.** `--group_size 512` does not divide the down projection's K=768,
+so AutoRound falls back to **384** for it. That fallback is corrupt: dequantizing the
+export's `down_proj` directly (independent of this packer) gives cosine 0.99994 on
+K 0..383 and **0.673** on K 384..767 (whole tensor 0.837 vs BF16) — the second group's
+codes/scales disagree by a factor ~1.47. g256 and g512 (for K=2048/4096) are correct.
+Also, a `--layer_config` key written with the checkpoint spelling
+(`thinker.model.layers.*...down_proj`) does **not** match the loaded model, whose tree is
+`thinker.model.language_model.layers.*`; the override is then silently unused. Use the
+model spelling for a down override, e.g.
+`{"thinker.model.language_model.layers.*.mlp.experts.*.down_proj":
+{"bits": 8, "group_size": 256}}`, or requantize the g256 source with
+`--group 512 --down-group 256`. With the model-spelled key, a single-pass g512/256 pack
+is correct and answer-gated at max |dp| 0.0026-0.0042 on the choice questions (details in
+`clef-omni.md` "Performance pass 2"). Do not ship a 384 down group from this AutoRound
+version.

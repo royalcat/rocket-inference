@@ -64,6 +64,10 @@ impl Drop for AlignedBuf {
 pub struct DiskFile {
     fd: i32,
     direct: bool,
+    /// Buffered reads that keep their pages (`CLEF_PACK_CACHE=1`): repeated requests
+    /// over the same experts then come from the page cache. Off by default, because a
+    /// 27 GiB pack would evict everything else on a shared board.
+    cache: bool,
     len: u64,
 }
 
@@ -74,10 +78,11 @@ impl DiskFile {
         let try_open = |flags: i32| unsafe {
             libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | flags)
         };
+        let cache = std::env::var_os("CLEF_PACK_CACHE").is_some();
         // O_DIRECT is a Linux read path; other hosts take the buffered arm (the
         // pack reader still works, just without the cache-bypass).
         #[cfg(target_os = "linux")]
-        let mut fd = if std::env::var_os("CLEF_PACK_NO_DIRECT").is_some() {
+        let mut fd = if cache || std::env::var_os("CLEF_PACK_NO_DIRECT").is_some() {
             -1
         } else {
             try_open(libc::O_DIRECT)
@@ -119,6 +124,7 @@ impl DiskFile {
         Ok(Self {
             fd,
             direct,
+            cache,
             len: st.st_size as u64,
         })
     }
@@ -139,7 +145,7 @@ impl DiskFile {
     /// never populate it).
     pub fn drop_cache(&self) {
         #[cfg(target_os = "linux")]
-        if !self.direct {
+        if !self.direct && !self.cache {
             // SAFETY: advisory call on our fd; len 0 = to the end of the file.
             unsafe { libc::posix_fadvise(self.fd, 0, 0, libc::POSIX_FADV_DONTNEED) };
         }
@@ -171,7 +177,7 @@ impl DiskFile {
             got += rc as usize;
         }
         #[cfg(target_os = "linux")]
-        if !self.direct {
+        if !self.direct && !self.cache {
             // SAFETY: advisory call on our fd.
             unsafe {
                 libc::posix_fadvise(
@@ -202,6 +208,9 @@ pub struct PackDir {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub dims: Dims,
+    /// K-group of the resident attention projections (`model.resident_group`, else the
+    /// expert gate|up group so a v1 pack reads unchanged).
+    pub resident_group: usize,
     layers: Vec<(DiskFile, LayerHeader)>,
     resident: SafeFile,
 }
@@ -223,6 +232,7 @@ impl PackDir {
         .with_context(|| format!("parse {}", mp.display()))?;
         let dims = manifest.validate()?;
         let m = &manifest.model;
+        let resident_group = m.resident_group.unwrap_or(dims.gu_group);
         let mut layers = Vec::with_capacity(m.layers);
         for l in 0..m.layers {
             let name = super::format::layer_file(l);
@@ -251,6 +261,7 @@ impl PackDir {
             dir: dir.to_path_buf(),
             manifest,
             dims,
+            resident_group,
             layers,
             resident,
         })
@@ -354,7 +365,7 @@ impl PackDir {
     /// Dequantize `<module>.codes` / `<module>.scales` (`[n, k]` int8 + `[n, k/group]`
     /// f16) to f32 `[n, k]`.
     pub fn dequant_linear(&self, module: &str, n: usize, k: usize) -> Result<Vec<f32>> {
-        let g = self.dims.group;
+        let g = self.resident_group;
         let ct = self.tensor(&format!("{module}.codes"))?;
         let st = self.tensor(&format!("{module}.scales"))?;
         if ct.dtype != Dtype::I8
@@ -421,10 +432,16 @@ pub fn dequant_expert(rec: &ExpertRecord<'_>) -> ExpertWeights {
     let d = rec.dims;
     let gu_n = d.inter * d.hidden;
     let mut gu = vec![0f32; 2 * gu_n];
-    dequant_rows_f16words(rec.gu_codes, rec.gu_scales, d.hidden, d.group, &mut gu);
+    dequant_rows_f16words(rec.gu_codes, rec.gu_scales, d.hidden, d.gu_group, &mut gu);
     let up = gu.split_off(gu_n);
     let mut down = vec![0f32; d.hidden * d.inter];
-    dequant_rows_f16words(rec.down_codes, rec.down_scales, d.inter, d.group, &mut down);
+    dequant_rows_f16words(
+        rec.down_codes,
+        rec.down_scales,
+        d.inter,
+        d.down_group,
+        &mut down,
+    );
     ExpertWeights { gate: gu, up, down }
 }
 

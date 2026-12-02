@@ -4413,6 +4413,93 @@ Usage/limits: `docs/experiments/clef-omni.md`; oracle: `docs/experiments/clef-or
   activations of a pass; `docs/recipes/clef.md` now quotes ~0.1 GiB anon. Details and the
   breakdown table: clef-omni "Head on demand and idle memory".
 
+- **Locally prepared model artifacts (2026-12-02)**: `models/` is gitignored and holds
+  every custom-prepared model as `models/<name>/`: the checkpoint (shards + index +
+  configs/tokenizer), the Hugging Face model card (`README.md`), any unquantized
+  companion files (Clef's `joint_head.safetensors`, `joint_head_config.json`,
+  `joint_schema_model.py`), the LICENSE — and no weights in git. The first entry,
+  `models/clef-omni-int8-g512x256/`, is the publish-ready AutoRound g512/256 export
+  (49 GiB, 10 shards, `config.json` carries the `quantization_config`, group 512 with the
+  per-layer down=256 override) with a model card that states **rocket-inference** as the
+  main target, gives the `clef-pack`/`serve` path, the quantization recipe (including the
+  g384 and layer_config-spelling traps), the weight/answer gates and the NPU speed table.
+  Publish with
+  `hf upload <user>/clef-omni-int8-g512x256 models/clef-omni-int8-g512x256 . --repo-type model`
+  (not run). A GGUF export was produced (llama.cpp master's `convert_hf_to_gguf.py`, which
+  has native `clef-omni` support in `conversion/clef.py`) and then **dropped at the
+  user's request** — the user considers it a bad call; the card and the repo are
+  safetensors-only, so do not re-add a GGUF unless asked.
+
+- **Performance pass 2 (2026-12-02, clef-omni "Performance pass 2")**: the MoE is
+  readback/rewrite/read-bound, not MAC-bound, and the pass attacks those three plus the
+  quant format. Measured on the shared board (production transcode running, load 20-32, so
+  only interleaved deltas count; g128 pack, 174 tokens): `moe` 63.0 -> 50.3 s with the
+  host fixes and 41.0 s with two readers, `attn` 12.5 -> 10.9 / 8.5 s; `i8 fanout`
+  20.6 -> 0.3 s and `i8 rewrite` 71.0 -> 48-49 s thread-s. Changes:
+  **instrumentation** — `clef phases` prints the driver's `i8: pack/emit/submit/wait/
+  detile/fanout/calls/jobs` counter (reset per request; `Phases::i8_*`);
+  **driver** — NEON `detile_accum_i8_scaled_t`/`detile_accum_i32` (mul then add, never
+  FMA; weight scales transposed once per call to `[ng][N]`), one-worker contexts run
+  `run_workers` inline (no pool wake per expert call), `rewrite_weight` skips the scope
+  for one worker and scatters N-tiles with rayon — all bit-identical (`int8_selftest`
+  exact/bit-identical, app tests); **engine** — `M_CLASSES` finer above 96 rows,
+  `ROCKET_CLEF_READERS` reader pool (default 2, converters reorder through a map so
+  out-of-order items cannot deadlock), `CLEF_PACK_CACHE=1` buffered page-cache reads
+  (the default still O_DIRECT; 4 readers was measured 2.5x worse), the resident
+  attention file is no longer dropped per layer/request; **streamed attention** — the
+  48 layers' fused q|k|v and o are two rewrite slots (19.3 MiB) refilled from
+  `resident.safetensors` per layer instead of 927 MiB of resident BOs: `npu_bo` at build
+  941 -> 33 MiB, after a request 225 MiB, for ~2-5 s per request; **pack v2** — per
+  section groups (`gu_group`/`down_group` in the header/manifest), a separate
+  `resident_group`, source groups derived from the scales shapes, `clef-pack --group/
+  --down-group/--resident-group` requantizing with a per-group scale search (identical
+  groups copy verbatim), and bf16 token tables (AutoRound keeps them f32; the cast is
+  lossless, resident 2.06 -> 1.51 GiB, lm_head 1.16 -> 0.58 GiB); **quant production** —
+  AutoRound 0.17 supports the Qwen3-Omni thinker (`special_model_handler/qwen_omni.py`)
+  and was run on the BF16 thinker on the dev host CPU (`--alg_configs rtn --iters 0`,
+  peak RAM 38.8 GB, 12 min of block quantization): g256 RTN weights are cosine
+  0.999946-0.999975 vs BF16 (`--compare-bf16`), at least as close as the shipped g128
+  AutoRound pack. `AR_DISK_STREAM_MODEL=1` exists for checkpoints larger than RAM but
+  fails on this model (the transformers module tree says
+  `thinker.model.language_model.layers.*`, the checkpoint `thinker.model.layers.*`;
+  the streaming loader does not apply the conversion mapping — the normal
+  `--low_cpu_mem_usage` offloader path is what was used). The 150-token
+  readers A/B is 1 -> 2 -> 4 = 50.3 / 41.0 / 102.8 s. Follow-up measured but not
+  implemented: the expert-slot rewrite (4.7 MiB per expert, 71 s thread-s per
+  174-token pass) is the largest host cost; a pack that stores the driver's tiled
+  weight layout (or reads straight into the slot BO with double buffering) would
+  remove it. The g256 answer gate is passed in-band: checkout-errors and long-incident
+  keep every top-1, max |dp| 0.0127 / 0.0129 on the choice questions, scores within
+  0.009, noul within 0.002 (the int8 pack's own drift vs the f32 oracle is 0.010-0.0136);
+  in the same 800-token window `moe` 71.8 -> 53.1 s, `npu` 131.6 -> 91.0 thread-s,
+  `detile` 56.0 -> 28.1, `attn` 41.6 -> 34.6 s. **g512/256 passes with a single-pass source**: a
+  `--group_size 512` run falls back to 384 for down (512 does not divide K=768), and the
+  g384 export is corrupt (second K-group cosine 0.673); a `--layer_config` down override
+  must also use the model's spelling (`thinker.model.language_model.layers.*`) or it
+  silently matches nothing. With that key and `down=256`, the export is correct
+  (down g256, gate|up/attention g512; weights 0.999934-0.999975 vs BF16) and the answer
+  gate passes: checkout-errors top-1 unchanged, max |dp| **0.0042**; long-incident
+  **0.0026**; scores within 0.05; noul within 0.003 — better than the g256 pack's
+  0.0127/0.0129 and inside the 5e-3 target on the choices. Requantizing g256 -> 512/256 is
+  the bad route (0.0373). The emulation gate is bit-identical to the board NPU (the g256
+  emu reproduced the board numbers exactly). On the board the g512/256 pack's compute
+  path is the fastest of the three: `npu` thread-s 28.3 (295 tok) / 78.3 (800 tok) vs
+  g256's 39.8/91.0 and g128's 54.4/131.6; `detile` 5.2/18.2 vs 8.8/28.1 and 17.8/56.0
+  (the 800-token wall there was read-bound by the production transcode, so only the
+  compute thread-s are comparable). Artifacts: BF16 source
+  `/mnt/BtrTrashCan/models/clef-omni-bf16` (66G), the g512/256 AutoRound export
+  `clef-ar-g512c` (49G; the publish copy is `models/clef-omni-int8-g512x256`), the packs
+  `clef-pack-g256b` and `clef-pack-g512c` (the g512/256 pack is also on the board at
+  `/mnt/nvme/models/clef-pack-g512c`; g128/g256 remain there). The live
+  `home-llm-gateway-decision-1` still runs the old image with
+  `-hf moeshawky/clef-omni-int8-autoround`; a redeploy gets the host/streaming fixes, and
+  the g512/256 pack is opt-in (`--pack-dir /mnt/nvme/models/clef-pack-g512c`). Still open:
+  a tuned SignRound source for accuracy margin (RTN is within the bar but thin), the
+  tiled/direct-to-slot expert pack (to delete the 4.7 MiB/expert rewrite), and C4 NPU
+  attention (not implemented). The board log is `/root/rocket-pass2/`, the dev-host copy
+  `/tmp/opencode/clef-pass2/`. Details: `docs/experiments/clef-omni.md`
+  "Performance pass 2" and `docs/experiments/clef-pack.md` "Format v2".
+
 - **Step 0 (shard streaming, 2026-11-14)**: `serve`/`decide` for Clef work directly from the
   AutoRound checkpoint (`-hf moeshawky/clef-omni-int8-autoround`, no `:quant` = snapshot
   download of the thinker shards, or `--model-dir <dir>`); no repack. `src/clef/autoround_store.rs`

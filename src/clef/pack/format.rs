@@ -21,7 +21,11 @@
 use anyhow::{Result, bail};
 
 pub const MAGIC: [u8; 8] = *b"CLEFXPK1";
-pub const FORMAT_VERSION: u32 = 1;
+/// 1: one group for both expert sections (g128); 2: per-section groups (`gu_group` for
+/// gate|up, `down_group` for down), which is what a wider requant needs (512/384).
+pub const FORMAT_VERSION: u32 = 2;
+/// Oldest version this build reads.
+pub const MIN_FORMAT_VERSION: u32 = 1;
 /// File and expert alignment (a page, and the O_DIRECT block size).
 pub const ALIGN: usize = 4096;
 /// The header block of a layer file.
@@ -45,7 +49,10 @@ pub const fn round_up(v: usize, to: usize) -> usize {
 pub struct Dims {
     pub hidden: usize,
     pub inter: usize,
-    pub group: usize,
+    /// K-group of the fused gate|up matrix (`K = hidden`).
+    pub gu_group: usize,
+    /// K-group of the down matrix (`K = inter`).
+    pub down_group: usize,
 }
 
 /// Where each section of a record starts (bytes from the record start) and its length.
@@ -63,18 +70,34 @@ pub struct RecordLayout {
 
 impl Dims {
     pub fn validate(&self) -> Result<()> {
-        if self.group == 0
-            || !self.hidden.is_multiple_of(self.group)
-            || !self.inter.is_multiple_of(self.group)
-        {
-            bail!(
-                "group {} must divide hidden {} and inter {}",
-                self.group,
-                self.hidden,
-                self.inter
-            );
+        for (name, g, k) in [
+            ("gu_group", self.gu_group, self.hidden),
+            ("down_group", self.down_group, self.inter),
+        ] {
+            if g == 0 || !k.is_multiple_of(g) {
+                bail!("{name} {g} must divide {k}");
+            }
         }
         Ok(())
+    }
+
+    /// The v1 single-group form (both sections share it).
+    pub const fn uniform(hidden: usize, inter: usize, group: usize) -> Self {
+        Self {
+            hidden,
+            inter,
+            gu_group: group,
+            down_group: group,
+        }
+    }
+
+    /// `g128` / `g512/384` for the placement and phase lines.
+    pub fn group_label(&self) -> String {
+        if self.gu_group == self.down_group {
+            format!("g{}", self.gu_group)
+        } else {
+            format!("g{}/{}", self.gu_group, self.down_group)
+        }
     }
 
     pub fn gu_codes_len(&self) -> usize {
@@ -85,11 +108,11 @@ impl Dims {
     }
     /// f16 elements.
     pub fn gu_scales_len(&self) -> usize {
-        2 * self.inter * (self.hidden / self.group)
+        2 * self.inter * (self.hidden / self.gu_group)
     }
     /// f16 elements.
     pub fn down_scales_len(&self) -> usize {
-        self.hidden * (self.inter / self.group)
+        self.hidden * (self.inter / self.down_group)
     }
 
     pub fn layout(&self) -> RecordLayout {
@@ -122,7 +145,10 @@ pub struct LayerHeader {
     pub data_start: usize,
 }
 
-const NFIELDS: usize = 14;
+const NFIELDS: usize = 15;
+/// The v1 header wrote 14 fields; the rest of the 4096-byte block is zero, so reading
+/// 15 from a v1 file yields `down_group = 0` and the section falls back to `gu_group`.
+const NFIELDS_V1: usize = 14;
 
 impl LayerHeader {
     pub fn new(layer: usize, experts: usize, dims: Dims) -> Self {
@@ -152,7 +178,7 @@ impl LayerHeader {
             self.experts as u64,
             self.dims.hidden as u64,
             self.dims.inter as u64,
-            self.dims.group as u64,
+            self.dims.gu_group as u64,
             l.stride as u64,
             self.data_start as u64,
             l.gu_codes as u64,
@@ -160,6 +186,7 @@ impl LayerHeader {
             l.gu_scales as u64,
             l.down_scales as u64,
             l.record_bytes as u64,
+            self.dims.down_group as u64,
             0,
         ];
         let mut out = vec![0u8; HEADER_BYTES];
@@ -171,21 +198,32 @@ impl LayerHeader {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() < 8 + NFIELDS * 8 || b[..8] != MAGIC {
+        if b.len() < 8 + NFIELDS_V1 * 8 || b[..8] != MAGIC {
             bail!("not a clef pack layer file (bad magic)");
         }
         let f =
             |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().unwrap()) as usize;
-        if f(0) != FORMAT_VERSION as usize {
+        let version = f(0) as u32;
+        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
             bail!(
-                "unsupported clef pack version {} (this build reads {FORMAT_VERSION})",
-                f(0)
+                "unsupported clef pack version {version} (this build reads \
+                 {MIN_FORMAT_VERSION}..={FORMAT_VERSION})"
             );
         }
+        let gu_group = f(5);
+        let down_group = if version >= 2 {
+            match f(13) {
+                0 => gu_group,
+                g => g,
+            }
+        } else {
+            gu_group
+        };
         let dims = Dims {
             hidden: f(3),
             inter: f(4),
-            group: f(5),
+            gu_group,
+            down_group,
         };
         dims.validate()?;
         let layout = RecordLayout {
@@ -295,11 +333,7 @@ impl<'a> ExpertRecordMut<'a> {
 mod tests {
     use super::*;
 
-    const REAL: Dims = Dims {
-        hidden: 2048,
-        inter: 768,
-        group: 128,
-    };
+    const REAL: Dims = Dims::uniform(2048, 768, 128);
 
     #[test]
     fn the_real_record_is_4_57_mib_and_page_exact() {
@@ -315,11 +349,7 @@ mod tests {
 
     #[test]
     fn a_ragged_geometry_pads_the_stride_to_a_page() {
-        let d = Dims {
-            hidden: 64,
-            inter: 32,
-            group: 32,
-        };
+        let d = Dims::uniform(64, 32, 32);
         let l = d.layout();
         assert_eq!(l.stride % ALIGN, 0);
         assert!(l.stride >= l.record_bytes && l.stride < l.record_bytes + ALIGN);
@@ -354,11 +384,7 @@ mod tests {
 
     #[test]
     fn mutable_and_borrowed_views_cover_the_same_bytes() {
-        let d = Dims {
-            hidden: 64,
-            inter: 32,
-            group: 32,
-        };
+        let d = Dims::uniform(64, 32, 32);
         let l = d.layout();
         let mut region = vec![0u8; l.stride];
         {

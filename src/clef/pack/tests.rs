@@ -264,6 +264,63 @@ fn pack_synthetic(name: &str) -> (PathBuf, PathBuf, Truth) {
 }
 
 #[test]
+fn a_wide_group_pack_verifies_and_keeps_the_experts_close() {
+    let (src, out, _truth) = pack_synthetic("wide-src");
+    // Rebuild the same source at a wider gate|up group; `--verify` re-derives every
+    // record and the resident tensors through the requant path and compares bytes.
+    let wide = temp("wide-out");
+    let args = [
+        "--src",
+        src.to_str().unwrap(),
+        "--out",
+        wide.to_str().unwrap(),
+        "--threads",
+        "2",
+        "--group",
+        "64",
+        "--down-group",
+        "32",
+        "--resident-group",
+        "64",
+        "--verify",
+    ];
+    run(args.iter().map(|s| s.to_string())).unwrap();
+    let pack = PackDir::open(&wide).unwrap();
+    assert_eq!(pack.dims.gu_group, 64);
+    assert_eq!(pack.dims.down_group, 32);
+    assert_eq!(pack.resident_group, 64);
+    assert_eq!(pack.dims.gu_scales_len(), 2 * I * (H / 64));
+
+    let narrow = PackDir::open(&out).unwrap();
+    let mut a = narrow.new_buffer();
+    let mut b = pack.new_buffer();
+    narrow.read_expert(0, 0, &mut a).unwrap();
+    pack.read_expert(0, 0, &mut b).unwrap();
+    let ra = ExpertRecord::parse(narrow.dims, a.as_slice()).unwrap();
+    let rb = ExpertRecord::parse(pack.dims, b.as_slice()).unwrap();
+    let wa = dequant_expert(&ra);
+    let wb = dequant_expert(&rb);
+    for (name, x, y) in [
+        ("gate", &wa.gate, &wb.gate),
+        ("up", &wa.up, &wb.up),
+        ("down", &wa.down, &wb.down),
+    ] {
+        let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+        for (&p, &q) in x.iter().zip(y) {
+            let (p, q) = (p as f64, q as f64);
+            dot += p * q;
+            na += p * p;
+            nb += q * q;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos > 0.999, "{name}: cosine {cos}");
+    }
+    let _ = std::fs::remove_dir_all(src);
+    let _ = std::fs::remove_dir_all(out);
+    let _ = std::fs::remove_dir_all(wide);
+}
+
+#[test]
 fn a_synthetic_checkpoint_packs_verifies_and_reads_back() {
     let (src, out, truth) = pack_synthetic("rt");
     let pack = PackDir::open(&out).unwrap();
@@ -272,7 +329,7 @@ fn a_synthetic_checkpoint_packs_verifies_and_reads_back() {
         (m.model.layers, m.model.experts, m.model.group),
         (LAYERS, EXPERTS, G)
     );
-    assert_eq!(m.version, 1);
+    assert_eq!(m.version, crate::clef::pack::format::FORMAT_VERSION);
     assert!(m.files.iter().any(|f| f.name == "lm_head.safetensors"));
     assert!(m.files.iter().all(|f| f.sha256.len() == 64));
     // media/talker tensors are listed as skipped
@@ -446,7 +503,7 @@ fn the_manifest_validation_rejects_inconsistent_packs() {
     assert!(PackDir::is_pack(&out));
     assert!(!PackDir::is_pack(&src));
     let mut m = good.clone();
-    m.version = 2;
+    m.version = crate::clef::pack::format::FORMAT_VERSION + 1;
     assert!(m.validate().is_err());
     let mut m = good.clone();
     m.format = "other".into();
@@ -458,7 +515,7 @@ fn the_manifest_validation_rejects_inconsistent_packs() {
     m.expert_record.stride += 4096;
     assert!(m.validate().is_err());
     let mut m = good.clone();
-    m.model.group = 7;
+    m.model.gu_group = Some(7);
     assert!(m.validate().is_err());
     let mut m = good;
     m.resident.tensors[0].offset = u64::MAX / 2;
