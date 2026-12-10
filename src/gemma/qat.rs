@@ -224,10 +224,31 @@ impl PackedFile {
         Ok(&self.entry(key)?.shape)
     }
 
+    /// Every tensor name in the file, in header order.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
     /// A file-backed view of a `U8` tensor's bytes.
     pub fn u8_view(&self, key: &str) -> Result<TableBytes> {
         let e = self.entry(key)?;
         ensure!(e.dtype == "U8", "{key}: dtype {} is not U8", e.dtype);
+        Ok(TableBytes::Mapped {
+            map: self.map.clone(),
+            start: e.start,
+            end: e.end,
+        })
+    }
+
+    /// A file-backed byte view of a `U8` or `I8` tensor (the packed QAT weights
+    /// are `U8` for the 2/4-bit codes and `I8` for an 8-bit linear).
+    pub fn byte_view(&self, key: &str) -> Result<TableBytes> {
+        let e = self.entry(key)?;
+        ensure!(
+            e.dtype == "U8" || e.dtype == "I8",
+            "{key}: dtype {} is not a packed byte tensor",
+            e.dtype
+        );
         Ok(TableBytes::Mapped {
             map: self.map.clone(),
             start: e.start,
@@ -419,6 +440,55 @@ pub fn read_scales(
         };
         let values = read_f32(store, key)?;
         let v = values.first().copied().unwrap_or(0.0);
+        let entry = out.entry(path.to_string()).or_default();
+        if which == 0 {
+            entry.in_scale = v;
+        } else {
+            entry.out_scale = v;
+        }
+    }
+    Ok(out)
+}
+
+/// The mapped-file equivalent of [`read_scales`]: the same per-module records,
+/// read straight from the checkpoint's header and data (no per-tensor store
+/// pass, no duplicate copies). Used by the fully memory-mapped CPU path.
+pub fn read_scales_mapped(file: &PackedFile) -> Result<HashMap<String, ModuleScales>> {
+    let mut out: HashMap<String, ModuleScales> = HashMap::new();
+    for key in file.names() {
+        if let Some(path) = key.strip_suffix(".weight_scale") {
+            out.entry(path.to_string()).or_default().weight_scale = file.f32_values(key)?;
+        } else if let Some(path) = key.strip_suffix(".embedding_scale") {
+            out.entry(path.to_string()).or_default().weight_scale = file.f32_values(key)?;
+        }
+    }
+    // Blocks per row need the row count of the packed weight.
+    for key in file.names() {
+        let path = if let Some(p) = key.strip_suffix(".weight") {
+            p
+        } else if let Some(p) = key.strip_suffix(".embedding_quantized") {
+            p
+        } else {
+            continue;
+        };
+        let Some(entry) = out.get_mut(path) else {
+            continue;
+        };
+        if entry.blocks != 0 {
+            continue;
+        }
+        let rows = file.shape(key)?.first().copied().unwrap_or(1).max(1);
+        entry.blocks = (entry.weight_scale.len() / rows).max(1);
+    }
+    for key in file.names() {
+        let (path, which) = if let Some(p) = key.strip_suffix(".input_activation_scale") {
+            (p, 0)
+        } else if let Some(p) = key.strip_suffix(".output_activation_scale") {
+            (p, 1)
+        } else {
+            continue;
+        };
+        let v = file.f32_values(key)?.first().copied().unwrap_or(0.0);
         let entry = out.entry(path.to_string()).or_default();
         if which == 0 {
             entry.in_scale = v;

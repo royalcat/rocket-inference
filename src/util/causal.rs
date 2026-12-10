@@ -230,7 +230,7 @@ mod tests {
             assert_eq!(c.k0, c.q0.saturating_sub(w - 1), "chunk {:?}", c);
             assert_eq!(c.k1, c.q1);
             let keys = c.k1 - c.k0;
-            assert!(keys <= chunk + w - 1, "{:?}", c);
+            assert!(keys < chunk + w, "{:?}", c);
         }
         // The last chunk is ragged and its band still reaches back `w - 1`.
         let last = p.last().unwrap();

@@ -1795,6 +1795,9 @@ no CPU copies. Default (`--npu-dtype fp16`) is unchanged. `--int8-group` is reje
   (the NPU pads M to 4, so it costs about one token); `GenTextModel::logits_rows` gives
   every row, `GenKv::truncate` rolls back the rejected ones. Only for `greedy` without
   `collect_top8`; a step with no draft is the unchanged single-token path.
+  The draft is capped to the remaining output budget (`step_draft`): before that a
+  verify on the last steps could run RoPE/KV past the table (E4B panicked on the
+  default `ROCKET_SPEC=3` with `[3,128] -> [1,4,1,128]`).
   `ROCKET_PHASE_LOG=1` prints `speculation: N verify passes, a/d drafted accepted`.
   Board E2B: repeat-the-text prompt 1.48 -> **3.66 tok/s** (23/24 drafts accepted), ids
   identical to `ROCKET_SPEC=0`; the sky prompt never drafts and keeps the 32/32 host-f16
@@ -1825,6 +1828,87 @@ no CPU copies. Default (`--npu-dtype fp16`) is unchanged. `--int8-group` is reje
   re-quantizes its input; shared in_scale makes this a clean follow-up), fusing the
   epilogue into a NEON kernel, KV-cache scales (`k/v_cache_scale` are
   ignored; tokens match the reference without them).
+
+## Gemma 4 QAT on the CPU: mmap-packed weights (2026-12-10)
+
+A QAT Gemma 4 checkpoint whose **text stage is on the CPU** (`--device cpu`, or
+a build/platform with no NPU text stage) no longer dequantizes its 378 text
+linears into f16/f32. It keeps the packed INT2/4/8 codes as read-only views of
+the memory-mapped `model.safetensors` and computes with them directly
+(`src/gemma/qat_cpu.rs`): the process holds no weight copy, the pages are clean
+page-cache pages the kernel can reclaim, and a load is the header parse plus the
+scale tables. The two token tables are already file-backed views (the PLE table
+and `embed_tokens`); the dense tied LM head is not built, and logits come from
+the mapped token table. On a 414-token request the macOS physical footprint was
+**195 MB dirty / 472 MB peak** (the ~2.1 GiB of mapped weights and tables is
+clean file-backed memory).
+
+- **Trigger and escape hatch**: `src/commands/generate.rs` and `src/server/cli.rs`
+  call `gen_loader::set_qat_cpu()` when `is_qat_checkpoint(dir)` and the resolved
+  text placement is CPU; `ROCKET_QAT_CPU=0` restores the old dequantizing path.
+  The NPU QAT path (`--device auto`/`--device npu` on an aarch64 `npu` build, or
+  `--npu-dtype int8`) is unchanged and takes precedence.
+- **Arithmetic** (`qat_cpu::PackedLinear`): activation quantized on the calibrated
+  static `in_scale` (ties-to-even clamp to [-128, 127]; a zero scale means a
+  dynamic per-row `max|x|/127`), exact int32 dot product, epilogue
+  `acc * row_scale * weight_scale[n]` with the optional calibrated output-grid
+  rounding. This is the same math as `rocket::matmul_qat`, so a weight produces
+  the same rows as the NPU path (int accumulation order is irrelevant).
+- **Kernels**: aarch64 `dotprod` SDOT kernels (8-row block, one weight read per
+  block) with a scalar fallback; decode is a GEMV parallelized over output rows,
+  prefill parallelized over column slices.
+- **Scope**: text linears plus any quantized tower linears (E4B's audio tower
+  packs 120 more; its vision tower is BF16 and stays f32). `--quant q8` is
+  ignored for packed weights (they are already int8) and prints a note;
+  `--dtype f32` also keeps the packed int8 linears, so the old dequantized f32
+  parity path is `ROCKET_QAT_CPU=0 --device cpu --dtype f32`.
+- **Measured (dev host, Apple Silicon, 8 threads)**: load **1.2 s** / no weight
+  copy vs 35.7 s and ~9.4 GB RSS for the f16 QAT path; 16-token prompt decode
+  **14.8 tok/s vs 3.1**, with identical ids; 414-token prompt prefill **9.3 s vs
+  17.4** and decode 8.5 vs 2.0 tok/s, identical ids; 1,237-token prefill 25.1 s
+  (49 tok/s). A free-form 24-token poem diverged in ids from the f16 path, which
+  is the documented QAT near-tie sensitivity (the packed path is the exact
+  weight math, the f16 path rounds the weights). Image (99 vision tensors) and
+  audio (120 packed linears) requests produce coherent output. **Board numbers
+  are not measured yet**; the aarch64 build uses the same source, and `sdot` is
+  an A76 feature (runtime-detected).
+- **Hybrid (NPU prefill + CPU decode) is a follow-up**: it needs both packs live
+  and a prefill-only route in `layers::lin`; the CPU mmap path is the verified
+  one and is selected with `--device cpu`.
+
+## Gemma 4 E4B on the NPU: ROCKET_PLAN + resident int4 (2026-12-10)
+
+The QAT E4B NPU path now **requires the plan seam** (`--plan auto|on`, the
+default; `--plan off` is refused with a clear load-time error). One
+`gemma4_plan_*` block per layer (42/42 on E4B) carries the causal block, the PLE
+adapter and the layer scalar; KV-shared layers use `Qkv::QueryOnly` and read the
+source layer's K/V through the plan prefix, and every non-shared layer returns
+its new post-RoPE K/V rows so the caller's `GenKv` is appended without a second
+model path. Prefill is chunked through the whole layer stack
+(`ROCKET_GEMMA4_PREFILL_CHUNK`, default 512 rows), which bounds activations while
+K/V carries across chunks. The plan executor uses the NPU for prefill attention
+and a small f32 GQA kernel for single-token decode (copying a long KV prefix to
+the NPU for one query row was slower).
+
+QAT 2/4-bit linears are packed as **resident per-channel int4** by default (the
+exact source codes; 8-bit source linears and the tied LM head policy stay int8 or
+int4 as applicable), with the int8 activation split into two exact int4 digits
+(the int4 mode is int4 x int4). `ROCKET_QAT_INT4=0` keeps the int8 reference.
+The 342-line E4B pack drops **4.80 -> 2.71 GiB of BO**. With the two live
+gateway services running (5.58 GB available before the candidate load), a
+631-token prompt completed (34.9 s prefill, ~0.65 tok/s decode); the box
+returned to 5.2 GB available after the candidate process exited. Ids are
+identical between int4, int8 and the old per-op binary on the 16-token prompt
+and the 631-token prompt (`[8291, 563]`).
+
+Board commands and the exact windows (services stopped for timing, running for
+the coexistence check) are in `docs/recipes/gemma4.md`; the raw lines are in
+`docs/experiments/experiment-log-gemma.md` ("E4B NPU plan + int4"). Artifacts:
+`/root/rocket-plan-g4/rocket-inference`.
+
+Not done: fused q|k|v / gate|up (the plan uses the separate slots), streaming
+weights for prefill (the source is mmap-backed but the int4 pack is built at
+load; prefill is chunked, not streamed), and a plan-level batched decode.
 
 ## Decision family (2026-11-01, vllm-sr d3)
 
@@ -2091,7 +2175,7 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 | `src/util/` | shared infra: backend/device, `rss_mib`, server lock/panic helpers (`http`), Q8 low-RAM mapper (`quant`), `Proj`/`ProjKind`/`FusedGroup` (`proj`), `RopeCache` (`rope`), load-report checks (`store`), the shared checkpoint trait (`checkpoint`), GGUF access (`gguf`), the GGUF tokenizer builder (`gguf_tokenizer`), query-chunked causal attention for the NPU path (`causal`), `hf-hub` model resolution (`hub`), and the family-agnostic disk prefix K/V store (`kv_cache`, format f2) |
 | `src/qwen3_embedding/` | Qwen3-Embedding family: model (layers, RoPE, attention paths, stage timers), loader (f32/f16/bf16, `--quant q8`, per-stage NPU pack-and-drop + `load_cpu_projections`), and the prefix K/V adapter (`cache`) |
 | `src/qwen35_intent/` | Qwen3.5-0.8B intent family: model (chunked/recurrent gated delta rule, gated full attention, caches, greedy generation), loader (`model.language_model.*`, NPU pack-and-drop, `load_for_serving`) |
-| `src/gemma/` | shared Gemma 4 building blocks: `config` schemas, `layers` (NPU/SRQ/`ClippableLinear`), `qat`, `media`, `audio` + `audio_frontend`, `vision`, `inputs`, and the `TowerSet` selector the deferred vision/audio half loads use |
+| `src/gemma/` | shared Gemma 4 building blocks: `config` schemas, `layers` (NPU/SRQ/`ClippableLinear`), `qat`, `qat_cpu` (mmap-packed int8 CPU linears), `media`, `audio` + `audio_frontend`, `vision`, `inputs`, and the `TowerSet` selector the deferred vision/audio half loads use |
 | `src/gemma/embeddinggemma/` | EmbeddingGemma 2 family: text backbone, multimodal assembly, per-stage NPU loaders |
 | `src/gemma/gemma4/` | Gemma 4 E2B-it family: causal decoder, loader (f32/f16/q8/QAT, `pack_text_for_prefill`), chat template + sampling (`GenStats.stopped`), and the prefix K/V adapter (`cache`) |
 | `src/bin/wgpu_probe.rs` | Vulkan/wgpu GPU probe (`gpu-*` features) |

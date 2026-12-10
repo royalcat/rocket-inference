@@ -15,6 +15,8 @@
 //! tensor); the loader materializes the transposed table once for logits.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use burn::prelude::*;
@@ -77,9 +79,36 @@ pub fn pack_text_for_prefill(
 /// memory while the store applies it, so no float copy is ever materialized.
 static QAT_NPU_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The plan seam is mandatory for the QAT NPU path: the per-op QAT path is not
+/// shipped (the plan carries the causal block, KV sharing and the new-KV output).
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
-pub fn set_qat_npu(threads: usize) {
+static QAT_NPU_PLAN: AtomicBool = AtomicBool::new(false);
+
+/// Keep a QAT checkpoint's linears packed and serve them from the memory-mapped
+/// file (`--device cpu` on a QAT Gemma 4 checkpoint). Set before the load.
+static QAT_CPU_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_qat_cpu() {
+    if std::env::var("ROCKET_QAT_CPU").is_ok_and(|v| v == "0") {
+        return;
+    }
+    crate::gemma::layers::clear_qat_cpu_weights();
+    QAT_CPU_MODE.store(true, Ordering::Relaxed);
+}
+
+pub fn qat_cpu_mode() -> bool {
+    QAT_CPU_MODE.load(Ordering::Relaxed)
+}
+
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+pub fn set_qat_npu(threads: usize, plan: bool) {
     QAT_NPU_THREADS.store(threads, std::sync::atomic::Ordering::Relaxed);
+    QAT_NPU_PLAN.store(plan, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(feature = "npu", target_arch = "aarch64"))]
+fn qat_npu_plan() -> bool {
+    QAT_NPU_PLAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn qat_npu_threads() -> Option<usize> {
@@ -89,8 +118,139 @@ fn qat_npu_threads() -> Option<usize> {
     }
 }
 
-/// Whether `model_dir` holds a pre-quantized Gemma (QAT) safetensors checkpoint.
+/// Pack 2/4-bit QAT linears as resident int4 by default (the decode memory
+/// path); `ROCKET_QAT_INT4=0` keeps the int8 reference.
 #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+fn qat_npu_int4() -> bool {
+    std::env::var("ROCKET_QAT_INT4")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// Full paths the packed-mmap store pass must skip (they are served from the
+/// mapping, and their lazy parameters are never materialized).
+static QAT_SKIP: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+fn set_qat_skip(paths: impl IntoIterator<Item = String>) {
+    *QAT_SKIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(paths.into_iter().collect());
+}
+
+fn clear_qat_skip() {
+    *QAT_SKIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The `PathFilter` predicate: include every parameter except the packed/served
+/// ones. (The store filters after adapting, so the adapter in packed mode must
+/// also be the plain dtype one — no QAT unpack.)
+fn qat_filter_include(path: &str, _container: &str) -> bool {
+    let guard = QAT_SKIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !guard.as_ref().is_some_and(|s| s.contains(path))
+}
+
+fn packed_filter() -> burn_store::PathFilter {
+    burn_store::PathFilter::new().with_predicate(qat_filter_include)
+}
+
+/// Packed linears of one store pass, by full tensor name (`...q_proj.weight`).
+fn build_packed(
+    file: &crate::gemma::qat::PackedFile,
+    qat: &crate::gemma::qat::QatConfig,
+    scales: &QatScales,
+    prefix: &str,
+) -> Result<std::collections::HashMap<String, Arc<crate::gemma::qat_cpu::PackedLinear>>> {
+    use crate::gemma::qat::values_per_byte;
+    let mut out = std::collections::HashMap::new();
+    for name in file.names() {
+        if !name.starts_with(prefix) || !name.ends_with(".weight") {
+            continue;
+        }
+        let module = &name[..name.len() - ".weight".len()];
+        if module.ends_with(".lm_head") {
+            // Tied to `embed_tokens`; the model has no such parameter.
+            continue;
+        }
+        let Some(scale) = scales.get(module) else {
+            continue;
+        };
+        let Some(bits) = qat.bits_for(module) else {
+            // A scale without a conversion rule would otherwise load the U8
+            // codes as float bytes through the plain adapter.
+            anyhow::bail!("{name}: has QAT scales but is marked not-converted");
+        };
+        let shape = file.shape(name)?;
+        if shape.len() != 2 {
+            continue;
+        }
+        let (n, packed_k) = (shape[0], shape[1]);
+        // A per-channel linear: one scale per output row. Block-scaled weights
+        // are the token tables (`embedding_quantized`), not `.weight` linears;
+        // anything else here would otherwise load as garbage bytes.
+        if scale.weight_scale.len() != n {
+            anyhow::bail!(
+                "{name}: {} scales for {n} output rows (not a per-channel linear)",
+                scale.weight_scale.len()
+            );
+        }
+        let k = packed_k * values_per_byte(bits);
+        let data = file
+            .byte_view(name)
+            .with_context(|| format!("map packed weight {name}"))?;
+        let Some(weight) = crate::gemma::qat_cpu::PackedLinear::from_parts(bits, n, k, data, scale)
+        else {
+            anyhow::bail!(
+                "{name}: {bits}-bit packed weight [{n}, {packed_k}] with {} scales is not a \
+                 per-channel linear",
+                scale.weight_scale.len()
+            );
+        };
+        out.insert(name.clone(), Arc::new(weight));
+    }
+    Ok(out)
+}
+
+/// Bind the packed map to the loaded module's parameter ids and register them.
+fn bind_packed<M: burn::module::Module>(
+    model: &M,
+    packed: &mut std::collections::HashMap<String, Arc<crate::gemma::qat_cpu::PackedLinear>>,
+) -> usize {
+    use burn::module::{ModuleVisitor, Param};
+
+    #[derive(Default)]
+    struct Paths {
+        stack: Vec<String>,
+        out: Vec<(String, burn::module::ParamId)>,
+    }
+    impl ModuleVisitor for Paths {
+        fn enter_module(&mut self, name: &str, _container_type: &str) {
+            self.stack.push(name.to_string());
+        }
+        fn exit_module(&mut self, _name: &str, _container_type: &str) {
+            self.stack.pop();
+        }
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.out.push((self.stack.join("."), param.id));
+        }
+    }
+    let mut paths = Paths::default();
+    model.visit(&mut paths);
+    let mut bound = 0usize;
+    for (path, id) in paths.out {
+        if let Some(weight) = packed.remove(&path) {
+            crate::gemma::layers::register_qat_cpu_weight(id, weight);
+            bound += 1;
+        }
+    }
+    bound
+}
+
+/// Whether `model_dir` holds a pre-quantized Gemma (QAT) safetensors checkpoint.
 pub fn is_qat_checkpoint(model_dir: &Path) -> bool {
     std::fs::read_to_string(model_dir.join("config.json"))
         .ok()
@@ -320,6 +480,11 @@ pub fn load_gen_model(
             return load_gen_model_gguf(&mut ckpt, model_dir, dtype, device, defer_towers);
         }
     }
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    anyhow::ensure!(
+        qat_npu_threads().is_none() || qat_npu_plan(),
+        "the QAT NPU path requires ROCKET_PLAN/--plan (the per-op QAT path is not implemented)"
+    );
     let cfg = Emb2Config::from_file(&model_dir.join("config.json"))?;
     let t0 = std::time::Instant::now();
     let mut model = GenRoot::new(&cfg.text_config, device);
@@ -340,16 +505,59 @@ pub fn load_gen_model(
             t0.elapsed().as_secs_f64()
         );
     }
+    // Fully memory-mapped CPU path: the packed weights stay byte views of the
+    // checkpoint and are computed on the fly; the store pass only applies the
+    // small float tensors (norms, the unquantized projection) and skips every
+    // packed weight *before* it would be read. The NPU pack is the alternative
+    // route and owns its own adapter.
+    let mmap_mode = qat.is_some() && qat_cpu_mode() && qat_npu_threads().is_none();
+    let mapped = if mmap_mode {
+        Some(std::sync::Arc::new(crate::gemma::qat::PackedFile::open(
+            &model_dir.join("model.safetensors"),
+        )?))
+    } else {
+        None
+    };
     let mut store =
         SafetensorsStore::from_file(model_dir.join("model.safetensors")).allow_partial(true);
     let scales = match &qat {
         Some(_) => {
-            let scales = crate::gemma::qat::read_scales(&mut store)?;
+            let scales = match &mapped {
+                Some(file) => crate::gemma::qat::read_scales_mapped(file)?,
+                None => crate::gemma::qat::read_scales(&mut store)?,
+            };
             println!("QAT checkpoint: {} quantized modules", scales.len());
             Some(std::sync::Arc::new(scales))
         }
         None => None,
     };
+    let mut packed_text = match (&mapped, &qat, &scales) {
+        (Some(file), Some(qat), Some(scales)) => {
+            let t = std::time::Instant::now();
+            let packed = build_packed(file, qat, scales, "model.language_model.")?;
+            let bytes: usize = packed.values().map(|w| w.packed_bytes()).sum();
+            println!(
+                "QAT: {} text linears served from the mmap ({:.2} GiB packed, {:.2}s); \
+                 no weight copy is made",
+                packed.len(),
+                bytes as f64 / (1u64 << 30) as f64,
+                t.elapsed().as_secs_f64()
+            );
+            Some(packed)
+        }
+        _ => None,
+    };
+    if let Some(packed) = &packed_text {
+        set_qat_skip(packed.keys().cloned().chain([
+            "model.language_model.embed_tokens.weight".to_string(),
+            "model.language_model.embed_tokens_per_layer.weight".to_string(),
+        ]));
+        // Both token tables load as file-backed views; drop their lazy f32
+        // parameters before the store visits them.
+        model.text_mut().shrink_ple_table(device);
+        model.text_mut().shrink_embed_table(device);
+        store = store.filter(packed_filter());
+    }
     if std::env::var_os("ROCKET_PHASE_LOG").is_some() {
         eprintln!(
             "load stage [read_scales]: {:.1}s",
@@ -386,17 +594,44 @@ pub fn load_gen_model(
             t0.elapsed().as_secs_f64()
         );
     }
-    let mut store = with_load_adapters(
-        store,
-        qat.as_ref(),
-        scales.as_ref(),
-        dtype,
-        device,
-        npu_pack,
-    );
+    let mut store = if packed_text.is_some() {
+        // No QAT adapter here: it would unpack each weight before the filter
+        // sees it. The packed weights are skipped, so the plain dtype chain is
+        // all the remaining tensors need. Q8 only has to reach the (few)
+        // unquantized linears, and there is no Q8 mapper pass in this mode, so
+        // those load f32 rather than f16 (f16 weights with f32 activations
+        // would hit flex's dtype check).
+        let plain = if dtype == LoadDtype::Q8 {
+            LoadDtype::F32
+        } else {
+            dtype
+        };
+        store.with_from_adapter(PyTorchToBurnAdapter.chain(LoadDtypeAdapter::new(device, plain)))
+    } else {
+        with_load_adapters(
+            store,
+            qat.as_ref(),
+            scales.as_ref(),
+            dtype,
+            device,
+            npu_pack,
+        )
+    };
     let result = model
         .load_from(&mut store)
         .with_context(|| format!("load {}", model_dir.display()))?;
+    if let Some(mut packed) = packed_text.take() {
+        let bound = bind_packed(&model, &mut packed);
+        clear_qat_skip();
+        if !packed.is_empty() {
+            let sample: Vec<&String> = packed.keys().take(4).collect();
+            anyhow::bail!(
+                "{} mapped QAT linears matched no parameter (e.g. {sample:?})",
+                packed.len()
+            );
+        }
+        println!("QAT: {bound} text linears bound to their parameters");
+    }
     if std::env::var_os("ROCKET_PHASE_LOG").is_some() {
         eprintln!(
             "load stage [load_from done]: {:.1}s",
@@ -405,13 +640,25 @@ pub fn load_gen_model(
     }
     // KV-shared layers never compute K/V, so checkpoints may omit their
     // weights (the QAT export does; the bf16 one ships them anyway).
-    crate::util::store::check_load_report(&result, |name| is_shared_kv_param(name, first_shared))?;
+    // The QAT CPU path serves the token table as a file-backed view and stubs
+    // its parameter (as the NPU path does); the file tensor is filtered out.
+    let qat_table = crate::gemma::layers::qat_cpu_active();
+    crate::util::store::check_load_report(&result, |name| {
+        is_shared_kv_param(name, first_shared)
+            || (qat_table
+                && (name.ends_with("embed_tokens.weight")
+                    || name.ends_with("embed_tokens_per_layer.weight")))
+    })?;
     let tolerated = result.missing.len();
     if qat.is_some() {
         // Packed token tables are served as file-backed views of the mapped
         // checkpoint: row lookups touch only the rows used, and the pages stay
         // reclaimable instead of being an anonymous copy.
-        let file = crate::gemma::qat::PackedFile::open(&model_dir.join("model.safetensors")).ok();
+        let file: Option<Arc<crate::gemma::qat::PackedFile>> = mapped.clone().or_else(|| {
+            crate::gemma::qat::PackedFile::open(&model_dir.join("model.safetensors"))
+                .ok()
+                .map(Arc::new)
+        });
         let read_table = |store: &mut SafetensorsStore,
                           base: &str,
                           bits: u8|
@@ -482,8 +729,19 @@ pub fn load_gen_model(
     }
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if npu_pack.is_some() {
+        anyhow::ensure!(
+            qat_npu_plan(),
+            "the QAT NPU path requires ROCKET_PLAN/--plan (the per-op QAT path is not implemented)"
+        );
+        crate::gemma::layers::set_npu_glue(true);
         let n = register_qat_npu(&model);
         pack_npu_head(&model);
+        let (planned, total) = model.text_mut().register_plans();
+        anyhow::ensure!(
+            planned == total,
+            "the QAT NPU path registered {planned}/{total} Gemma 4 plan layers"
+        );
+        println!("text: plan seam on {planned}/{total} layers (--plan auto)");
         if std::env::var_os("ROCKET_PHASE_LOG").is_some() {
             let g = |c: &std::sync::atomic::AtomicU64| {
                 c.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9
@@ -501,8 +759,9 @@ pub fn load_gen_model(
             bytes = st.weights_bytes;
         }
         count += n;
+        let kind = if qat_npu_int4() { "int4/int8" } else { "int8" };
         println!(
-            "NPU: {count} QAT linears resident as per-channel int8 ({:.2} GiB BO); \
+            "NPU: {count} QAT linears resident as per-channel {kind} ({:.2} GiB BO); \
              prefill and decode on the NPU, no CPU copies",
             bytes as f64 / (1u64 << 30) as f64
         );
@@ -536,6 +795,12 @@ pub fn load_gen_model(
         libc::malloc_trim(0);
     }
     let model = match dtype {
+        // The packed QAT linears are already int8; a Q8 pass would materialize
+        // every lazy parameter just to replace it.
+        LoadDtype::Q8 if crate::gemma::layers::qat_cpu_active() => {
+            println!("QAT: --quant q8 ignored for the packed weights (they are already int8)");
+            model
+        }
         LoadDtype::Q8 => quantize_gen(model)?,
         LoadDtype::F16 => {
             crate::gemma::layers::set_f16_weights(true);
@@ -816,6 +1081,12 @@ pub fn load_towers(
         serde_json::from_str(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
     let qat = crate::gemma::qat::QatConfig::from_json(&cfg_json)?;
     let scales = match &qat {
+        Some(_) if qat_cpu_mode() => {
+            let file = crate::gemma::qat::PackedFile::open(&model_dir.join("model.safetensors"))?;
+            Some(std::sync::Arc::new(crate::gemma::qat::read_scales_mapped(
+                &file,
+            )?))
+        }
         Some(_) => {
             let mut store = SafetensorsStore::from_file(model_dir.join("model.safetensors"))
                 .allow_partial(true);
@@ -857,6 +1128,13 @@ fn load_towers_with(
         return Ok(());
     }
     let cfg = Emb2Config::from_file(&model_dir.join("config.json"))?;
+    let mapped = if qat.is_some() && qat_cpu_mode() {
+        Some(Arc::new(crate::gemma::qat::PackedFile::open(
+            &model_dir.join("model.safetensors"),
+        )?))
+    } else {
+        None
+    };
     if need.vision {
         let vision_cfg = cfg
             .vision_config
@@ -887,7 +1165,16 @@ fn load_towers_with(
         // f32; the text body's dtype (f16/bf16/q8) does not apply to them.
         // Loading them in the model dtype made every media request panic on
         // dtype-mixed ops, so they always load f32.
-        let applied = load_tower_half(&mut root, "vision", model_dir, qat, scales, device)?;
+        let applied = load_tower_half(
+            &mut root,
+            "vision",
+            model_dir,
+            qat,
+            scales,
+            device,
+            mapped.as_ref(),
+            "model.vision_tower.",
+        )?;
         println!(
             "towers: loaded vision (f32, {applied} tensors) in {:.2}s \
              (resident {:.0} MiB anon)",
@@ -920,7 +1207,16 @@ fn load_towers_with(
                 device,
             ),
         };
-        let applied = load_tower_half(&mut root, "audio", model_dir, qat, scales, device)?;
+        let applied = load_tower_half(
+            &mut root,
+            "audio",
+            model_dir,
+            qat,
+            scales,
+            device,
+            mapped.as_ref(),
+            "model.audio_tower.",
+        )?;
         println!(
             "towers: loaded audio (f32, {applied} tensors) in {:.2}s \
              (resident {:.0} MiB anon)",
@@ -940,28 +1236,67 @@ fn load_towers_with(
     skip_all,
     fields(half = part, tensors = tracing::field::Empty)
 )]
-fn load_tower_half<M: ModuleSnapshot>(
+#[allow(clippy::too_many_arguments)]
+fn load_tower_half<M: ModuleSnapshot + burn::module::Module>(
     root: &mut M,
     part: &str,
     model_dir: &std::path::Path,
     qat: &Option<crate::gemma::qat::QatConfig>,
     scales: &Option<std::sync::Arc<QatScales>>,
     device: &Device,
+    mapped: Option<&Arc<crate::gemma::qat::PackedFile>>,
+    prefix: &str,
 ) -> Result<usize> {
     let tower_dtype = LoadDtype::F32;
+    let mut packed = match (mapped, qat.as_ref(), scales.as_deref()) {
+        (Some(file), Some(qat), Some(scales)) => {
+            let t = std::time::Instant::now();
+            let packed = build_packed(file, qat, scales, prefix)?;
+            let bytes: usize = packed.values().map(|w| w.packed_bytes()).sum();
+            println!(
+                "QAT: {} {part} linears served from the mmap ({:.2} GiB packed, {:.2}s)",
+                packed.len(),
+                bytes as f64 / (1u64 << 30) as f64,
+                t.elapsed().as_secs_f64()
+            );
+            Some(packed)
+        }
+        _ => None,
+    };
+    if let Some(packed) = &packed {
+        set_qat_skip(packed.keys().cloned());
+    }
     let store =
         SafetensorsStore::from_file(model_dir.join("model.safetensors")).allow_partial(true);
-    let mut store = with_load_adapters(
-        store,
-        qat.as_ref(),
-        scales.as_ref(),
-        tower_dtype,
-        device,
-        None,
-    );
+    let mut store = if packed.is_some() {
+        store.filter(packed_filter()).with_from_adapter(
+            PyTorchToBurnAdapter.chain(LoadDtypeAdapter::new(device, tower_dtype)),
+        )
+    } else {
+        with_load_adapters(
+            store,
+            qat.as_ref(),
+            scales.as_ref(),
+            tower_dtype,
+            device,
+            None,
+        )
+    };
     let result = root
         .load_from(&mut store)
         .with_context(|| format!("load {part} towers from {}", model_dir.display()))?;
+    if let Some(mut p) = packed.take() {
+        let bound = bind_packed(root, &mut p);
+        clear_qat_skip();
+        if !p.is_empty() {
+            let sample: Vec<&String> = p.keys().take(4).collect();
+            anyhow::bail!(
+                "{} mapped QAT {part} linears matched no parameter (e.g. {sample:?})",
+                p.len()
+            );
+        }
+        println!("QAT: {bound} {part} linears bound to their parameters");
+    }
     crate::util::store::check_missing(&result, |_| false)?;
     // The towers sit behind a `#[module(skip)]` field, so the main pass's
     // visitor cannot see them: their SRQ scales are registered here (through
@@ -1015,6 +1350,10 @@ pub fn build_lm_head(text: &GenTextModel, dtype: DType, device: &Device) -> Tens
     // this tensor, so do not materialize the 1.3 GiB dense table.
     #[cfg(all(feature = "npu", target_arch = "aarch64"))]
     if crate::gemma::layers::npu_head().is_some() {
+        return Tensor::<2>::zeros([1, 1], (device, dtype));
+    }
+    // The CPU mmap path computes the logits straight from the packed table.
+    if text.packed_embed().is_some() && crate::gemma::layers::qat_cpu_active() {
         return Tensor::<2>::zeros([1, 1], (device, dtype));
     }
     if let Some(table) = text.packed_embed() {
@@ -1147,14 +1486,25 @@ impl ModuleAdapter for QatAdapter {
                         let t_b = std::time::Instant::now();
                         let codes = crate::gemma::qat::unpack_codes(&bytes, bits, rows, k);
                         let t_c = std::time::Instant::now();
-                        let id = crate::rocket::pack_qat(
-                            &codes,
-                            scales.weight_scale.clone(),
-                            rows,
-                            k,
-                            scales.in_scale,
-                            scales.out_scale,
-                        );
+                        let id = if qat_npu_int4() && matches!(bits, 2 | 4) {
+                            crate::rocket::pack_qat4(
+                                &codes,
+                                scales.weight_scale.clone(),
+                                rows,
+                                k,
+                                scales.in_scale,
+                                scales.out_scale,
+                            )
+                        } else {
+                            crate::rocket::pack_qat(
+                                &codes,
+                                scales.weight_scale.clone(),
+                                rows,
+                                k,
+                                scales.in_scale,
+                                scales.out_scale,
+                            )
+                        };
                         let t_d = std::time::Instant::now();
                         for (c, d) in [
                             (&LOAD_BYTES_NS, t_b - t_a),
@@ -1281,12 +1631,17 @@ fn pack_npu_head(model: &GenRoot) {
     let t0 = std::time::Instant::now();
     let codes =
         crate::gemma::qat::unpack_codes(table.data.as_slice(), table.bits, table.rows, table.k);
-    let id = crate::rocket::pack_qat(&codes, table.scales.clone(), table.rows, table.k, 0.0, 0.0);
+    let id = if qat_npu_int4() {
+        crate::rocket::pack_qat4(&codes, table.scales.clone(), table.rows, table.k, 0.0, 0.0)
+    } else {
+        crate::rocket::pack_qat(&codes, table.scales.clone(), table.rows, table.k, 0.0, 0.0)
+    };
     crate::gemma::layers::set_npu_head(id);
     println!(
-        "NPU: tied lm_head [{} x {}] resident as per-channel int8 in {:.2}s",
+        "NPU: tied lm_head [{} x {}] resident as per-channel {} in {:.2}s",
         table.rows,
         table.k,
+        if qat_npu_int4() { "int4" } else { "int8" },
         t0.elapsed().as_secs_f64()
     );
 }

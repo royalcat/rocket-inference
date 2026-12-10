@@ -480,6 +480,16 @@ fn spec_draft_len(opts: &GenOptions) -> usize {
 
 /// The tokens that followed the most recent earlier occurrence of the history's
 /// trailing 3- (then 2-) gram, at most `k` of them; empty when there is none.
+/// The draft for one decode step: never past the remaining output budget,
+/// because the 1 + draft verify forward writes RoPE/KV positions beyond the
+/// tokens it can emit.
+fn step_draft(hist: &[u32], spec_k: usize, remaining: usize) -> Vec<u32> {
+    if spec_k == 0 || remaining == 0 {
+        return Vec::new();
+    }
+    draft_lookup(hist, spec_k.min(remaining))
+}
+
 fn draft_lookup(hist: &[u32], k: usize) -> Vec<u32> {
     let len = hist.len();
     for n in [3usize, 2] {
@@ -555,11 +565,11 @@ fn decode_loop(
             break;
         }
         let seq_start = kv.len;
-        let draft = if spec_k > 0 {
-            draft_lookup(&hist, spec_k)
-        } else {
-            Vec::new()
-        };
+        // Never draft past the output budget: a 1 + spec_k verify forward runs
+        // RoPE/KV positions beyond the tokens it can emit, and the RoPE table is
+        // sized for `prompt + max_new_tokens + 1` rows.
+        let remaining = opts.max_new_tokens.saturating_sub(out.len());
+        let draft = step_draft(&hist, spec_k, remaining);
         if !draft.is_empty() {
             let mut toks = vec![next];
             toks.extend_from_slice(&draft);
@@ -707,7 +717,16 @@ pub(crate) fn gen_eos(model_dir: &Path) -> Vec<u32> {
 
 #[cfg(test)]
 mod spec_tests {
-    use super::draft_lookup;
+    use super::{draft_lookup, step_draft};
+
+    #[test]
+    fn a_step_draft_never_exceeds_the_remaining_output_budget() {
+        let hist = [5, 6, 7, 8, 9, 5, 6, 7];
+        assert_eq!(step_draft(&hist, 3, 4), vec![8, 9, 5]);
+        assert_eq!(step_draft(&hist, 3, 1), vec![8]);
+        assert!(step_draft(&hist, 3, 0).is_empty());
+        assert!(step_draft(&hist, 0, 4).is_empty());
+    }
 
     #[test]
     fn lookup_drafts_the_continuation_of_the_latest_repeat() {

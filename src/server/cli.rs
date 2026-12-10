@@ -221,8 +221,11 @@ pub fn run(it: impl Iterator<Item = String>) -> Result<()> {
                             "--npu-dtype int8 on gemma4 needs a QAT checkpoint (quant_method gemma)"
                         );
                     }
-                    gen_loader::set_qat_npu(load.npu_threads);
+                    gen_loader::set_qat_npu(load.npu_threads, load.plan.on);
                 }
+            } else if !load.placement.text && gen_loader::is_qat_checkpoint(&model_dir) {
+                // QAT weights on the CPU stay packed in the checkpoint mapping.
+                gen_loader::set_qat_cpu();
             }
             #[allow(unused_mut)]
             let (mut model, cfg) =

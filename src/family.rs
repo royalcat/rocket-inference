@@ -155,7 +155,10 @@ impl Family {
     /// EmbeddingGemma 2's text layer and vision-tower block, and Clef-Omni's
     /// attention sub-block each run per extension call.
     pub fn supports_plan(self) -> bool {
-        matches!(self, Self::Qwen3Embed | Self::Emb2 | Self::Clef)
+        matches!(
+            self,
+            Self::Qwen3Embed | Self::Emb2 | Self::Gemma4 | Self::Clef
+        )
     }
 
     /// A family-specific alias of `ROCKET_PLAN` that `--plan auto` also reads

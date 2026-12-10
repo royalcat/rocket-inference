@@ -277,6 +277,46 @@ pub trait RocketOps: Backend {
         rope: FloatTensor<Self>,
         plan: u64,
     ) -> FloatTensor<Self>;
+
+    /// Register a **Gemma 4 E4B decoder-block** plan. `ids` is `[10]` f32 raw
+    /// weight ids: `qkv_fused, q, k, v, o, gate, up, down, ple_gate,
+    /// ple_projection` (`0` = absent). A KV-shared layer passes `q` and zeros for
+    /// `qkv_fused`/`k`/`v`; it reads the source layer's K/V through the run's
+    /// prefix. `params` is the same `[5*hidden + 2*head_dim + 1]` layout as the
+    /// EmbeddingGemma text plan. `sliding` selects a causal window of `window`
+    /// rows; otherwise attention is dense causal.
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_gemma4_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        ple_dim: usize,
+        window: usize,
+        sliding: usize,
+        eps: f64,
+    ) -> u64;
+
+    /// Run one Gemma 4 block over `x` `[1, S, hidden]` with its PLE input. `cos`
+    /// and `sin` are `[S, D/2]`. `prefix` is `[2, rows, kv_heads*head_dim]`
+    /// (`k` then `v`; `rows = 0` for a cold pass); `pos0` is the absolute
+    /// position of the first query row. The returned tensor is
+    /// `[1, S, hidden + 2*kv_heads*head_dim]`: the block output followed by the
+    /// new K/V rows per token (zero for a query-only shared layer).
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_gemma4_plan_run(
+        x: FloatTensor<Self>,
+        ple_i: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        prefix: FloatTensor<Self>,
+        chunk: usize,
+        pos0: usize,
+        plan: u64,
+    ) -> FloatTensor<Self>;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +333,8 @@ static GEMMA_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
 static GEMMA_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
 static VISION_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
 static VISION_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
+static GEMMA4_PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
+static GEMMA4_PLAN_VALUES: AtomicU64 = AtomicU64::new(0);
 
 /// Accumulated NPU wall times.
 #[derive(Debug, Clone, Copy)]
@@ -318,6 +360,10 @@ pub struct Stats {
     pub vision_plan_calls: u64,
     /// f32 activator elements the vision plan executor moved between its steps.
     pub vision_plan_values: u64,
+    /// Number of `rocket_gemma4_plan_run` block calls (Gemma 4 E4B NPU path).
+    pub gemma4_plan_calls: u64,
+    /// f32 activator elements the Gemma 4 plan executor moved between steps.
+    pub gemma4_plan_values: u64,
 }
 
 /// `(convert_s, npu_s, calls)` accumulated since the last reset.
@@ -332,6 +378,8 @@ pub fn stats() -> Stats {
         gemma_plan_values: GEMMA_PLAN_VALUES.load(Ordering::Relaxed),
         vision_plan_calls: VISION_PLAN_CALLS.load(Ordering::Relaxed),
         vision_plan_values: VISION_PLAN_VALUES.load(Ordering::Relaxed),
+        gemma4_plan_calls: GEMMA4_PLAN_CALLS.load(Ordering::Relaxed),
+        gemma4_plan_values: GEMMA4_PLAN_VALUES.load(Ordering::Relaxed),
     }
 }
 
@@ -346,6 +394,8 @@ pub fn stats_reset() {
     GEMMA_PLAN_VALUES.store(0, Ordering::Relaxed);
     VISION_PLAN_CALLS.store(0, Ordering::Relaxed);
     VISION_PLAN_VALUES.store(0, Ordering::Relaxed);
+    GEMMA4_PLAN_CALLS.store(0, Ordering::Relaxed);
+    GEMMA4_PLAN_VALUES.store(0, Ordering::Relaxed);
 }
 
 /// Live scratch held by the global engine, or `None` before [`init`].
@@ -362,6 +412,10 @@ pub fn mem_stats() -> Option<MemStats> {
                 .map(|r| r.weight.bytes())
                 .sum::<usize>()
             + e.i8_weights
+                .values()
+                .map(|r| r.weight.bytes())
+                .sum::<usize>()
+            + e.qat4_weights
                 .values()
                 .map(|r| r.weight.bytes())
                 .sum::<usize>(),
@@ -553,6 +607,20 @@ struct QatResident {
     check: Option<(Vec<i8>, std::sync::atomic::AtomicUsize)>,
 }
 
+/// A resident per-channel int4 weight of a 2/4-bit QAT linear. The weight
+/// codes are exact int4 values; the activation is split into two exact int4
+/// digits at call time (w4a8).
+struct Qat4Resident {
+    weight: rocket_npu::matmul::I4Weight,
+    k: usize,
+    n: usize,
+    w_scale: Vec<f32>,
+    in_scale: f32,
+    out_scale: f32,
+    /// `sum_k code[n, k]`, the bias term of the two-digit activation split.
+    col_sum: Vec<i32>,
+}
+
 struct FaState {
     fa: RocketFaCtx,
     n_head: usize,
@@ -693,6 +761,9 @@ struct Engine {
     i8_weights: HashMap<u64, I8Resident>,
     /// Resident per-channel int8 weights of QAT checkpoints (share `i8_ctx`).
     qat_weights: HashMap<u64, QatResident>,
+    /// Resident per-channel int4 weights of QAT checkpoints (2/4-bit source).
+    qat4_ctx: Option<rocket_npu::matmul::I4Context>,
+    qat4_weights: HashMap<u64, Qat4Resident>,
     /// Registered decoder-block plans (see [`RocketOps::rocket_plan_register`]).
     plans: HashMap<u64, Plan>,
     /// Registered EmbeddingGemma 2 text-block plans (see
@@ -703,10 +774,14 @@ struct Engine {
     /// [`RocketOps::rocket_vision_plan_register`]); a third id space, so neither
     /// a qwen3 nor a Gemma text plan id can be mistaken for a tower one.
     vision_plans: HashMap<u64, BlockPlan>,
+    /// Registered Gemma 4 decoder-block plans (QAT E4B): causal or sliding,
+    /// query-only for KV-shared layers, and returning their new K/V rows.
+    gemma4_plans: HashMap<u64, BlockPlan>,
     next_id: u64,
     next_plan: u64,
     next_gemma_plan: u64,
     next_vision_plan: u64,
+    next_gemma4_plan: u64,
 }
 
 // SAFETY: the legacy C contexts were not thread-safe and were deliberately not
@@ -747,13 +822,17 @@ pub fn init(threads: usize) -> Result<(), Error> {
         i8_ctx: None,
         i8_weights: HashMap::new(),
         qat_weights: HashMap::new(),
+        qat4_ctx: None,
+        qat4_weights: HashMap::new(),
         plans: HashMap::new(),
         gemma_plans: HashMap::new(),
         vision_plans: HashMap::new(),
+        gemma4_plans: HashMap::new(),
         next_id: 1,
         next_plan: 1,
         next_gemma_plan: 1,
         next_vision_plan: 1,
+        next_gemma4_plan: 1,
     });
     Ok(())
 }
@@ -1048,6 +1127,49 @@ impl RocketOps for Flex {
         plan: u64,
     ) -> FloatTensor<Self> {
         vision_plan_run_impl(x, rope, plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_gemma4_plan_register(
+        ids: FloatTensor<Self>,
+        params: FloatTensor<Self>,
+        hidden: usize,
+        n_head: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        intermediate: usize,
+        ple_dim: usize,
+        window: usize,
+        sliding: usize,
+        eps: f64,
+    ) -> u64 {
+        gemma4_plan_register_impl(
+            ids,
+            params,
+            hidden,
+            n_head,
+            n_kv_heads,
+            head_dim,
+            intermediate,
+            ple_dim,
+            window,
+            sliding,
+            eps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rocket_gemma4_plan_run(
+        x: FloatTensor<Self>,
+        ple_i: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        prefix: FloatTensor<Self>,
+        chunk: usize,
+        pos0: usize,
+        plan: u64,
+    ) -> FloatTensor<Self> {
+        gemma4_plan_run_impl(x, ple_i, cos, sin, prefix, chunk, pos0, plan)
     }
 }
 
@@ -1418,6 +1540,7 @@ enum WeightKind {
     Bf16,
     I8 { group: usize },
     Qat,
+    Qat4,
 }
 
 fn weight_kind(id: u64, k: usize) -> WeightKind {
@@ -1434,6 +1557,12 @@ fn weight_kind(id: u64, k: usize) -> WeightKind {
         } else if let Some(r) = e.qat_weights.get(&id) {
             assert_eq!(k, r.k, "activation K mismatch for NPU QAT weight id {id}");
             WeightKind::Qat
+        } else if let Some(r) = e.qat4_weights.get(&id) {
+            assert_eq!(
+                k, r.k,
+                "activation K mismatch for NPU QAT int4 weight id {id}"
+            );
+            WeightKind::Qat4
         } else {
             panic!("NPU weight id {id} is not packed");
         }
@@ -1484,6 +1613,7 @@ fn matmul_values(a: &[f32], m: usize, k: usize, id: u64) -> (Vec<f32>, usize) {
             matmul_i8_values(m, k, id, group, &q, &a_scale)
         }
         WeightKind::Qat => matmul_qat_values(m, k, id, a),
+        WeightKind::Qat4 => matmul_qat4_values(m, k, id, a),
     }
 }
 
@@ -1632,6 +1762,179 @@ fn matmul_qat_values(m: usize, k: usize, id: u64, values: &[f32]) -> (Vec<f32>, 
     })
 }
 
+fn matmul_qat4_values(m: usize, k: usize, id: u64, values: &[f32]) -> (Vec<f32>, usize) {
+    use rayon::prelude::*;
+
+    let (in_scale, n) = with_engine(|e| {
+        let r = e
+            .qat4_weights
+            .get(&id)
+            .unwrap_or_else(|| panic!("NPU QAT int4 weight id {id} is not packed"));
+        (r.in_scale, r.n)
+    });
+    let m4 = m.div_ceil(4) * 4;
+    let t_conv = Instant::now();
+    let mut q = vec![0i8; m4 * k];
+    let mut row_scale = vec![in_scale; m4];
+    q.par_chunks_mut(k)
+        .zip(row_scale.par_iter_mut())
+        .zip(values.par_chunks(k))
+        .for_each(|((qrow, rs), xrow)| {
+            if in_scale == 0.0 {
+                let amax = xrow.iter().fold(0f32, |a, &v| a.max(v.abs()));
+                *rs = (amax / 127.0).max(1e-12);
+            }
+            let inv = 1.0 / *rs;
+            for (d, &v) in qrow.iter_mut().zip(xrow) {
+                *d = static_code(v, inv);
+            }
+        });
+    T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+    // Exact two-digit split of the int8 activation: a = 16*h + l + 8 with
+    // h = floor(a/16) and l in [-8, 7]. Both digits are valid int4 operands.
+    let mut hi = vec![0i8; m4 * k];
+    let mut lo = vec![0i8; m4 * k];
+    for ((h, l), &a) in hi.iter_mut().zip(lo.iter_mut()).zip(q.iter()) {
+        let a = a as i32;
+        let uh = a.div_euclid(16);
+        *h = uh as i8;
+        *l = (a - 16 * uh - 8) as i8;
+    }
+
+    with_engine(|e| {
+        let r = e
+            .qat4_weights
+            .get(&id)
+            .unwrap_or_else(|| panic!("NPU QAT int4 weight id {id} is not packed"));
+        let weight = &r.weight;
+        let chunk_m = matmul_chunk_m();
+        let chunk = if chunk_m == 0 { m } else { chunk_m.max(4) & !3 };
+        let mut c32: Vec<f32> = vec![0f32; m4 * n];
+        let mut ch: Vec<i32> = Vec::new();
+        let mut cl: Vec<i32> = Vec::new();
+        let mut off = 0;
+        while off < m {
+            let rows = (m - off).min(chunk);
+            let padded = (rows + 3) & !3;
+            ch.clear();
+            ch.resize(padded * n, 0);
+            cl.clear();
+            cl.resize(padded * n, 0);
+            let t_npu = Instant::now();
+            let ctx = e
+                .qat4_ctx
+                .as_mut()
+                .expect("the int4 context exists once an int4 weight is packed");
+            ctx.matmul(
+                padded,
+                k,
+                n,
+                &hi[off * k..(off + padded) * k],
+                &mut ch,
+                weight,
+            )
+            .unwrap_or_else(|err| {
+                op_failure("rocket_matmul_int4_prepacked", err.c_code(), padded, k, n)
+            });
+            ctx.matmul(
+                padded,
+                k,
+                n,
+                &lo[off * k..(off + padded) * k],
+                &mut cl,
+                weight,
+            )
+            .unwrap_or_else(|err| {
+                op_failure("rocket_matmul_int4_prepacked", err.c_code(), padded, k, n)
+            });
+            T_NPU_US.fetch_add(t_npu.elapsed().as_micros() as u64, Ordering::Relaxed);
+            NPU_CALLS.fetch_add(2, Ordering::Relaxed);
+
+            let t_conv = Instant::now();
+            let ws = &r.w_scale;
+            let cs = &r.col_sum;
+            let out_scale = r.out_scale;
+            let out_inv = if out_scale != 0.0 {
+                1.0 / out_scale
+            } else {
+                0.0
+            };
+            let rs = &row_scale[off..off + rows];
+            c32[off * n..(off + rows) * n]
+                .par_chunks_mut(n)
+                .zip(ch[..rows * n].par_chunks(n))
+                .zip(cl[..rows * n].par_chunks(n))
+                .zip(rs.par_iter())
+                .for_each(|(((orow, hrow), lrow), &row_in)| {
+                    for (col, o) in orow.iter_mut().enumerate() {
+                        let acc =
+                            16i64 * hrow[col] as i64 + lrow[col] as i64 + 8i64 * cs[col] as i64;
+                        let y = acc as f32 * (row_in * ws[col]);
+                        *o = if out_scale != 0.0 {
+                            static_code(y, out_inv) as f32 * out_scale
+                        } else {
+                            y
+                        };
+                    }
+                });
+            T_CONVERT_US.fetch_add(t_conv.elapsed().as_micros() as u64, Ordering::Relaxed);
+            off += rows;
+        }
+        c32.truncate(m * n);
+        (c32, n)
+    })
+}
+
+/// Pack a 2/4-bit QAT linear as a resident per-channel int4 weight. The codes
+/// are the exact source values in `[-8, 7]`; the caller keeps no copy.
+pub fn pack_qat4(
+    codes: &[i8],
+    w_scale: Vec<f32>,
+    n: usize,
+    k: usize,
+    in_scale: f32,
+    out_scale: f32,
+) -> WeightId {
+    assert_eq!(codes.len(), n * k, "QAT codes must be [N, K]");
+    assert_eq!(w_scale.len(), n, "one weight scale per output channel");
+    assert!(
+        codes.iter().all(|&c| (-8..=7).contains(&c)),
+        "int4 codes must be in [-8, 7]"
+    );
+    assert!(in_scale >= 0.0, "QAT input scale must not be negative");
+    assert_eq!(k % 32, 0, "the int4 path needs K % 32 == 0 (K={k})");
+    assert_eq!(n % 64, 0, "the int4 path needs N % 64 == 0 (N={n})");
+    let col_sum: Vec<i32> = (0..n)
+        .map(|col| (0..k).map(|p| codes[col * k + p] as i32).sum())
+        .collect();
+    with_engine(|e| {
+        let threads = e.threads;
+        let ctx = e.qat4_ctx.get_or_insert_with(|| {
+            rocket_npu::matmul::I4Context::new(threads)
+                .unwrap_or_else(|err| op_failure("rocket_i4_ctx_create", err.c_code(), 0, k, n))
+        });
+        let weight = ctx
+            .pack_weight(PACK_M, k, n, codes)
+            .unwrap_or_else(|err| op_failure("rocket_i4_weights_pack", err.c_code(), PACK_M, k, n));
+        let id = e.next_id;
+        e.next_id += 1;
+        e.qat4_weights.insert(
+            id,
+            Qat4Resident {
+                weight,
+                k,
+                n,
+                w_scale,
+                in_scale,
+                out_scale,
+                col_sum,
+            },
+        );
+        WeightId(id)
+    })
+}
+
 /// Pack one pre-quantized `[N, K]` per-channel int8 weight of a QAT checkpoint
 /// (int4/int8 codes widened to `i8`, symmetric, no zero point). `w_scale` is the
 /// per-output-channel dequant scale `[N]`; `in_scale` is the calibrated static
@@ -1690,7 +1993,7 @@ impl WeightId {
     /// output to the calibrated grid itself, so the caller must not apply the
     /// checkpoint's SRQ rounding around it.
     pub fn is_qat(self) -> bool {
-        with_engine(|e| e.qat_weights.contains_key(&self.0))
+        with_engine(|e| e.qat_weights.contains_key(&self.0) || e.qat4_weights.contains_key(&self.0))
     }
 }
 
@@ -1707,6 +2010,7 @@ pub fn release_weight(id: WeightId) {
         let _ = e.bf16_weights.remove(&id.0);
         let _ = e.i8_weights.remove(&id.0);
         let _ = e.qat_weights.remove(&id.0);
+        let _ = e.qat4_weights.remove(&id.0);
     }
 }
 
@@ -2534,6 +2838,68 @@ pub fn gemma_plan_run(
     ))
 }
 
+/// Register a Gemma 4 E4B decoder-block plan.
+///
+/// `ids` is `[10]` raw [`WeightId`] values: `qkv_fused, q, k, v, o, gate, up,
+/// down, ple_gate, ple_projection` (`0` = absent). A KV-shared layer passes `q`
+/// and zeros for the fused/k/v slots. `params` is the same norm/scale layout as
+/// [`gemma_plan_register`]. The plan is causal, or causal-windowed when
+/// `sliding` is set, and always returns its new K/V rows from the run.
+#[allow(clippy::too_many_arguments)]
+pub fn gemma4_plan_register(
+    ids: Tensor<1>,
+    params: Tensor<1>,
+    hidden: usize,
+    n_head: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    intermediate: usize,
+    ple_dim: usize,
+    window: usize,
+    sliding: bool,
+    eps: f64,
+) -> u64 {
+    <Dispatch as RocketOps>::rocket_gemma4_plan_register(
+        ids.into_dispatch(),
+        params.into_dispatch(),
+        hidden,
+        n_head,
+        n_kv_heads,
+        head_dim,
+        intermediate,
+        ple_dim,
+        window,
+        sliding as usize,
+        eps,
+    )
+}
+
+/// Run one Gemma 4 E4B block. `prefix` is `[2, rows, kv]` (`k` then `v`; rows 0
+/// for a cold pass), `pos0` the absolute position of the first query row, and the
+/// result is `[1, S, hidden + 2*kv]`: output followed by the new K/V rows.
+#[allow(clippy::too_many_arguments)]
+pub fn gemma4_plan_run(
+    x: Tensor<3>,
+    ple_i: Tensor<3>,
+    cos: Tensor<2>,
+    sin: Tensor<2>,
+    prefix: Tensor<3>,
+    chunk: usize,
+    pos0: usize,
+    plan: u64,
+) -> Tensor<3> {
+    Tensor::from_dispatch(<Dispatch as RocketOps>::rocket_gemma4_plan_run(
+        x.into_dispatch(),
+        ple_i.into_dispatch(),
+        cos.into_dispatch(),
+        sin.into_dispatch(),
+        prefix.into_dispatch(),
+        chunk,
+        pos0,
+        plan,
+    ))
+}
+
 /// Register an **EmbeddingGemma 2 vision-tower block** plan and return its handle.
 ///
 /// `ids` is `[7]` f32 carrying raw [`WeightId`] values in the order
@@ -2599,6 +2965,86 @@ pub fn vision_plan_run(x: Tensor<3>, rope: Tensor<3>, plan: u64) -> Tensor<3> {
 /// engine lock themselves and `std::sync::Mutex` is not reentrant, so a block run
 /// is a sequence of short engine critical sections, one per op.)
 struct EngineOps;
+
+/// Gemma 4's plan backend. The prefill attention is the NPU op; single-token
+/// decode uses a small f32 GQA kernel, because copying the whole KV prefix to
+/// the NPU for one query row is slower than the CPU dot products at this
+/// geometry. The matmul, norms and RoPE are the plan's normal kernels.
+struct Gemma4Ops;
+
+impl rocket_npu::plan::Backend for Gemma4Ops {
+    fn matmul(
+        &mut self,
+        w: WeightSlot,
+        a: &[f32],
+        m: usize,
+        k: usize,
+    ) -> rocket_npu::Result<Vec<f32>> {
+        Ok(matmul_values(a, m, k, w.0).0)
+    }
+
+    fn attention(&mut self, call: AttnCall<'_>) -> rocket_npu::Result<Vec<f32>> {
+        let n_q = call.q.len() / (call.heads * call.head_dim);
+        if n_q == 1 && !call.whole {
+            return Ok(decode_attention_values(&call));
+        }
+        EngineOps.attention(call)
+    }
+}
+
+/// One query row against the cached K/V, GQA, f32. `kv_start` is normally 0.
+fn decode_attention_values(call: &AttnCall<'_>) -> Vec<f32> {
+    let (h, kv, dh) = (call.heads, call.kv_heads, call.head_dim);
+    let n_kv = call.k.len() / (kv * dh);
+    let group = h / kv;
+    let mut out = vec![0f32; h * dh];
+    let mut score = vec![0f32; n_kv];
+    for hi in 0..h {
+        let khi = hi / group;
+        let qrow = &call.q[hi * dh..(hi + 1) * dh];
+        for j in 0..n_kv {
+            let kabs = call.kv_start + j;
+            let qabs = call.q_start;
+            let keep = match call.mask {
+                AttnMask::Causal => kabs <= qabs,
+                AttnMask::CausalWindow(w) => kabs <= qabs && kabs + w > qabs,
+                _ => true,
+            };
+            if !keep {
+                score[j] = f32::NEG_INFINITY;
+                continue;
+            }
+            let krow = &call.k[j * kv * dh + khi * dh..j * kv * dh + (khi + 1) * dh];
+            let mut s = 0f32;
+            for d in 0..dh {
+                s += qrow[d] * krow[d];
+            }
+            score[j] = s * call.scale;
+        }
+        let mut max = f32::NEG_INFINITY;
+        for &s in &score {
+            max = max.max(s);
+        }
+        let mut sum = 0f32;
+        for s in &mut score {
+            *s = (*s - max).exp();
+            sum += *s;
+        }
+        let inv = 1.0 / sum;
+        let orow = &mut out[hi * dh..(hi + 1) * dh];
+        for j in 0..n_kv {
+            let w = score[j] * inv;
+            if w == 0.0 {
+                continue;
+            }
+            let vrow = &call.v[j * kv * dh + khi * dh..j * kv * dh + (khi + 1) * dh];
+            for d in 0..dh {
+                orow[d] += w * vrow[d];
+            }
+        }
+    }
+    out
+}
 
 impl rocket_npu::plan::Backend for EngineOps {
     fn matmul(
@@ -2671,10 +3117,22 @@ fn plan_build(spec: DenseSpec, what: &str) -> BlockPlan {
 
 /// The `(K, N)` of a resident fp16 weight, with the id's plan role in the panic.
 fn plan_weight_shape(e: &Engine, id: u64, what: &str) -> (usize, usize) {
-    let r = e.weights.get(&id).unwrap_or_else(|| {
-        panic!("plan weight id {id} ({what}) is not packed as a resident weight")
-    });
-    (r.k, r.n)
+    if let Some(r) = e.weights.get(&id) {
+        return (r.k, r.n);
+    }
+    if let Some(r) = e.bf16_weights.get(&id) {
+        return (r.k, r.n);
+    }
+    if let Some(r) = e.i8_weights.get(&id) {
+        return (r.k, r.n);
+    }
+    if let Some(r) = e.qat_weights.get(&id) {
+        return (r.k, r.n);
+    }
+    if let Some(r) = e.qat4_weights.get(&id) {
+        return (r.k, r.n);
+    }
+    panic!("plan weight id {id} ({what}) is not packed as a resident weight")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2747,6 +3205,7 @@ fn plan_register_impl(
             adapter: None,
             output_scale: 1.0,
             rope: RopeSpec::Slice,
+            kv_out: false,
         },
         "plan",
     );
@@ -2961,6 +3420,7 @@ fn gemma_plan_register_impl(
             }),
             output_scale,
             rope: RopeSpec::Slice,
+            kv_out: false,
         },
         "gemma plan",
     );
@@ -3044,6 +3504,274 @@ fn gemma_plan_run_impl(
         );
     }
     floats_tensor(out.values, vec![1, s, d], DType::F32)
+}
+
+// ---------------------------------------------------------------------------
+// Gemma 4 E4B decoder-block plans: causal (or sliding) pre-norm blocks with the
+// PLE adapter, query-only KV-shared layers and the new K/V rows returned for the
+// caller's cache.
+// ---------------------------------------------------------------------------
+
+fn gemma4_plan_ids(ids: FlexTensor) -> [u64; 10] {
+    let dims: Vec<usize> = ids.shape().into();
+    assert_eq!(dims, vec![10], "gemma4 plan ids must be [10]");
+    let values = read_floats_f32(ids, "gemma4 plan ids");
+    let mut out = [0u64; 10];
+    for (i, &v) in values.iter().enumerate() {
+        assert!(
+            v.is_finite() && v >= 0.0 && v < (1u64 << 24) as f32 && v == v.round(),
+            "gemma4 plan id {i} must be an exact non-negative integer below 2^24 (got {v})"
+        );
+        out[i] = v as u64;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_plan_register_impl(
+    ids: FlexTensor,
+    params: FlexTensor,
+    hidden: usize,
+    n_head: usize,
+    n_kv: usize,
+    head_dim: usize,
+    intermediate: usize,
+    ple_dim: usize,
+    window: usize,
+    sliding: usize,
+    eps: f64,
+) -> u64 {
+    assert!(hidden > 0 && head_dim > 0, "gemma4 plan geometry");
+    assert!(
+        head_dim.is_multiple_of(2),
+        "gemma4 plan: the head dim must be even (RoPE)"
+    );
+    let ids = gemma4_plan_ids(ids);
+
+    let pdims: Vec<usize> = params.shape().into();
+    let want = 5 * hidden + 2 * head_dim + 1;
+    assert_eq!(
+        pdims,
+        vec![want],
+        "gemma4 plan params must be [5*hidden + 2*head_dim + 1] = [{want}]"
+    );
+    let p = read_floats_f32(params, "gemma4 plan params");
+    let mut off = 0;
+    let mut take = |n: usize| {
+        let s = p[off..off + n].to_vec();
+        off += n;
+        s
+    };
+    let input_norm = take(hidden);
+    let post_attn_norm = take(hidden);
+    let q_norm = take(head_dim);
+    let k_norm = take(head_dim);
+    let pre_ffn_norm = take(hidden);
+    let post_ffn_norm = take(hidden);
+    let post_ple_norm = take(hidden);
+    let output_scale = take(1)[0];
+    drop(take);
+    debug_assert_eq!(off, p.len());
+
+    let (qkv_fused, q, k, v, o, gate, up, down, ple_gate, ple_proj) = (
+        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[9],
+    );
+    let (qw, kw) = (n_head * head_dim, n_kv * head_dim);
+    let projection = if qkv_fused != 0 {
+        Qkv::Fused(WeightSlot(qkv_fused))
+    } else if q != 0 && k == 0 && v == 0 {
+        Qkv::QueryOnly(WeightSlot(q))
+    } else {
+        Qkv::Separate {
+            q: WeightSlot(q),
+            k: WeightSlot(k),
+            v: WeightSlot(v),
+        }
+    };
+    with_engine(|e| {
+        let checks: Vec<(u64, &str, usize, usize)> = match projection {
+            Qkv::Fused(id) => vec![(id.0, "gemma4 plan q|k|v", hidden, qw + 2 * kw)],
+            Qkv::Separate { q, k, v } => vec![
+                (q.0, "gemma4 plan q", hidden, qw),
+                (k.0, "gemma4 plan k", hidden, kw),
+                (v.0, "gemma4 plan v", hidden, kw),
+            ],
+            Qkv::QueryOnly(q) => vec![(q.0, "gemma4 plan q", hidden, qw)],
+        };
+        for (id, what, kk, nn) in checks.into_iter().chain([
+            (o, "gemma4 plan o", qw, hidden),
+            (gate, "gemma4 plan gate", hidden, intermediate),
+            (up, "gemma4 plan up", hidden, intermediate),
+            (down, "gemma4 plan down", intermediate, hidden),
+            (ple_gate, "gemma4 plan ple gate", hidden, ple_dim),
+            (ple_proj, "gemma4 plan ple projection", ple_dim, hidden),
+        ]) {
+            assert_eq!(
+                plan_weight_shape(e, id, what),
+                (kk, nn),
+                "gemma4 plan {what} weight shape (want K={kk} N={nn})"
+            );
+        }
+    });
+
+    let block = plan_build(
+        DenseSpec {
+            hidden,
+            heads: n_head,
+            kv_heads: n_kv,
+            head_dim,
+            attn_scale: 1.0,
+            attn_mask: if sliding != 0 {
+                AttnMask::CausalWindow(window)
+            } else {
+                AttnMask::Causal
+            },
+            eps: eps as f32,
+            input_norm,
+            q_norm,
+            k_norm,
+            v_norm: Some(Vec::new()),
+            qkv: projection,
+            o: WeightSlot(o),
+            pre_ffn_norm: Some(pre_ffn_norm),
+            mlp: Mlp::Gelu {
+                gate: WeightSlot(gate),
+                up: WeightSlot(up),
+                down: WeightSlot(down),
+            },
+            post_attn_norm: Some(post_attn_norm),
+            post_ffn_norm: Some(post_ffn_norm),
+            adapter: Some(Adapter {
+                gate: WeightSlot(ple_gate),
+                proj: WeightSlot(ple_proj),
+                dim: ple_dim,
+                post_norm: post_ple_norm,
+            }),
+            output_scale,
+            rope: RopeSpec::Slice,
+            kv_out: true,
+        },
+        "gemma4 plan",
+    );
+    with_engine(|e| {
+        let id = e.next_gemma4_plan;
+        e.next_gemma4_plan += 1;
+        e.gemma4_plans.insert(id, block);
+        id
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_plan_run_impl(
+    x: FlexTensor,
+    ple_i: FlexTensor,
+    cos: FlexTensor,
+    sin: FlexTensor,
+    prefix: FlexTensor,
+    chunk: usize,
+    pos0: usize,
+    id: u64,
+) -> FlexTensor {
+    let plan = with_engine(|e| {
+        e.gemma4_plans
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| panic!("NPU gemma4 plan id {id} is not registered"))
+    });
+    let spec = plan.spec();
+    let dims: Vec<usize> = x.shape().into();
+    assert_eq!(dims.len(), 3, "gemma4 plan input must be [1, S, hidden]");
+    let (b, s, d) = (dims[0], dims[1], dims[2]);
+    assert_eq!(b, 1, "the gemma4 plan supports batch size 1");
+    assert_eq!(d, spec.hidden, "gemma4 plan input width");
+    assert_eq!(x.dtype(), DType::F32, "gemma4 plan activations are f32");
+    let ple_dim = spec.adapter.as_ref().map_or(0, |adapter| adapter.dim);
+    let pdims: Vec<usize> = ple_i.shape().into();
+    assert_eq!(
+        pdims,
+        vec![1, s, ple_dim],
+        "gemma4 plan per-layer input must be [1, S, ple_dim]"
+    );
+    assert_eq!(ple_i.dtype(), DType::F32, "gemma4 plan ple input is f32");
+    assert_eq!(cos.dtype(), DType::F32, "gemma4 plan cos is f32");
+    assert_eq!(sin.dtype(), DType::F32, "gemma4 plan sin is f32");
+
+    let kv = spec.kv_heads * spec.head_dim;
+    let prefix_dims: Vec<usize> = prefix.shape().into();
+    assert_eq!(
+        prefix_dims.first().copied(),
+        Some(2),
+        "gemma4 plan prefix must be [2, rows, kv]"
+    );
+    let prefix_rows = prefix_dims.get(1).copied().unwrap_or(0);
+    assert_eq!(
+        prefix_dims.get(2).copied(),
+        Some(kv),
+        "gemma4 plan prefix KV width"
+    );
+    let (_, act) = to_host_f32(x, "gemma4 plan input");
+    let (_, ple) = to_host_f32(ple_i, "gemma4 plan ple input");
+    let (_, cosv) = to_host_f32(cos, "gemma4 plan cos");
+    let (_, sinv) = to_host_f32(sin, "gemma4 plan sin");
+    let (_, pv) = to_host_f32(prefix, "gemma4 plan prefix");
+    let (pk, pv) = if prefix_rows > 0 {
+        (&pv[..prefix_rows * kv], &pv[prefix_rows * kv..])
+    } else {
+        (&pv[..0], &pv[..0])
+    };
+    let pref = (prefix_rows > 0).then_some(rocket_npu::plan::Prefix {
+        k: pk,
+        v: pv,
+        rows: prefix_rows,
+    });
+
+    let records = [rocket_npu::plan::PlanRecord {
+        rows: s,
+        cos: &cosv,
+        sin: &sinv,
+    }];
+    let out = plan
+        .run(
+            &mut Gemma4Ops,
+            rocket_npu::plan::PlanInputs {
+                x: &act,
+                adapter_input: Some(&ple),
+                axial: None,
+                records: &records,
+                pos0,
+                prefix: pref,
+                chunk: chunk.max(1),
+                capture_rows: 0,
+            },
+        )
+        .unwrap_or_else(|err| panic!("NPU gemma4 plan id {id} run failed: {err}"));
+
+    let step = spec.hidden + 2 * kv;
+    let mut packed = vec![0f32; s * step];
+    for row in 0..s {
+        packed[row * step..row * step + spec.hidden]
+            .copy_from_slice(&out.values[row * spec.hidden..(row + 1) * spec.hidden]);
+    }
+    if let Some((k, v)) = out.new_kv.first()
+        && !k.is_empty()
+    {
+        for row in 0..s {
+            packed[row * step + spec.hidden..row * step + spec.hidden + kv]
+                .copy_from_slice(&k[row * kv..(row + 1) * kv]);
+            packed[row * step + spec.hidden + kv..row * step + step]
+                .copy_from_slice(&v[row * kv..(row + 1) * kv]);
+        }
+    }
+
+    GEMMA4_PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+    GEMMA4_PLAN_VALUES.fetch_add(out.moved, Ordering::Relaxed);
+    if std::env::var_os("ROCKET_PLAN_LOG").is_some() {
+        eprintln!(
+            "rocket: gemma4 plan {id} run: s={s} pos0={pos0} prefix={prefix_rows} moved={} values",
+            out.moved
+        );
+    }
+    floats_tensor(packed, vec![1, s, step], DType::F32)
 }
 
 // ---------------------------------------------------------------------------
@@ -3196,6 +3924,7 @@ fn vision_plan_register_impl(
             adapter: None,
             output_scale: 1.0,
             rope: RopeSpec::Axial,
+            kv_out: false,
         },
         "vision plan",
     );

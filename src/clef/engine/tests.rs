@@ -739,6 +739,7 @@ fn the_plan_replay_matches_the_legacy_engine_layer() {
         adapter: None,
         output_scale: 1.0,
         rope: RopeSpec::Slice,
+        kv_out: false,
     })
     .expect("the Clef block spec is valid");
     let small: LayerSmall = w.clone().into();

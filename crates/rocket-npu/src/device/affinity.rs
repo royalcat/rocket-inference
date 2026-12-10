@@ -95,6 +95,13 @@ pub fn pin_current(worker_idx: usize, core_base: usize) {
     let Some(cpu) = core_for(worker_idx, core_base) else {
         return;
     };
+    pin_to_cpu(cpu, worker_idx);
+}
+
+/// Pin the calling thread to `cpu`. The device path is Linux-only (the driver is),
+/// so a host build on another OS keeps the scheduling no-op and still compiles.
+#[cfg(target_os = "linux")]
+fn pin_to_cpu(cpu: usize, worker_idx: usize) {
     // SAFETY: cpu_set_t is a plain C bit set; CPU_ZERO/CPU_SET initialize it.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -109,6 +116,9 @@ pub fn pin_current(worker_idx: usize, core_base: usize) {
         }
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+fn pin_to_cpu(_cpu: usize, _worker_idx: usize) {}
 
 /// The calling thread's rotation base. Contexts inherit it into their workers so
 /// several pools in one process spread over the cluster.

@@ -1,8 +1,9 @@
-# Gemma 4 E2B-it
+# Gemma 4 E2B-it / E4B-it
 
 Chat with text, image and audio input (OpenAI chat and Ollama endpoints). Best-effort model:
 see [`../experiments/experiment-log-gemma.md`](../experiments/experiment-log-gemma.md) and the
-root `AGENTS.md` section "Gemma 4 QAT on the NPU" for the measurements.
+root `AGENTS.md` sections "Gemma 4 QAT on the NPU" and "Gemma 4 QAT on the CPU" for the
+measurements.
 
 ## Run it
 
@@ -20,9 +21,52 @@ The preset depends on the checkpoint.
 | towers | CPU, loaded on first use | not NPU-packed |
 
 E2B on the board: the model loads in 76 s with about 170 MiB of RAM and 2.5 GiB of NPU
-buffers (the f16 path took 119 s plus a 81 s pack and a 6.8 GiB peak). Decode is about
-1.45 tok/s (0.78 on the CPU), a 1,073-token prompt prefills in 41.5 s (49.5 s with f16).
-Greedy output matched the f16 CPU run for 32 of 32 tokens.
+buffers (the f16 path took 119 s plus a 81 s pack and a 6.8 GiB peak). NPU decode is
+about 1.45 tok/s (the old CPU number predates the mmap path below), a 1,073-token
+prompt prefills in 41.5 s (49.5 s with f16). Greedy output matched the f16 CPU run for
+32 of 32 tokens.
+
+### E4B on the NPU (plan + resident int4)
+
+The QAT NPU path is the coexistence profile on the board: `--device auto`
+selects the QAT preset (per-channel NPU weights, prefill and decode), and the
+plan seam is mandatory (`--plan off` is refused). 2/4-bit QAT linears use
+**resident int4** by default; `ROCKET_QAT_INT4=0` is the int8 reference. The
+E4B pack is **2.71 GiB of NPU buffers** (was 4.80 GiB) and the prefill runs in
+512-row chunks (`ROCKET_GEMMA4_PREFILL_CHUNK`), so a 631-token prompt completes
+beside the live gateway services.
+
+```sh
+rocket-inference gen --model-dir /mnt/nvme/models/gemma-4-E4B-it-qat-mobile \
+    --device auto --text-file data/gen_long.txt --max-new-tokens 8
+# int8 reference (4.80 GiB): ROCKET_QAT_INT4=0 ...
+# print the plan/weight lines: ROCKET_PHASE_LOG=1 ...
+```
+
+Board (E4B QAT, cores 4-7): load 50-56 s, 2.71 GiB BO, 631-token prefill
+32-35 s (old per-op binary 44 s), decode 0.65-0.7 tok/s; ids match the old
+per-op and int8 paths (`[8291, 563]` on the 631-token prompt). The two live
+gateway containers were stopped for timing and left running for the memory
+check, where the loaded model still completed the 631-token request.
+
+### E4B on the CPU (fully mmapped)
+
+E4B's per-channel int8 checkpoint has no fp16/bf16 weight copy on the CPU path:
+the text linears are read straight out of the memory-mapped checkpoint and run
+on an int8 SDOT (or scalar) kernel. A 414-token request held ~195 MB of dirty
+memory at a ~472 MB peak on the dev host, and the 1.9 GiB of weights stayed
+clean page cache; decode was ~15 tok/s (16-token prompt) and prefill ~9 s.
+Load is ~1.2 s.
+
+```sh
+rocket-inference serve --model-dir /root/models/gemma-4-E4B-it-qat-mobile \
+    --device cpu --defer-towers --port 8391
+```
+
+`--device cpu` selects this path on a QAT checkpoint (`ROCKET_QAT_CPU=0`
+restores the old dequantizing load). The NPU path still runs with
+`--device auto`/`--device npu`. The same path applies to E2B QAT on the CPU, but
+only E4B was measured. Not yet measured on the board.
 
 ### Other checkpoints (bf16 / f32 / GGUF)
 
@@ -40,20 +84,21 @@ has not been run end to end on the board.
 
 - QAT int8 changes the rounding slightly: long prompts can flip a near-tie token against the
   f16 reference (SRQ activation rounding is sensitive).
-- Decode is slow on every path (about 0.5–1.5 tok/s on the board); the preset favours low RAM.
+- Decode is slow on the NPU path (about 0.5–1.5 tok/s on the board); the preset favours low RAM.
+  On E4B the CPU mmap path is the faster decode (see above).
 - The first image or audio request pays the tower load (1.6–2.5 s).
 
 ## Tune it
 
 | You want | Flags | Cost |
 |---|---|---|
-| The f16 path on a QAT checkpoint | `--dtype f16` | 4.7 GiB peak RAM text-only, 5.2 tok/s decode on the dev host |
-| Everything on the CPU | `--device cpu` | no NPU; slow |
+| The f16 path on a QAT checkpoint | `--dtype f16` | 4.7 GiB peak RAM text-only, 5.2 tok/s decode on the dev host (E2B); E4B loads ~9.4 GB |
+| Everything on the CPU | `--device cpu` | no NPU; for E4B this is the mmap-packed int8 path (fast decode, tiny dirty memory) |
 | Towers loaded at startup | `--no-defer-towers` | about 1.9 GiB more RAM, no first-request delay |
 | Release the towers when idle | `--unload-idle 300` (default; `0` keeps them) | a later media request pays the tower load again |
-| Lowest RAM on the CPU | `--device cpu --quant q8` | 3.7 GiB but 0.09 tok/s |
+| Lowest RAM on the CPU | `--device cpu --quant q8` | on a QAT checkpoint q8 is ignored for the packed text linears (they are already int8) |
 | Fewer NPU workers | `--npu-threads 3` (already the QAT default) | more workers only contend for the 3 cores |
-| Bit-exact f32 parity | `--device cpu --dtype f32` | 12.5 GiB; dev host only |
+| Bit-exact f32 parity | `ROCKET_QAT_CPU=0 --device cpu --dtype f32` | 12.5 GiB; dev host only (the mmap path is int8 and is the default even with `--dtype f32`) |
 
 ## Prefix K/V cache (text only)
 

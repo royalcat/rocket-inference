@@ -76,6 +76,12 @@ pub(crate) fn weight_dtype<const D: usize>(w: &Param<Tensor<D>>) -> DType {
 /// know which projections were packed: the loader packs a weight, registers its
 /// id and drops the CPU copy. The SRQ registry works the same way.
 pub(crate) fn lin<const D: usize>(l: &Linear, x: Tensor<D>) -> Tensor<D> {
+    // A QAT linear served from the memory-mapped checkpoint has the same SRQ
+    // behaviour inside its packed kernel (and there is no float weight to run
+    // the NPU/Q8 paths on), so it comes first.
+    if let Some(w) = qat_cpu_lookup(&l.weight) {
+        return crate::gemma::qat_cpu::linear(x, &w);
+    }
     // A QAT linear packed as a per-channel int8 NPU weight quantizes its input
     // with the calibrated static scale and rounds its output to the calibrated
     // grid inside the matmul, so the SRQ passes below must not run around it.
@@ -239,6 +245,83 @@ pub(crate) fn apply_srq<const D: usize>(x: Tensor<D>, scale: f32) -> Tensor<D> {
     let up = frac.greater_elem(0.5).bool_or(half.bool_and(f_odd));
     let rounded = f + up.float();
     rounded.clamp(-128.0, 127.0) * scale
+}
+
+// ---------------------------------------------------------------------------
+// Packed CPU (QAT) weights: settlements of the memory-mapped checkpoint
+// ---------------------------------------------------------------------------
+
+/// Packed QAT linears by `ParamId` value. The weights are views of the
+/// checkpoint mapping, so a registry entry holds no tensor copy.
+static QAT_CPU_WEIGHTS: std::sync::Mutex<
+    Option<std::collections::HashMap<u64, std::sync::Arc<crate::gemma::qat_cpu::PackedLinear>>>,
+> = std::sync::Mutex::new(None);
+
+/// Register a mapped QAT weight for a parameter (the parameter itself stays a
+/// lazy placeholder and is never materialized).
+pub fn register_qat_cpu_weight(
+    id: burn::module::ParamId,
+    weight: std::sync::Arc<crate::gemma::qat_cpu::PackedLinear>,
+) {
+    let mut guard = QAT_CPU_WEIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(id.val(), weight);
+}
+
+fn qat_cpu_lookup<const D: usize>(
+    w: &Param<Tensor<D>>,
+) -> Option<std::sync::Arc<crate::gemma::qat_cpu::PackedLinear>> {
+    let guard = QAT_CPU_WEIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_ref().and_then(|m| m.get(&w.id.val()).cloned())
+}
+
+/// Whether any linears were registered from a mapped QAT checkpoint (used to
+/// keep the dense tied head from being materialized).
+pub fn qat_cpu_active() -> bool {
+    let guard = QAT_CPU_WEIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_ref().is_some_and(|m| !m.is_empty())
+}
+
+/// Remove the mapped weights owned by `module` (a deferred tower half being
+/// unloaded). The views are dropped; the shared checkpoint mapping stays alive
+/// while any other weight references it.
+pub fn release_module_qat_cpu_weights<M: burn::module::Module>(module: &M) -> usize {
+    struct ParamIds(Vec<u64>);
+    impl burn::module::ModuleVisitor for ParamIds {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.0.push(param.id.val());
+        }
+    }
+    let mut ids = ParamIds(Vec::new());
+    module.visit(&mut ids);
+    let mut guard = QAT_CPU_WEIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(map) = guard.as_mut() else {
+        return 0;
+    };
+    let mut n = 0;
+    for id in ids.0 {
+        if map.remove(&id).is_some() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Drop the mapped-weight registry (a reloaded model starts from a clean map).
+pub fn clear_qat_cpu_weights() {
+    let mut guard = QAT_CPU_WEIGHTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = None;
 }
 
 // ---------------------------------------------------------------------------

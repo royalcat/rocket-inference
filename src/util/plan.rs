@@ -1,10 +1,11 @@
 //! The plan seam switch (`--plan` / `ROCKET_PLAN`).
 //!
 //! One decoder block/layer runs per extension call instead of one call per op
-//! for qwen3's decoder block, EmbeddingGemma 2's text layer and Clef-Omni's
-//! attention sub-block. The seam is bit-identical to the per-op path, so it
-//! defaults to on for those families; `--plan` changes it and the environment
-//! is the A/B override:
+//! for qwen3's decoder block, EmbeddingGemma 2's text layer, Gemma 4's decoder
+//! block and Clef-Omni's attention sub-block. The seam is bit-identical (or
+//! numerically equivalent where the decode attention is the small CPU kernel),
+//! so it defaults to on for those families; `--plan` changes it and the
+//! environment is the A/B override:
 //!
 //! - an explicit `--plan on|off` wins over everything (A/Bs can force either arm
 //!   even when the environment says otherwise);
@@ -235,12 +236,17 @@ mod tests {
 
     #[test]
     fn the_family_default_covers_the_three_executors() {
-        for f in [Family::Qwen3Embed, Family::Emb2, Family::Clef] {
+        for f in [
+            Family::Qwen3Embed,
+            Family::Emb2,
+            Family::Gemma4,
+            Family::Clef,
+        ] {
             let s = PlanSwitch::for_family(f);
             assert!(s.on, "{} has a plan executor", f.name());
             assert_eq!(s.source, PlanSource::Default);
         }
-        for f in [Family::Intent, Family::Gemma4, Family::Decision] {
+        for f in [Family::Intent, Family::Decision] {
             assert!(
                 !PlanSwitch::for_family(f).on,
                 "{} has no plan executor",

@@ -74,11 +74,16 @@ impl DiskFile {
         let try_open = |flags: i32| unsafe {
             libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | flags)
         };
+        // O_DIRECT is a Linux read path; other hosts take the buffered arm (the
+        // pack reader still works, just without the cache-bypass).
+        #[cfg(target_os = "linux")]
         let mut fd = if std::env::var_os("CLEF_PACK_NO_DIRECT").is_some() {
             -1
         } else {
             try_open(libc::O_DIRECT)
         };
+        #[cfg(not(target_os = "linux"))]
+        let mut fd = -1;
         let mut direct = fd >= 0;
         if direct {
             // Some filesystems accept the flag at open and refuse the read.
@@ -133,6 +138,7 @@ impl DiskFile {
     /// Advise the kernel to drop this file's page cache (a no-op for O_DIRECT reads, which
     /// never populate it).
     pub fn drop_cache(&self) {
+        #[cfg(target_os = "linux")]
         if !self.direct {
             // SAFETY: advisory call on our fd; len 0 = to the end of the file.
             unsafe { libc::posix_fadvise(self.fd, 0, 0, libc::POSIX_FADV_DONTNEED) };
@@ -164,6 +170,7 @@ impl DiskFile {
             }
             got += rc as usize;
         }
+        #[cfg(target_os = "linux")]
         if !self.direct {
             // SAFETY: advisory call on our fd.
             unsafe {

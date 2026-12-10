@@ -639,10 +639,8 @@ impl MediaFeatures {
                     f.splice_idx.push(i);
                     splice_rows.extend_from_slice(&t.image[ni * hidden..(ni + 1) * hidden]);
                     f.deepstack_idx.push(i);
-                    for k in 0..DEEPSTACK_LAYERS {
-                        deepstack[k].extend_from_slice(
-                            &t.image_deepstack[k][ni * hidden..(ni + 1) * hidden],
-                        );
+                    for (dst, src) in deepstack.iter_mut().zip(&t.image_deepstack) {
+                        dst.extend_from_slice(&src[ni * hidden..(ni + 1) * hidden]);
                     }
                     ni += 1;
                 }
@@ -650,10 +648,8 @@ impl MediaFeatures {
                     f.splice_idx.push(i);
                     splice_rows.extend_from_slice(&t.video[nv * hidden..(nv + 1) * hidden]);
                     f.deepstack_idx.push(i);
-                    for k in 0..DEEPSTACK_LAYERS {
-                        deepstack[k].extend_from_slice(
-                            &t.video_deepstack[k][nv * hidden..(nv + 1) * hidden],
-                        );
+                    for (dst, src) in deepstack.iter_mut().zip(&t.video_deepstack) {
+                        dst.extend_from_slice(&src[nv * hidden..(nv + 1) * hidden]);
                     }
                     nv += 1;
                 }

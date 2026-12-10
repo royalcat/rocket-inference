@@ -24,7 +24,7 @@ all of them.
 | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) | text, image, video and audio embeddings (the first-class model) | `/v1/embeddings`, `/embed` |
 | [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | text embeddings | `/v1/embeddings` |
 | Qwen3.5-0.8B intent model | query planning / chat | `/v1/chat/completions`, Ollama `/api/*` |
-| Gemma 4 E2B-it | chat with text, image and audio input | `/v1/chat/completions`, Ollama `/api/*` |
+| Gemma 4 E2B-it / E4B-it | chat with text, image and audio input | `/v1/chat/completions`, Ollama `/api/*` |
 | vllm-sr d3 (lite / nano) | typed decisions (`choice`, `noul`, `score` questions) | `POST /v1/systemone` |
 | Clef-Omni (30B-A3B MoE) | typed decisions over text, image, audio and video | `POST /v1/systemone` |
 

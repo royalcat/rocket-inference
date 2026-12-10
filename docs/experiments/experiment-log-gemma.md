@@ -2981,3 +2981,142 @@ ROCKET_PHASE_LOG=1 taskset -c 0-3 ./rocket-inference gen \
     --device auto --defer-towers --text "What is the capital of France?" \
     --max-new-tokens 16
 ```
+
+## 29. Gemma 4 E4B on the CPU: mmap-packed QAT weights (2026-12-10)
+
+The E4B QAT checkpoint was usable only on the NPU path (0.51-0.68 tok/s decode
+on the board) or through the dequantizing CPU path (f16 weights: 35.7 s load,
+~9.4 GB RSS on the dev host, 3.1 tok/s decode). The CPU path now keeps the
+packed INT2/4/8 codes as read-only views of the memory-mapped checkpoint and
+runs them through a new int8 kernel (`src/gemma/qat_cpu.rs`), so the model is
+fully mmap-able: no weight copy in anonymous memory, a 1.2 s load, and the
+weights are clean page-cache pages.
+
+### 29.1 What changed
+
+- `build_packed` (gemma4 loader) scans the mapped safetensors for the text
+  linears (`model.language_model.*`), maps each code tensor as a `TableBytes`
+  view and keeps the per-channel scale vector; `bind_packed` binds each view to
+  the model's `ParamId` and `layers::lin` dispatches to it before the NPU/Q8
+  paths. The text store pass skips those tensors and both token tables
+  (`embed_tokens`, `embed_tokens_per_layer`), whose lazy f32 parameters are
+  stubbed before the load; the dense tied LM head is not built and logits come
+  from the mapped token table.
+- `PackedLinear::linear` mirrors `rocket::matmul_qat`: activation rounded on the
+  static `in_scale` (ties-to-even, clamp [-128,127]; `0` = dynamic per-row
+  `max|x|/127`), exact int32 dot, epilogue `acc * row_scale * weight_scale[n]`
+  with the calibrated output grid. The NEON `dotprod` kernels block 8 activation
+  rows per weight load; decode is a GEMV over output rows, prefill parallelizes
+  over column slices. A scalar fallback covers non-dotprod targets.
+- The deferred tower load uses the same mapping: E4B's audio tower packs 120
+  linears (0.07 GiB) while its vision tower is BF16 and stays f32.
+- `ROCKET_QAT_CPU=0` restores the old dequantizing path (A/B switch);
+  `--quant q8` is ignored for the packed weights and prints a note.
+
+### 29.2 Dev-host measurements (Apple Silicon, 8 threads, release)
+
+Model: `google/gemma-4-E4B-it-qat-mobile-transformers` (3.3 GB safetensors),
+`--device cpu --family gemma4`, `ROCKET_SPEC=0`. The old arm is the same binary
+with `ROCKET_QAT_CPU=0 --dtype f16` (the previous QAT behavior).
+
+| case | packed mmap | old f16 path |
+|---|---|---|
+| load | **1.2 s**, 1.89 GiB packed views, no weight copy | 35.7 s, ~9.4 GB max RSS |
+| 16-token prompt, 8 new | decode **14.8 tok/s** | 3.1 tok/s |
+| 414-token prompt, 4 new | prefill **9.3 s**, decode 8.5 tok/s | 17.4 s, 2.0 tok/s |
+| 1,237-token prompt, 4 new | prefill 25.1 s (49 tok/s), decode 4.6 tok/s | not run |
+| 16-token prompt, 24 new | ids `236776 95480 3730 ...` | ids `236776 12002 12529 ...` |
+
+The 16- and 414-token prompts (including the image and audio cases) produced
+**identical ids** in both arms. The 24-token free-form poem diverged at the
+second token; the packed path is the checkpoint's exact weight math (int8 codes
+x scale, int32 accumulation), while the f16 arm rounds every weight to f16, so
+this is the documented QAT near-tie sensitivity rather than a kernel mismatch
+(the per-linear kernel is pinned bit-exactly against a scalar reference by
+`gemma::qat_cpu::tests::packed_linear_matches_the_scalar_reference`).
+
+Memory on a 414-token chat request (`serve --device cpu --defer-towers`, text
+only): `/usr/bin/footprint` reports **195 MB dirty** and a **472 MB physical
+peak**, with 2.13 GB of clean mapped file pages (the weights and tables). The
+same request's log line reads `rss_mib=0.0` (RssAnon rounds to 0 at that
+resolution). Image (`data/cat.jpeg`, 99 vision tensors, 266 soft tokens) and
+audio (`data/speech5s.wav`, 120 packed audio linears) requests answered
+coherently; the image run peaked at 3.67 GB max RSS, of which 2.1 GB is clean
+file-backed memory.
+
+### 29.3 Reproduce
+
+```sh
+B=target/release/rocket-inference
+M=~/models/gemma-4-E4B-it-qat-mobile
+# packed mmap path (the new default for a CPU text placement)
+$B gen --model-dir $M --device cpu --family gemma4 --text "What is the capital of France?" --max-new-tokens 8
+# old dequantizing path in the same binary
+ROCKET_QAT_CPU=0 $B gen --model-dir $M --device cpu --family gemma4 --dtype f16 --text "What is the capital of France?" --max-new-tokens 8
+# memory split (macOS; on Linux read RssAnon/RssFile from /proc/<pid>/status)
+$B serve --model-dir $M --device cpu --family gemma4 --port 11439 --defer-towers &
+curl -s localhost:11439/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}'
+footprint -pid <pid>
+```
+
+### 29.4 Caveats
+
+- **Not measured on the board.** The aarch64 build uses the same source and
+  Cortex-A76 has `dotprod` (runtime-detected); the expected decode is a few
+  tok/s and the prefill is comparable to the NPU's, but the board gate is still
+  to run. The NPU QAT path (`--device auto`/`--device npu`) is unchanged.
+- **D4 speculative decoding fix**: a 3-token draft on the last decode step
+  could run the verify forward past the RoPE table (`[3,128] -> [1,4,1,128]`),
+  which the pre-change f16 path reproduced. Drafts are now capped to the
+  remaining output budget (`chat.rs::step_draft`), so the default
+  `ROCKET_SPEC=3` works on E4B; `ROCKET_SPEC=0` remains the A/B switch.
+- A hybrid (NPU prefill + CPU decode) needs both packs live and a prefill-only
+  route in `layers::lin`; it was not attempted.
+
+## 30. E4B NPU plan + int4 (2026-12-10)
+
+The E4B QAT NPU path moved onto the plan seam and the memory path changed from
+resident per-channel int8 to resident per-channel int4 for the 2/4-bit source
+linears (8-bit linears stay int8; the tied head follows the same mode). The
+plan carries the causal block, the PLE adapter, KV sharing and the new-KV append;
+prefill is chunked through the whole stack (`ROCKET_GEMMA4_PREFILL_CHUNK`,
+default 512). `ROCKET_QAT_INT4=0` is the int8 reference.
+
+### 30.1 Board (rock-5b-plus, cores 4-7, E4B QAT, 600 MHz NPU)
+
+One binary in `/root/rocket-plan-g4/`; `ROCKET_PHASE_LOG=1`, `ROCKET_SPEC=0`.
+Timing runs had `home-llm-gateway-embed-1` and `-decision-1` stopped; the
+coexistence run left them running.
+
+| case | int8 (old, per-op) | int8 (plan) | int4 (plan) |
+|---|---|---|---|
+| load | 64.5 s | 58.6 s | 50-56 s |
+| BO weights | 4.80 GiB | 4.80 GiB | **2.71 GiB** |
+| 16-token prefill | ~3.9 s | 3.7-3.9 s | 2.6-3.9 s |
+| 8-token decode | 1.38 s/token | 1.37 s/token | 1.41 s/token |
+| 631-token prefill | 44.1 s | 35.8 s | 32.4-35.4 s |
+| 631-token decode | ~1.14 s/token | ~1.67 s/token | ~1.49 s/token |
+| 631 ids | `[8291, 563]` | `[8291, 563]` | `[8291, 563]` |
+| 16 ids | `[818, 5279, 529, 7001, 563, 5213, 50429, 84750]` | same | same |
+
+`--plan off` fails at load with "the QAT NPU path requires ROCKET_PLAN/--plan".
+The plan registers 42/42 layers (18 query-only KV-shared layers). With both live
+services running (`available` 5.58 GB before the candidate load), the 631-token
+int4 run completed (prefill 34.9 s, decode 0.65 tok/s), and the box returned to
+5.2 GB available after the process exited.
+
+The int4 bo is 2.71 GiB for the 342 text linears plus the tied head; the host
+side stays 63-170 MiB anon after load. The 631-token prefill is bounded by the
+512-row chunk (the old whole-prefill int8 peak was ~3.5 GiB).
+
+### 30.2 What is not done
+
+- Fused q|k|v and gate|up: the plan uses `Qkv::Separate` / `Mlp::Gelu`, so the
+  decode still issues the per-projection calls.
+- Streaming prefill from the source: the int4 pack is built at load; prefill
+  chunks the stack but reads the resident pack. A single artifact-free streaming
+  path would need the adapter to retain/seek source descriptors and a lazy plan
+  backend.
+- Batched decode (multiple `PlanRecord`s) and a plan-level K/V prefix cache
+  remain follow-ups.

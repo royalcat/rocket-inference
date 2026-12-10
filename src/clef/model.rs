@@ -939,6 +939,7 @@ impl Backbone {
                     adapter: None,
                     output_scale: 1.0,
                     rope: RopeSpec::Slice,
+                    kv_out: false,
                 },
                 Err(e) => {
                     eprintln!("clef: plan seam: layer {l} keeps the legacy path ({e:#})");

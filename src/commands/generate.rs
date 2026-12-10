@@ -349,8 +349,12 @@ fn run_gemma4(load: &ResolvedLoad, args: &Args) -> Result<()> {
             if !gen_loader::is_qat_checkpoint(&load.model_dir) {
                 bail!("--npu-dtype int8 on gemma4 needs a QAT checkpoint (quant_method gemma)");
             }
-            gen_loader::set_qat_npu(load.npu_threads);
+            gen_loader::set_qat_npu(load.npu_threads, load.plan.on);
         }
+    } else if !load.placement.text && gen_loader::is_qat_checkpoint(&load.model_dir) {
+        // QAT weights on the CPU: keep the packed codes as views of the
+        // checkpoint instead of dequantizing every linear to f32.
+        gen_loader::set_qat_cpu();
     }
     #[allow(unused_mut)]
     let (mut model, cfg) =

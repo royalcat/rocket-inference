@@ -8,7 +8,7 @@ are not meant to be read top to bottom. Deployment commands live in
 | file | contents |
 |---|---|
 | [`experiment-log.md`](experiment-log.md) | Qwen3-Embedding and the Qwen3.5 intent model: dev-host and board A/B, NPU offload, serving robustness, Vulkan probe, tiled attention, Q8_0-native int8, RoPE on the NPU |
-| [`experiment-log-gemma.md`](experiment-log-gemma.md) | EmbeddingGemma 2 and Gemma 4: multimodal parity, Q8/NPU, QAT mobile, vision tower, memory rounds |
+| [`experiment-log-gemma.md`](experiment-log-gemma.md) | EmbeddingGemma 2 and Gemma 4: multimodal parity, Q8/NPU, QAT mobile, vision tower, memory rounds, mmap-packed CPU QAT, E4B NPU plan/int4 |
 | [`embeddinggemma2-board.md`](embeddinggemma2-board.md) | EmbeddingGemma 2 board profile measurements (2026-10-31) and tuning notes |
 | [`decision-d3.md`](decision-d3.md) | d3 (vllm-sr Decision 3.0): memory rounds, board results, int8 comparison, parity |
 | [`clef-omni.md`](clef-omni.md) | Clef-Omni: request format, NPU placement, batching, media towers, gates and board results by phase |

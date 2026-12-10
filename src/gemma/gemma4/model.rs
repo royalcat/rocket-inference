@@ -215,6 +215,22 @@ impl GenRopeTable {
         Self { cos, sin, half }
     }
 
+    /// The f32 `[rows, head_dim/2]` cos/sin rows for a plan run.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub(crate) fn rows(&self, seq_start: usize, rows: usize) -> (Tensor<2>, Tensor<2>) {
+        let cos = self
+            .cos
+            .clone()
+            .slice(s![seq_start..seq_start + rows, ..])
+            .cast(DType::F32);
+        let sin = self
+            .sin
+            .clone()
+            .slice(s![seq_start..seq_start + rows, ..])
+            .cast(DType::F32);
+        (cos, sin)
+    }
+
     /// Applies RoPE to `[batch, seq, heads, head_dim]` starting at `seq_start`.
     pub fn apply(&self, x: Tensor<4>, seq_start: usize) -> Tensor<4> {
         let [_, s, _, d] = x.dims();
@@ -555,6 +571,10 @@ pub struct GenLayer {
     per_layer_projection: Linear,
     post_per_layer_input_norm: RmsNorm,
     layer_scalar: Param<Tensor<1>>,
+    /// Registered Gemma 4 NPU block plan (QAT path). `None` keeps the per-op
+    /// path.
+    #[module(skip)]
+    plan: Option<u64>,
 }
 
 impl GenLayer {
@@ -583,7 +603,91 @@ impl GenLayer {
                 .with_epsilon(eps)
                 .init(device),
             layer_scalar: Param::from_tensor(Tensor::ones([1], device)),
+            plan: None,
         }
+    }
+
+    /// Run this layer through its registered Gemma 4 plan (QAT NPU path).
+    /// Returns `None` when the layer has no plan.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_plan(
+        &self,
+        x: Tensor<3>,
+        ple_i: Tensor<3>,
+        rope: &GenRopeTable,
+        spec: &GenLayerSpec,
+        gspec: &GenSpec,
+        kv: &mut GenKv,
+        layer: usize,
+        seq_start: usize,
+        chunk: usize,
+    ) -> Option<Tensor<3>> {
+        let plan = self.plan?;
+        let [_, s, hidden] = x.dims();
+        let kv_width = spec.n_kv_heads * spec.head_dim;
+        let prefix = if spec.is_kv_shared {
+            let (k, v) = kv.shared[spec.type_idx]
+                .clone()
+                .expect("a KV-shared layer follows its source layer");
+            Self::plan_prefix(k, v, kv_width)
+        } else if let Some((k, v)) = kv.layer_kv(layer) {
+            Self::plan_prefix(k.clone(), v.clone(), kv_width)
+        } else {
+            let device = x.device();
+            Tensor::<3>::from_data(
+                TensorData::new(Vec::<f32>::new(), [2, 0, kv_width]),
+                &device,
+            )
+        };
+        let (cos, sin) = rope.rows(seq_start, s);
+        let out =
+            crate::rocket::gemma4_plan_run(x, ple_i, cos, sin, prefix, chunk, seq_start, plan);
+        let h = out.clone().slice(s![.., .., 0..hidden]);
+        if spec.is_kv_shared {
+            return Some(h);
+        }
+        let k = out
+            .clone()
+            .slice(s![.., .., hidden..hidden + kv_width])
+            .reshape([1, s, spec.n_kv_heads, spec.head_dim])
+            .swap_dims(1, 2);
+        let v = out
+            .slice(s![.., .., hidden + kv_width..hidden + 2 * kv_width])
+            .reshape([1, s, spec.n_kv_heads, spec.head_dim])
+            .swap_dims(1, 2);
+        let (kk, vv) = kv.append(layer, k, v);
+        if spec.stores_shared_kv {
+            kv.shared[spec.type_idx] = Some((kk, vv));
+        }
+        let _ = gspec;
+        Some(h)
+    }
+
+    /// `[2, rows, kv_width]` host prefix for the plan op: k rows followed by v
+    /// rows. The cache tensors are `[1, KVH, rows, D]`.
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    fn plan_prefix(k: Tensor<4>, v: Tensor<4>, kv_width: usize) -> Tensor<3> {
+        let [_, _, rows, _] = k.dims();
+        let device = k.device();
+        let k = k
+            .swap_dims(1, 2)
+            .reshape([rows, kv_width])
+            .cast(DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32 KV prefix");
+        let v = v
+            .swap_dims(1, 2)
+            .reshape([rows, kv_width])
+            .cast(DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32 KV prefix");
+        let mut data = Vec::with_capacity(2 * rows * kv_width);
+        data.extend_from_slice(&k);
+        data.extend_from_slice(&v);
+        Tensor::<3>::from_data(TensorData::new(data, [2, rows, kv_width]), &device)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -599,6 +703,22 @@ impl GenLayer {
         seq_start: usize,
         chunk: usize,
     ) -> Tensor<3> {
+        #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+        if self.plan.is_some()
+            && let Some(out) = self.forward_plan(
+                x.clone(),
+                ple_i.clone(),
+                rope,
+                spec,
+                gspec,
+                kv,
+                layer,
+                seq_start,
+                chunk,
+            )
+        {
+            return out;
+        }
         let residual = x.clone();
         let t = Instant::now();
         let h = layers::rms_norm(&self.input_layernorm, x);
@@ -939,6 +1059,29 @@ impl GenTextModel {
             }
             return logits;
         }
+        // CPU mmap path: the tied head is the packed `embed_tokens` table, so
+        // the logits are an integer GEMV over the mapping (no dense copy).
+        if let Some(table) = &self.packed_embed
+            && crate::gemma::layers::qat_cpu_active()
+        {
+            let [m, k] = last.dims();
+            assert_eq!(k, table.k, "packed LM head K");
+            let x: Vec<f32> = last
+                .clone()
+                .cast(DType::F32)
+                .into_data()
+                .try_to_vec()
+                .expect("f32 hidden rows");
+            if let Some(values) = crate::gemma::qat_cpu::table_linear(table, &x, m) {
+                let device = lm_head.device();
+                let mut logits =
+                    Tensor::<2>::from_data(TensorData::new(values, [m, table.rows]), &device);
+                if let Some(c) = self.spec.logit_softcap {
+                    logits = (logits / c).tanh() * c;
+                }
+                return logits;
+            }
+        }
         // The tied head may be f16 (q8 mode): compute the logits in its dtype and
         // apply the soft cap in f32.
         let last = if last.dtype() != lm_head.dtype() {
@@ -1092,10 +1235,16 @@ impl GenRoot {
     /// request loads the half again through `load_towers`.
     pub fn unload_towers(&mut self, which: crate::gemma::TowerSet) -> crate::gemma::TowerSet {
         let mut dropped = crate::gemma::TowerSet::NONE;
-        if which.vision && self.model.vision_towers.take().is_some() {
+        if which.vision
+            && let Some(part) = self.model.vision_towers.take()
+        {
+            crate::gemma::layers::release_module_qat_cpu_weights(&part);
             dropped.vision = true;
         }
-        if which.audio && self.model.audio_towers.take().is_some() {
+        if which.audio
+            && let Some(part) = self.model.audio_towers.take()
+        {
+            crate::gemma::layers::release_module_qat_cpu_weights(&part);
             dropped.audio = true;
         }
         dropped
@@ -1197,7 +1346,26 @@ impl GenRoot {
             }
             x = Tensor::<3>::from_data(TensorData::new(data, [1, n, d]), &device).cast(dtype);
         }
-        let h = text.forward_embeds(ids_t, x, ropes, kv, seq_start, chunk);
+        // Bound the prefill working set: run the whole layer stack over query
+        // chunks while carrying K/V, instead of materializing every layer's
+        // [n, hidden/inter] tensors at once. Rows are independent and the
+        // attention schedule already takes an absolute `seq_start`, so this is
+        // exact; the final chunk's rows produce the logits.
+        let prefill_chunk = std::env::var("ROCKET_GEMMA4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(512);
+        let mut h = None;
+        let mut start = 0usize;
+        while start < n {
+            let end = (start + prefill_chunk).min(n);
+            let ids_c = ids_t.clone().slice(s![.., start..end]);
+            let x_c = x.clone().slice(s![.., start..end, ..]);
+            h = Some(text.forward_embeds(ids_c, x_c, ropes, kv, seq_start + start, chunk));
+            start = end;
+        }
+        let h = h.expect("a non-empty prefill");
         let (attn_s, mlp_s, ple_s, norms_s) = gen_stage_stats();
         let span = tracing::Span::current();
         span.record("attn_s", attn_s - stages_before.0);
@@ -1237,6 +1405,89 @@ impl crate::gemma::inputs::MediaModel for GenRoot {
 }
 
 impl GenTextModel {
+    /// Register one Gemma 4 decoder-block plan per layer (QAT NPU path).
+    /// Returns `(registered, total)`; a layer without every required resident
+    /// projection keeps its plan slot empty and is the caller's error to
+    /// surface (the QAT NPU path requires the plan).
+    #[cfg(all(feature = "npu", target_arch = "aarch64"))]
+    pub fn register_plans(&mut self) -> (usize, usize) {
+        let total = self.layers.len();
+        let device = self.norm.gamma.val().device();
+        let hidden = self.spec.hidden;
+        let mut registered = 0usize;
+        let read_norm = |p: &Param<Tensor<1>>| -> Vec<f32> {
+            p.val()
+                .cast(DType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32 RMSNorm weight")
+        };
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let ls = &self.spec.layers[i];
+            let weight = |p: &Param<Tensor<2>>| -> u64 {
+                layers::npu_weight_id(p).map(|id| id.id()).unwrap_or(0)
+            };
+            let q = weight(&layer.self_attn.q_proj.weight);
+            let o = weight(&layer.self_attn.o_proj.weight);
+            let gate = weight(&layer.mlp.gate_proj.weight);
+            let up = weight(&layer.mlp.up_proj.weight);
+            let down = weight(&layer.mlp.down_proj.weight);
+            let ple_gate = weight(&layer.per_layer_input_gate.weight);
+            let ple_proj = weight(&layer.per_layer_projection.weight);
+            if [q, o, gate, up, down, ple_gate, ple_proj].contains(&0) {
+                continue;
+            }
+            let (qkv, q, k, v) = if ls.is_kv_shared {
+                (0, q, 0, 0)
+            } else {
+                let k = weight(&layer.self_attn.k_proj.weight);
+                let v = weight(&layer.self_attn.v_proj.weight);
+                if k == 0 || v == 0 {
+                    continue;
+                }
+                (0, q, k, v)
+            };
+            let scale = layer
+                .layer_scalar
+                .val()
+                .cast(DType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32 layer scalar")[0];
+            let ids = [qkv, q, k, v, o, gate, up, down, ple_gate, ple_proj].map(|x| x as f32);
+            let ids = Tensor::<1>::from_data(TensorData::new(ids.to_vec(), [10]), &device);
+            let mut params = Vec::with_capacity(5 * hidden + 2 * ls.head_dim + 1);
+            params.extend(read_norm(&layer.input_layernorm.gamma));
+            params.extend(read_norm(&layer.post_attention_layernorm.gamma));
+            params.extend(read_norm(&layer.self_attn.q_norm.gamma));
+            params.extend(read_norm(&layer.self_attn.k_norm.gamma));
+            params.extend(read_norm(&layer.pre_feedforward_layernorm.gamma));
+            params.extend(read_norm(&layer.post_feedforward_layernorm.gamma));
+            params.extend(read_norm(&layer.post_per_layer_input_norm.gamma));
+            params.push(scale);
+            let params = Tensor::<1>::from_data(
+                TensorData::new(params, [5 * hidden + 2 * ls.head_dim + 1]),
+                &device,
+            );
+            let plan = crate::rocket::gemma4_plan_register(
+                ids,
+                params,
+                hidden,
+                ls.n_heads,
+                ls.n_kv_heads,
+                ls.head_dim,
+                ls.intermediate,
+                self.spec.ple_dim,
+                self.spec.sliding_window,
+                ls.sliding,
+                self.spec.eps,
+            );
+            layer.plan = Some(plan);
+            registered += 1;
+        }
+        (registered, total)
+    }
+
     /// The (tied) token-embedding table.
     pub fn embed_table(&self) -> &Param<Tensor<2>> {
         &self.embed_tokens.weight

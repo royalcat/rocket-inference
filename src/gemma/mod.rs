@@ -12,6 +12,7 @@ pub mod inputs;
 pub mod layers;
 pub mod media;
 pub mod qat;
+pub mod qat_cpu;
 pub mod vision;
 
 use burn::nn::LinearConfig;

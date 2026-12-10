@@ -38,6 +38,10 @@ pub enum Qkv {
         k: WeightSlot,
         v: WeightSlot,
     },
+    /// Query only: a KV-shared layer (Gemma 4 E4B) computes q here and reads the
+    /// source layer's K/V through [`PlanInputs::prefix`]. The prefix must cover
+    /// the query positions as well, so `pos0` may be smaller than its row count.
+    QueryOnly(WeightSlot),
 }
 
 /// The dense feed-forward half of the block.
@@ -158,6 +162,10 @@ pub struct DenseSpec {
     pub output_scale: f32,
     /// The rotary embedding of the attention sub-block.
     pub rope: RopeSpec,
+    /// Return every record's new post-RoPE K/V rows in [`PlanOutput::new_kv`]
+    /// (the decode/prefill append form). Off for the existing Burn wrappers,
+    /// whose callers keep K/V in their own tensors.
+    pub kv_out: bool,
 }
 
 /// The attention mask kind of a block.
@@ -319,6 +327,10 @@ pub struct PlanOutput {
     /// `Some((k, v))` when [`PlanInputs::capture_rows`] is non-zero: record 0's
     /// first `capture_rows` post-RoPE K/V rows, `[rows, kv_heads*head_dim]`.
     pub kv: Option<(Vec<f32>, Vec<f32>)>,
+    /// One `(k, v)` per record when the block was built with
+    /// [`DenseSpec::kv_out`]: the record's post-RoPE K/V rows, `[rows,
+    /// kv_heads*head_dim]`. A [`Qkv::QueryOnly`] record returns empty rows.
+    pub new_kv: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 /// One attention call's row ranges `(q0, q1, k0, k1)`.
@@ -540,7 +552,16 @@ impl BlockPlan {
                 return Err(Error::shape("plan")
                     .with_detail("the prefix must hold [rows, kv_heads*head_dim] K/V rows"));
             }
-            if inp.pos0 != p.rows {
+            let query_only = matches!(spec.qkv, Qkv::QueryOnly(_));
+            if query_only {
+                // A KV-shared layer's prefix includes the rows it queries
+                // (the source layer appended them earlier in this pass).
+                if inp.pos0 > p.rows {
+                    return Err(Error::shape("plan").with_detail(
+                        "a query-only call starts inside its source K/V (pos0 <= prefix.rows)",
+                    ));
+                }
+            } else if inp.pos0 != p.rows {
                 return Err(Error::shape("plan").with_detail(
                     "a prefixed call starts at the prefix's row count (pos0 == prefix.rows)",
                 ));
@@ -559,6 +580,7 @@ impl BlockPlan {
                 values: Vec::new(),
                 moved: 0,
                 kv: None,
+                new_kv: Vec::new(),
             });
         }
 
@@ -570,11 +592,20 @@ impl BlockPlan {
         let normed = rms(backend, &act, &spec.input_norm, hidden, eps, &mut moved);
         let (q, k, v) = self.project_qkv(backend, &normed, s, &mut moved)?;
         drop(normed);
+        let query_only = matches!(spec.qkv, Qkv::QueryOnly(_));
         let mut q = rms(backend, &q, &spec.q_norm, dh, eps, &mut moved);
-        let mut k = rms(backend, &k, &spec.k_norm, dh, eps, &mut moved);
-        let v = match &spec.v_norm {
-            Some(gamma) => rms(backend, &v, gamma, dh, eps, &mut moved),
-            None => v,
+        let mut k = if query_only {
+            Vec::new()
+        } else {
+            rms(backend, &k, &spec.k_norm, dh, eps, &mut moved)
+        };
+        let v = if query_only {
+            Vec::new()
+        } else {
+            match &spec.v_norm {
+                Some(gamma) => rms(backend, &v, gamma, dh, eps, &mut moved),
+                None => v,
+            }
         };
         let mut off = 0;
         for rec in inp.records {
@@ -618,14 +649,16 @@ impl BlockPlan {
                     h,
                     dh,
                 );
-                backend.rope(
-                    &mut k[off * kw..(off + rec.rows) * kw],
-                    rec.cos,
-                    rec.sin,
-                    rec.rows,
-                    kv,
-                    dh,
-                );
+                if !query_only {
+                    backend.rope(
+                        &mut k[off * kw..(off + rec.rows) * kw],
+                        rec.cos,
+                        rec.sin,
+                        rec.rows,
+                        kv,
+                        dh,
+                    );
+                }
             }
             off += rec.rows;
         }
@@ -635,6 +668,23 @@ impl BlockPlan {
             let n = inp.capture_rows * kw;
             kv_out = Some((k[..n].to_vec(), v[..n].to_vec()));
             moved += (2 * n) as u64;
+        }
+        let mut new_kv = Vec::new();
+        if spec.kv_out {
+            let mut off = 0;
+            for rec in inp.records {
+                if query_only {
+                    new_kv.push((Vec::new(), Vec::new()));
+                } else {
+                    let n = rec.rows * kw;
+                    new_kv.push((
+                        k[off * kw..off * kw + n].to_vec(),
+                        v[off * kw..off * kw + n].to_vec(),
+                    ));
+                    moved += (2 * n) as u64;
+                }
+                off += rec.rows;
+            }
         }
         let attn = self.attention(backend, &q, &k, &v, inp, &mut moved)?;
         drop((q, k, v));
@@ -709,6 +759,7 @@ impl BlockPlan {
             values: act,
             moved,
             kv: kv_out,
+            new_kv,
         })
     }
 
@@ -771,6 +822,15 @@ impl BlockPlan {
                 }
                 Ok((qv, kvv, vv))
             }
+            Qkv::QueryOnly(q) => {
+                let qv = self.mm(backend, q, normed, s, hidden, moved)?;
+                if qv.len() != s * qw {
+                    return Err(Error::shape("plan").with_detail(
+                        "the query-only projection must produce [s, heads*head_dim]",
+                    ));
+                }
+                Ok((qv, Vec::new(), Vec::new()))
+            }
         }
     }
 
@@ -791,6 +851,11 @@ impl BlockPlan {
         let (qw, kw) = (h * dh, kv * dh);
         let prefix = inp.prefix;
         let shift = prefix.map_or(0, |p| p.rows);
+        let query_only = matches!(spec.qkv, Qkv::QueryOnly(_));
+        if query_only && prefix.is_none() {
+            return Err(Error::shape("plan")
+                .with_detail("a query-only block needs the source layer's K/V prefix"));
+        }
         // Without a prefix every record restarts at position 0; with one, the
         // prefix occupies positions `0..shift` and every record starts at `pos0`.
         let q_base = if prefix.is_some() { inp.pos0 } else { 0 };
@@ -802,31 +867,28 @@ impl BlockPlan {
         let mut cv = Vec::new();
         let mut off = 0;
         for rec in inp.records {
+            let own = if query_only { 0 } else { rec.rows };
             let (keys, vals) = match prefix {
                 Some(p) => {
-                    let need = (p.rows + rec.rows) * kw;
+                    let need = (p.rows + own) * kw;
                     if ck.len() < need {
                         ck.resize(need, 0.0);
                         cv.resize(need, 0.0);
                     }
                     ck[..p.rows * kw].copy_from_slice(&p.k[..p.rows * kw]);
                     cv[..p.rows * kw].copy_from_slice(&p.v[..p.rows * kw]);
-                    ck[p.rows * kw..need].copy_from_slice(&k[off * kw..(off + rec.rows) * kw]);
-                    cv[p.rows * kw..need].copy_from_slice(&v[off * kw..(off + rec.rows) * kw]);
+                    if own > 0 {
+                        ck[p.rows * kw..need].copy_from_slice(&k[off * kw..(off + own) * kw]);
+                        cv[p.rows * kw..need].copy_from_slice(&v[off * kw..(off + own) * kw]);
+                    }
                     (&ck[..need], &cv[..need])
                 }
                 None => (
-                    &k[off * kw..(off + rec.rows) * kw],
-                    &v[off * kw..(off + rec.rows) * kw],
+                    &k[off * kw..(off + own) * kw],
+                    &v[off * kw..(off + own) * kw],
                 ),
             };
-            let chunks = chunk_plan_at(
-                rec.rows,
-                inp.chunk,
-                spec.attn_mask,
-                q_base,
-                shift + rec.rows,
-            );
+            let chunks = chunk_plan_at(rec.rows, inp.chunk, spec.attn_mask, q_base, shift + own);
             // Only the whole of a single, unprefixed record may use a backend's
             // dense mask form.
             let whole = inp.records.len() == 1 && prefix.is_none() && chunks.len() == 1;
@@ -1096,6 +1158,7 @@ mod tests {
             adapter: None,
             output_scale: 1.0,
             rope: RopeSpec::Slice,
+            kv_out: false,
         }
     }
 
@@ -1142,6 +1205,7 @@ mod tests {
             }),
             output_scale: 1.5,
             rope: RopeSpec::Slice,
+            kv_out: false,
         }
     }
 
@@ -1196,6 +1260,7 @@ mod tests {
             adapter: None,
             output_scale: 1.0,
             rope: RopeSpec::Axial,
+            kv_out: false,
         }
     }
 
@@ -2308,5 +2373,97 @@ mod tests {
             .run(&mut gemma_mock(), plan_inputs(&x, &recs, 512))
             .expect_err("a missing adapter_input is refused");
         assert_eq!(err.status(), crate::error::Status::Shape);
+    }
+
+    #[test]
+    fn a_query_only_block_reads_its_source_kv_and_returns_no_new_rows() {
+        let mut spec = qwen_spec(AttnMask::Causal);
+        spec.qkv = Qkv::QueryOnly(WeightSlot(1));
+        spec.mlp = Mlp::None;
+        spec.pre_ffn_norm = None;
+        spec.kv_out = true;
+        let plan = BlockPlan::new(spec).expect("the query-only spec is valid");
+        let (s, prefix_rows) = (2usize, 4usize);
+        let x = vec![0.2f32; s * 8];
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
+        let (pk, pv) = (vec![0.3f32; prefix_rows * 4], vec![0.4f32; prefix_rows * 4]);
+        let prefix = Prefix {
+            k: &pk,
+            v: &pv,
+            rows: prefix_rows,
+        };
+        let mut mock = Mock::new(vec![(1, 8), (2, 8)], 8);
+        let out = plan
+            .run(
+                &mut mock,
+                PlanInputs {
+                    x: &x,
+                    adapter_input: None,
+                    axial: None,
+                    records: &recs,
+                    // The source K/V already contains the queried rows.
+                    pos0: 2,
+                    prefix: Some(prefix),
+                    chunk: 1024,
+                    capture_rows: 0,
+                },
+            )
+            .expect("the query-only block runs");
+        assert_eq!(out.values.len(), s * 8);
+        assert_eq!(attn_calls(&mock), vec![(s, prefix_rows, 2, 0, false)]);
+        assert_eq!(out.new_kv.len(), 1);
+        assert!(out.new_kv[0].0.is_empty());
+        // Only q and o ran; no k/v projection.
+        let slots: Vec<u64> = mock
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Matmul { slot, .. } => Some(*slot),
+                Step::Attn { .. } => None,
+            })
+            .collect();
+        assert_eq!(slots, vec![1, 2]);
+    }
+
+    #[test]
+    fn kv_out_returns_the_record_rows_and_matches_the_capture() {
+        let mut spec = qwen_spec(AttnMask::Causal);
+        spec.kv_out = true;
+        let plan = BlockPlan::new(spec).expect("valid spec");
+        let s = 3usize;
+        let x = vec![0.15f32; s * 8];
+        let (cos, sin) = identity_rope(s);
+        let recs = [PlanRecord {
+            rows: s,
+            cos: &cos,
+            sin: &sin,
+        }];
+        let mut mock = qwen_mock();
+        let out = plan
+            .run(&mut mock, plan_inputs(&x, &recs, 1024))
+            .expect("the block runs");
+        let (k, v) = &out.new_kv[0];
+        assert_eq!(k.len(), s * 4);
+        assert_eq!(v.len(), s * 4);
+
+        // The same rows as the cold-capture form.
+        let mut capture = qwen_mock();
+        let cap = plan
+            .run(
+                &mut capture,
+                PlanInputs {
+                    capture_rows: s,
+                    ..plan_inputs(&x, &recs, 1024)
+                },
+            )
+            .expect("the capture runs");
+        let (ck, cv) = cap.kv.expect("a capture is returned");
+        assert_eq!(k, &ck);
+        assert_eq!(v, &cv);
     }
 }
