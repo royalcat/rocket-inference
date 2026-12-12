@@ -298,7 +298,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   request: `queue_s` (model-lock wait), `compute_s`, token counts + `tok_s`, `RssAnon`;
   chat lines additionally split `prefill_s`/`prefill_tok_s` and `decode_s`/`decode_tok_s`
   from the model's own timings. Errors and `/health`/`/v1/models` are not logged. The
-  timing plumbing is `AppState::compute` (`src/server/mod.rs`), the line format
+  timing plumbing is `ServerCtx::compute` (`src/server/mod.rs`), the line format
   `src/server/log.rs`; dev-verified for embeddings (qwen3 q8) and chat (Gemma 4 QAT).
 - **OpenTelemetry traces** (2026-10-26): `serve` can export OTLP/HTTP+protobuf
   traces to a collector (`src/server/telemetry.rs`). `OTEL_SDK_ENABLED=true` is the
@@ -346,7 +346,7 @@ prepacked-int8 BO sizing, the fp16 depthwise group 32), so the round is these de
   board service runs without the switch, so a redeploy needs no flag change.
   Round (2026-10-29): the sub-span tree above is in place and
   `server::telemetry` is `pub(crate)` so model modules reach the macro with
-  `use crate::server::telemetry;`. Wiring facts: `AppState::compute`'s
+  `use crate::server::telemetry;`. Wiring facts: `ServerCtx::compute`'s
   `inference` span reaches the blocking worker because `error.rs::blocking`
   copies `Span::current()` and runs the closure in `in_scope` (do not re-add an
   `enter()` in `compute`); the per-request log line still attaches to
@@ -2171,7 +2171,7 @@ image/video splice); plus `commands/decide.rs` and `server/systemone.rs`.
 | `src/family.rs` | the six families, checkpoint detection (`config.json` `model_type`, a d3 package's `decision_config.json`, a GGUF arch) and the per-family stage-support predicates |
 | `src/commands/` | the family-agnostic commands (`embed`, `bench`, `gen`, `decide`, `tokenize`, `gemm`) and the shared embedding input assembly (`embed_input`) |
 | `src/decision/` | vllm-sr d3 family: `request` (the `d3_server.py` contract), `format` (answer records), `load` (package + readout + model name), `model` (prepare/run/respond, media guards), `mrope`, `vision/` (the tower and the image/video splice) |
-| `src/server/` | one HTTP server: `cli` (flags + model loading), `engine` (capabilities, per-model compute), `error` (panic/NPU mapping), `log` (per-request speed lines), `telemetry` (opt-in OpenTelemetry trace export), `openai` (`/v1/embeddings`, `/v1/chat/completions`, `/v1/models`), `multimodal` (`/embed`), `systemone` (`/v1/systemone`), `ollama` (`/`, `/api/*`) |
+| `src/server/` | one HTTP server: `cli` (flags + model loading), `engine` (capabilities, per-model compute), `api` (the `inference_api::Engine` adapter: canonical request mapping, one-delta chat streams, embedding/decision responses, model card), `error` (panic/NPU mapping + canonical error conversion), `log` (per-request speed lines), `telemetry` (opt-in OpenTelemetry trace export), `multimodal` (native `/embed`), `batcher`/`clef_batch` (Clef request batching). The wire routes themselves come from the pinned `inference-api-axum` crate. |
 | `src/util/` | shared infra: backend/device, `rss_mib`, server lock/panic helpers (`http`), Q8 low-RAM mapper (`quant`), `Proj`/`ProjKind`/`FusedGroup` (`proj`), `RopeCache` (`rope`), load-report checks (`store`), the shared checkpoint trait (`checkpoint`), GGUF access (`gguf`), the GGUF tokenizer builder (`gguf_tokenizer`), query-chunked causal attention for the NPU path (`causal`), `hf-hub` model resolution (`hub`), and the family-agnostic disk prefix K/V store (`kv_cache`, format f2) |
 | `src/qwen3_embedding/` | Qwen3-Embedding family: model (layers, RoPE, attention paths, stage timers), loader (f32/f16/bf16, `--quant q8`, per-stage NPU pack-and-drop + `load_cpu_projections`), and the prefix K/V adapter (`cache`) |
 | `src/qwen35_intent/` | Qwen3.5-0.8B intent family: model (chunked/recurrent gated delta rule, gated full attention, caches, greedy generation), loader (`model.language_model.*`, NPU pack-and-drop, `load_for_serving`) |
@@ -3409,6 +3409,51 @@ the two qwen3/emb2 model copies under `/root/models` were removed; the pre-exist
   whose prebuilt LLVM bundle is host-arch and fails to link for aarch64; `flex` needs
   none of it).
 
+## API server on `inference-api-axum` (2026-12-12)
+
+`serve` no longer owns its wire types: the HTTP layer is the pinned
+`inference-api-axum` router (`inference-api` is the transport-free contract,
+git `royalcat/inference-router`, rev
+`b398c415a6f2ccf0394ba60234db4253129f8a33`). `src/server/api.rs` implements
+`inference_api::Engine` for the loaded model: `models()` returns one
+`ModelCard` (capabilities plus the Ollama details/template the crate's
+`/api/tags`/`/api/show` read from `extra`), `chat()` maps the canonical
+messages/parts/options onto `ChatTurn` and returns a one-delta `ChatStream`,
+`embeddings()` maps every canonical input shape onto `EmbedBatchRequest`, and
+`decide()` routes d3 directly and Clef through `encode_request` plus the
+existing batcher. `src/server/mod.rs` keeps `ServerCtx` (model mutex +
+`Settings` + the Clef front) and `ServerCtx::compute` (lock, timings, panic
+containment, trim); the crate's router is merged with the native `/embed`
+(EmbeddingGemma 2) and `/` (Ollama identity, chat models).
+
+Behavior changes:
+- Chat and embedding requests require `model`, exact-matched against the served
+  card; an unknown model is 404. `/v1/systemone` keeps the optional model (the
+  service defaults to the only card).
+- OpenAI `stream: true` now returns SSE; the server is one-shot, so the stream
+  carries one content chunk. Ollama keeps its one content line. Real token
+  streaming is a follow-up.
+- The d3 server sets the crate's one global body limit to 96 MiB (32 MiB
+  otherwise); the library deliberately has no per-route SystemOne cap.
+- `Limits.request_timeout = None`: no service-level timeout (the old server had
+  none); a Clef batch or a board generation can outlive any fixed limit.
+- Canonical projections are accepted: `/v1/models` has no `capabilities` array
+  (the rich card is `/api/v1/models`), Ollama timing metrics are omitted
+  (`context` is still projected via `ChatEvent::Metadata`), `num_ctx` is honored
+  for chat and Ollama embeddings, a single embedding block without the outer array is rejected, and
+  `/v1/files`/`/v1/batches` return 501. The log `endpoint` field is the
+  canonical operation (`chat`/`embeddings`/`decision`), not the wire route.
+- SystemOne errors use `ApiError::with_detail` for
+  `{"invalid_questions": ...}` and usage is projected as
+  `{"input_tokens", "output_tokens"}`; Ollama `raw` uses
+  `ChatRequest::raw_prompt`.
+
+Gates: `cargo test -p rocket-inference --no-default-features` = 409 passed
+(427 with `npu`), 26 ignored (the new `server::api` mapping and router-composition tests included); `cargo clippy -p
+rocket-inference --no-default-features` clean; the release build succeeds. The
+aarch64 `npu` cross-check needs `gcc-aarch64-linux-gnu`; it was not available in
+the 2026-12-12 dev container (the board build itself is unchanged).
+
 ## Future work
 
 - **Intent prefix K/V cache (designed, deferred)**: Qwen3.5's 18 Gated DeltaNet layers
@@ -3755,10 +3800,10 @@ cargo run --release -- embed --model-dir ~/models/qwen3-embedding-0.6b --device 
     --bin $CARGO_TARGET_DIR/release/rocket-inference
 # server smoke test (one command for every model; family auto-detected)
 cargo run --release -- serve --model-dir ~/models/qwen3-embedding-0.6b --backend flex --dtype f32 --quant q8 --port 8383 &
-curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' -d '{"input":"hi"}'
+curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' -d '{"model":"qwen3-embedding-0.6b","input":"hi"}'
 # robustness: a panicking forward (invalid token id) must 500 and leave the server alive
-curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' -d '{"input":[999999999]}'
-curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' -d '{"input":"still alive"}'
+curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' -d '{"model":"qwen3-embedding-0.6b","input":[999999999]}'
+curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' -d '{"model":"qwen3-embedding-0.6b","input":"still alive"}'
 # d3 decision family: one CLI run, then the parity gates (each runs the CLI once per
 # case; the reference must be the f32 one). Run from examples/rocket-inference so the
 # fixtures' relative `data/*.jpeg|mp4` resolve (--media-base overrides).
@@ -3817,6 +3862,7 @@ ROCKET_TABLE_F16=0 ./rocket-inference serve -hf unsloth/embeddinggemma-2-GGUF:Q8
 # OpenRouter multimodal /v1/embeddings (embeddinggemma): one embedding per
 # block, N images per block, URLs/data URIs/paths, audio+video one each
 curl -s localhost:8390/v1/embeddings -H 'Content-Type: application/json' -d '{
+  "model": "embeddinggemma-2",
   "input": [
     {"content": [{"type": "image_url", "image_url": {"url": "/data/cat.jpeg"}}]},
     {"content": [{"type": "text", "text": "a cat"},
@@ -3844,7 +3890,7 @@ OTEL_SDK_ENABLED=true OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
 # one request with a W3C parent, then SIGTERM (drains and flushes; exit 0)
 curl -s localhost:8399/v1/embeddings -H 'Content-Type: application/json' \
   -H 'traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' \
-  -d '{"input":"trace me"}'
+  -d '{"model":"embeddinggemma-2","input":"trace me"}'
 protoc --decode_raw < /tmp/otel-capture/*.bin | head -100
 # expect: service.name=smoke-rocket, the "POST /v1/embeddings" server span with
 # http.response.status_code, its "inference" child and its sub-spans ("prepare",
@@ -4830,24 +4876,34 @@ rocket-inference serve (-hf <model> | --model-dir <dir>) [--family auto|qwen3|em
 `qwen3_5`, `gemma4` or `decision`. Use `--family <name>` to override (e.g. a
 plain generative Qwen3 checkpoint).
 
-The routes follow the loaded model — incompatible paths are not registered
-(404), and `/v1/models` reports a `capabilities` array:
+The HTTP layer is the pinned `inference-api-axum` router. It registers the
+canonical OpenAI, OpenRouter, Anthropic, Ollama and SystemOne routes; the
+service rejects a request for a capability the loaded model does not have (400,
+not 404). `/v1/models` is the OpenAI projection (id/object/created/owned_by);
+the rich OpenRouter card is `/api/v1/models`. Chat and embedding requests must
+name the served model (`--model-name`, default: the model directory name); an
+unknown model is 404.
 
 | | `qwen3` | `embeddinggemma` | `intent` | `gemma4` | `decision` |
 |---|---|---|---|---|---|
 | `/health`, `/v1/models` | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `/v1/embeddings` (OpenAI + OpenRouter: string/list, token ids, `content` blocks; media parts on Gemma only) | ✓ | ✓ | — | — | — |
-| `/embed` (text/image/video/audio, paths or data URIs) | — | ✓ | — | — | — |
-| `/v1/chat/completions` (OpenAI; `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, stream=false) | — | — | ✓ | ✓ | — |
-| `POST /v1/systemone` (d3 request object: `state`, typed `questions`, `images`/`videos` as `data:` URLs) | — | — | — | — | ✓ |
-| `/`, `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate` (Ollama) | — | — | ✓ | ✓ | — |
+| `/embed` (native text/image/video/audio, paths or data URIs; no model field) | — | ✓ | — | — | — |
+| `/v1/chat/completions` (OpenAI; `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`; `stream=true` returns one SSE chunk) | — | — | ✓ | ✓ | — |
+| `/v1/messages` (Anthropic chat; same model field) | — | — | ✓ | ✓ | — |
+| `POST /v1/systemone` (d3 request object: `state`, typed `questions`, `images`/`videos` as `data:` URLs; `model` optional) | — | — | — | — | ✓ |
+| `/api/version`, `/api/tags`, `/api/show`, `/api/ps` (Ollama metadata) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `/` (Ollama identity check) | — | — | ✓ | ✓ | — |
+| `/api/chat`, `/api/generate` (Ollama chat) | — | — | ✓ | ✓ | — |
+| `/api/embed`, `/api/embeddings` (Ollama embeddings) | ✓ | ✓ | — | — | — |
+| `/v1/files`, `/v1/batches` (OpenAI batch API; 501 here) | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ```sh
 # embedding server (OpenAI): /v1/embeddings
 $B serve --model-dir ~/models/qwen3-embedding-0.6b --cpu-backend flex --dtype f32 \
     --device npu --port 8383 --max-tokens 30000
 curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' \
-  -d '{"input":"Hello world","encoding_format":"float"}'
+  -d '{"model":"qwen3-embedding-0.6b","input":"Hello world","encoding_format":"float"}'
 
 # multimodal embedding server (OpenAI + native /embed)
 $B serve --model-dir ~/models/embeddinggemma-2 --device npu --defer-towers --port 8390
@@ -4856,6 +4912,7 @@ curl -s localhost:8390/embed -H 'Content-Type: application/json' -d '{"image":"/
 # OpenRouter-style image input: one embedding per input block, images and text
 # joint in part order (URLs, data: URIs and local paths all work)
 curl -s localhost:8390/v1/embeddings -H 'Content-Type: application/json' -d '{
+  "model": "embeddinggemma-2",
   "input": [
     {"content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.jpg"}}]},
     {"content": [{"type": "text", "text": "a scenic boardwalk"},
@@ -4869,14 +4926,14 @@ curl -s localhost:8390/v1/embeddings -H 'Content-Type: application/json' -d '{
 $B serve --model-dir ~/models/ov-intent-analysis-sft --device auto --npu-threads 3 --port 11434 \
     --model-name guoxuter/ov_intent_analysis_sft:v7_q8 --max-tokens 4096 --max-new-tokens 256
 curl -s localhost:11434/api/chat -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Hello!"}],"stream":false}'
+  -d '{"model":"guoxuter/ov_intent_analysis_sft:v7_q8","messages":[{"role":"user","content":"Hello!"}],"stream":false}'
 curl -s localhost:11434/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":64}'
+  -d '{"model":"guoxuter/ov_intent_analysis_sft:v7_q8","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64}'
 
 # generation server (OpenAI chat + Ollama)
 $B serve --model-dir ~/models/gemma-4-E2B-it --device auto --defer-towers --port 8391
 curl -s localhost:8391/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":64}'
+  -d '{"model":"gemma-4-E2B-it","messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":64}'
 
 # decision server (POST /v1/systemone): one typed answer per question
 $B serve --model-dir /root/models/d3-lite --device npu --defer-towers --port 8384 \
@@ -4956,9 +5013,13 @@ tower halves) and to `decision`, whose CPU vision tower otherwise loads with the
 backbone: the flag leaves it to the first media request, so a text-only d3
 service never allocates it.
 
-Behavior notes: `/v1/chat/completions` is non-streaming (streaming is an error,
-as before); Ollama `stream: true` returns one NDJSON content line plus the final
-`done` line; the Ollama endpoints accept any request `Content-Type`
+Behavior notes: chat and embedding requests must name the served model; an
+unknown model is 404. OpenAI `stream: true` returns SSE (the server generates
+one-shot, so the content arrives as one chunk after the forward; real token
+streaming is a follow-up); Ollama `stream: true` returns one NDJSON content line
+plus the final `done` line, and `options.num_ctx` sizes the prompt context.
+Ollama `raw` skips the chat template (`raw` plus `system`/`template`/`context`
+is a 400). The Ollama endpoints accept any request `Content-Type`
 (application/octet-stream included), while OpenAI chat parts accept
 `image_url` / `input_audio` (one of each per request). Requests serialize on the
 model; panicking forwards are contained (500) instead of poisoning the server.

@@ -32,4 +32,3 @@ pub mod vision;
 
 pub use load::load_decision_model;
 pub use model::DecisionModel;
-pub use request::DecisionRequest;

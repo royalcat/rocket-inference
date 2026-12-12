@@ -4,9 +4,9 @@
 use axum::{Json, extract::State};
 use serde::Deserialize;
 
-use super::AppState;
+use super::ServerCtx;
 use super::engine::EmbedMediaRequest;
-use super::error::{ApiError, OpenAiError};
+use super::error::ApiError;
 use super::log;
 use crate::gemma::media::{ResolvedMedia, resolve_media};
 
@@ -27,10 +27,10 @@ pub(crate) struct NativeRequest {
 }
 
 pub(crate) async fn embed(
-    State(state): State<AppState>,
+    State(ctx): State<ServerCtx>,
     Json(req): Json<NativeRequest>,
-) -> Result<Json<serde_json::Value>, OpenAiError> {
-    let model_name = state.settings.model_name.clone();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let model_name = ctx.settings.model_name.clone();
     let resolve = |value: Option<String>, ext: &str| -> Result<Option<ResolvedMedia>, ApiError> {
         value
             .as_deref()
@@ -51,11 +51,11 @@ pub(crate) async fn embed(
         prompt: req.prompt,
         dim: req.dim,
     };
-    let (result, timing) = state
+    let (result, timing) = ctx
         .compute(move |engine| engine.embed_media(request))
         .await?;
     log::embedding(
-        &state,
+        &ctx.settings,
         "embed",
         1,
         result.tokens,

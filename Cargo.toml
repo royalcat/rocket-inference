@@ -114,6 +114,13 @@ crc32fast = "1"
 rayon = "1"
 anyhow = "1"
 axum = "0.8"
+# The transport-free inference API contract and its axum adapter (`serve`).
+# Both crates are workspace-internal (publish = false), so the dependency is a
+# pinned master commit; `Cargo.lock` records the same revision.
+inference-api = { git = "https://github.com/royalcat/inference-router", rev = "b398c415a6f2ccf0394ba60234db4253129f8a33" }
+inference-api-axum = { git = "https://github.com/royalcat/inference-router", rev = "b398c415a6f2ccf0394ba60234db4253129f8a33" }
+async-trait = "0.1"
+futures-util = "0.3"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
@@ -153,6 +160,10 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
 ] }
 mozjpeg = "0.10.13"
+
+[dev-dependencies]
+# `oneshot` on the merged router in the server tests.
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

@@ -1,14 +1,21 @@
 //! One HTTP server for the loaded model.
 //!
-//! The route set follows the model's [`Capabilities`]: `/health` and
-//! `/v1/models` always; `/v1/embeddings` (plus `/embed` for multimodal models)
-//! for embedding models; `/v1/chat/completions` and the Ollama API (`/`,
-//! `/api/*`) for chat models. Incompatible paths are not registered (404).
+//! The wire layer is `inference-api-axum` (canonical OpenAI, OpenRouter,
+//! Anthropic, Ollama and SystemOne routes); [`api::RocketEngine`] maps its
+//! requests onto the loaded model and [`ServerCtx::compute`] runs the model
+//! under one lock with the request timings, panic containment and per-request
+//! memory trimming.
+//!
+//! The route set follows the model's capabilities: the crate's router registers
+//! every route and the service rejects a request for a capability the model does
+//! not have. Two native routes are merged on top: `/embed` (EmbeddingGemma 2's
+//! text+media embedding) and `/` (the Ollama identity check for chat models).
 //!
 //! The model sits behind one mutex (a forward is CPU-bound and single-flight);
 //! panics are contained so the server survives them, and every inference
 //! request is timed and logged through [`log`].
 
+mod api;
 mod batcher;
 mod clef_batch;
 pub mod cli;
@@ -16,9 +23,6 @@ pub mod engine;
 pub mod error;
 mod log;
 mod multimodal;
-mod ollama;
-mod openai;
-mod systemone;
 pub(crate) mod telemetry;
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,23 +32,26 @@ use crate::util::http::lock_or_recover;
 
 use anyhow::{Context, Result};
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, State},
+    Router,
+    extract::DefaultBodyLimit,
     middleware,
     routing::{get, post},
 };
 pub use clef_batch::BatchSettings;
 use engine::{Capabilities, Engine, Family};
 use error::{ApiError, blocking};
+use inference_api::service::{InferenceService, Limits};
+use inference_api_axum::router::{ApiState, router as api_router};
 use log::RequestTiming;
 
 /// The transport body limit of the media routes (`/v1/embeddings`, `/embed`,
 /// `/v1/chat/completions`, the Ollama API): axum's 2 MiB default is far below one
 /// base64 image, and the handlers enforce their own payload limits on top.
 pub(crate) const MEDIA_BODY_LIMIT: usize = 32 * 1024 * 1024;
-/// The transport body limit of `/v1/systemone`, whose media ceiling is a 32 MB
-/// video **plus** up to three 8 MB images (the reference server's per-item limits,
-/// ≈75 MB once base64-encoded).
+/// The transport body limit of the d3 decision server, whose media ceiling is a
+/// 32 MB video **plus** up to three 8 MB images (the reference server's per-item
+/// limits, ≈75 MB once base64-encoded). The library keeps one global cap per
+/// server, so the d3 deployment raises it for every route.
 pub(crate) const DECISION_BODY_LIMIT: usize = 96 * 1024 * 1024;
 
 /// Immutable settings, kept outside the model lock so `/health`, `/v1/models`
@@ -68,14 +75,14 @@ pub struct Settings {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct AppState {
+pub(crate) struct ServerCtx {
     pub(crate) inner: Arc<Mutex<Engine>>,
     pub(crate) settings: Arc<Settings>,
     /// The Clef request queue (`Family::Clef` only).
     pub(crate) clef: Option<Arc<clef_batch::ClefFront>>,
 }
 
-impl AppState {
+impl ServerCtx {
     fn lock(&self) -> MutexGuard<'_, Engine> {
         lock_or_recover(&self.inner)
     }
@@ -103,11 +110,11 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&mut Engine) -> Result<T, ApiError> + Send + 'static,
     {
-        let state = self.clone();
+        let ctx = self.clone();
         let arrived = Instant::now();
         // `blocking` carries the current span (this one) onto the worker thread.
         blocking(move || {
-            let mut engine = state.lock();
+            let mut engine = ctx.lock();
             let queue_s = arrived.elapsed().as_secs_f64();
             let span = tracing::Span::current();
             span.record("queue_s", queue_s);
@@ -197,6 +204,23 @@ impl Drop for IdleUnloader {
     }
 }
 
+/// The service-level limits: the media body cap, no service timeout (a board
+/// generation or a Clef batch can outlive any fixed limit) and the crate's
+/// other defaults. The d3 server raises the one global body cap to its media
+/// ceiling; the library deliberately has no per-route cap.
+fn server_limits(family: Family) -> Limits {
+    let max_body_bytes = if family == Family::Decision {
+        DECISION_BODY_LIMIT
+    } else {
+        MEDIA_BODY_LIMIT
+    };
+    Limits {
+        max_body_bytes,
+        request_timeout: None,
+        ..Limits::default()
+    }
+}
+
 /// Serve one loaded model on `addr` until the process is stopped.
 pub fn serve(addr: &str, engine: Engine, settings: Settings) -> Result<()> {
     // Installs the log subscriber; with `OTEL_SDK_ENABLED=true` it also builds
@@ -212,6 +236,7 @@ pub fn serve(addr: &str, engine: Engine, settings: Settings) -> Result<()> {
     crate::util::trim_npu_scratch();
     crate::util::log_npu_mem();
     let capabilities = settings.capabilities;
+    let family = settings.family;
     let model_name = settings.model_name.clone();
     let clef_tokenizer = match &engine {
         Engine::Clef(c) => Some((c.model.tokenizer().clone(), c.model.media_supported())),
@@ -230,55 +255,41 @@ pub fn serve(addr: &str, engine: Engine, settings: Settings) -> Result<()> {
             settings.batch,
         ))
     });
-    let state = AppState {
+    let ctx = ServerCtx {
         inner,
         settings: Arc::new(settings),
         clef: clef.clone(),
     };
 
-    let mut app: Router<AppState> = Router::new()
-        .route("/health", get(health))
-        .route("/v1/models", get(list_models));
-    if capabilities.embeddings {
-        app = app.route("/v1/embeddings", post(openai::embeddings));
-        if capabilities.multimodal {
-            app = app.route("/embed", post(multimodal::embed));
-        }
-    }
+    let service = InferenceService::from_engine(api::RocketEngine::new(ctx.clone()))
+        .with_limits(server_limits(family));
+    let api_state = ApiState::new(service);
+    let mut app = api_router(api_state);
+
+    // Native routes the canonical router does not own. They use the same
+    // model lock/timing path as the adapter.
+    let mut native: Router<ServerCtx> = Router::new();
     if capabilities.chat {
-        app = app.route("/v1/chat/completions", post(openai::chat_completions));
-        app = app.merge(ollama::router());
+        // Ollama clients probe the root for a running server.
+        native = native.route("/", get(|| async { "Ollama is running" }));
     }
-    if capabilities.decisions {
-        // A d3 request may carry one video (32,000,000 decoded bytes, ~42.7 MB of
-        // base64) **and** up to three images of 8,000,000 bytes each (another
-        // ~32 MB), so this route takes the reference server's media-sum ceiling
-        // instead of the media limit below. `d3_server.py` has no body limit at all;
-        // 96 MiB covers the documented payloads with room for the JSON around them.
-        if state.settings.family == Family::Clef {
-            // Text-only for now: a plain JSON body, no media payloads to size for.
-            app = app.route("/v1/systemone", post(systemone::systemone_clef));
-        } else {
-            app = app.route(
-                "/v1/systemone",
-                post(systemone::systemone).layer(DefaultBodyLimit::max(DECISION_BODY_LIMIT)),
-            );
-        }
+    if capabilities.multimodal {
+        native = native.route("/embed", post(multimodal::embed));
     }
-    // Base64 images (data URIs) and multi-image batches exceed axum's 2 MiB
-    // default JSON body limit. Every other route keeps the media limit the README
-    // documents; the handlers enforce their own byte limits on top of it.
-    let app = app.layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT));
+    let native = native
+        .with_state(ctx.clone())
+        .layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT));
+    app = app.merge(native);
+
     // Outermost layer (added last), so every route and fallback is covered.
     let app = if telemetry::enabled() {
         app.layer(middleware::from_fn_with_state(
-            state.clone(),
+            ctx.clone(),
             telemetry::trace_http,
         ))
     } else {
         app
     };
-    let app = app.with_state(state);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -334,18 +345,124 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received; draining in-flight requests");
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status": "ok"}))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use inference_api::service::InferenceService;
+    use inference_api::testkit::FakeEngine;
+    use tower::ServiceExt;
 
-async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "object": "list",
-        "data": [{
-            "id": state.settings.model_name,
-            "object": "model",
-            "owned_by": "local",
-            "capabilities": state.settings.capabilities.names(),
-        }],
-    }))
+    /// The same composition `serve` builds: the canonical router plus the
+    /// native routes, with a deterministic fake engine.
+    fn app() -> Router {
+        let service = InferenceService::from_engine(FakeEngine::new("fake-model"));
+        let app = api_router(ApiState::new(service));
+        app.merge(Router::new().route("/", get(|| async { "Ollama is running" })))
+    }
+
+    fn post(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_canonical_router_serves_health_models_and_the_native_root() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let value = json(response).await;
+        assert_eq!(value["data"][0]["id"], "fake-model");
+
+        let response = app()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"Ollama is running");
+    }
+
+    #[tokio::test]
+    async fn chat_and_embeddings_require_the_model_field() {
+        for (uri, body) in [
+            ("/v1/embeddings", r#"{"input":"hi"}"#),
+            (
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ] {
+            let response = app().oneshot(post(uri, body)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        let response = app()
+            .oneshot(post(
+                "/v1/embeddings",
+                r#"{"model":"fake-model","input":"hi"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = json(response).await;
+        assert_eq!(value["data"].as_array().unwrap().len(), 1);
+
+        let response = app()
+            .oneshot(post(
+                "/v1/chat/completions",
+                r#"{"model":"fake-model","messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = json(response).await;
+        assert_eq!(value["choices"][0]["message"]["content"], "hello world");
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_returns_sse() {
+        let response = app()
+            .oneshot(post(
+                "/v1/chat/completions",
+                r#"{"model":"fake-model","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+    }
 }

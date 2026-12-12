@@ -31,6 +31,12 @@ all of them.
 GGUF checkpoints work too, locally or straight from the Hugging Face Hub with
 `-hf <owner>/<name>:<quant>`.
 
+The HTTP layer is the shared `inference-api-axum` router (OpenAI, OpenRouter,
+Anthropic and Ollama dialects). Chat and embedding requests name the served
+model (`--model-name`, default: the model directory name); `stream: true`
+returns one SSE chunk after the forward, and the Ollama `raw`/`num_ctx` options
+work.
+
 ## Quick start
 
 Build (the CPU-only build works anywhere; add `--features npu` on aarch64):
@@ -44,10 +50,10 @@ cargo build --release --target aarch64-unknown-linux-gnu --no-default-features -
 Serve a model and ask for an embedding:
 
 ```sh
-./rocket-inference serve -hf unsloth/embeddinggemma-2-GGUF:Q8_0 --port 8383
+./rocket-inference serve -hf unsloth/embeddinggemma-2-GGUF:Q8_0 --model-name embeddinggemma-2 --port 8383
 
 curl -s localhost:8383/v1/embeddings -H 'Content-Type: application/json' \
-  -d '{"input": "Hello world"}'
+  -d '{"model": "embeddinggemma-2", "input": "Hello world"}'
 ```
 
 Other commands: `embed` (one embedding), `bench`, `gen` (one chat reply), `decide`

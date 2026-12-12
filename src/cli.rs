@@ -85,10 +85,13 @@ rocket-inference serve - one HTTP server for the detected checkpoint
 
 usage: rocket-inference serve --model-dir <dir> [flags]
 
-Routes follow the model: /v1/embeddings (+ /embed for multimodal embedding
-models), /v1/chat/completions and the Ollama API for chat models,
-/v1/systemone for a decision model (d3, clef); /health and /v1/models always.
-`--family auto` detects the loader from the checkpoint.
+Routes come from the shared inference-api router: /health and /v1/models
+always; /v1/embeddings (+ /embed for multimodal embedding models) and the
+Ollama embedding routes; /v1/chat/completions, /v1/messages and the Ollama
+chat routes for chat models; /v1/systemone for a decision model (d3, clef).
+Chat and embedding requests name the served model (--model-name).
+`--family auto` detects the loader from the checkpoint. OpenAI `stream: true`
+returns SSE (one chunk per request for now).
 
 server:
   --port <n>                   listen port (default 8383)

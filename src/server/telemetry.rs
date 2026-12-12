@@ -21,7 +21,7 @@
 //! # Span tree
 //!
 //! `http.request` (the middleware below) is the server span; inside it,
-//! `AppState::compute` opens the `inference` span that carries the queue and
+//! `ServerCtx::compute` opens the `inference` span that carries the queue and
 //! compute timings of one request. The request's major time consumers are
 //! children of `inference`: `prepare` with its media children
 //! (`image.decode`, `image.resize`, `video.frames`, `media.fetch`,
@@ -74,7 +74,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-use super::AppState;
+use super::ServerCtx;
 
 const SERVICE_NAME: &str = "rocket-inference";
 
@@ -394,11 +394,7 @@ fn resource_attribute_present(value: &str, key: &str) -> bool {
 
 /// One HTTP server span per request, skipping `/health`. An incoming W3C
 /// `traceparent`/`tracestate` (and baggage when enabled) becomes the parent.
-pub(crate) async fn trace_http(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
+pub(crate) async fn trace_http(State(ctx): State<ServerCtx>, req: Request, next: Next) -> Response {
     if !enabled() || req.uri().path() == "/health" {
         return next.run(req).await;
     }
@@ -429,7 +425,7 @@ pub(crate) async fn trace_http(
     if let Some(route) = route {
         span.set_attribute("http.route", route);
     }
-    span.set_attribute("rocket.model.name", state.settings.model_name.clone());
+    span.set_attribute("rocket.model.name", ctx.settings.model_name.clone());
     if let Some((address, port)) = server {
         span.set_attribute("server.address", address);
         if let Some(port) = port {

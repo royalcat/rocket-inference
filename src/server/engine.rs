@@ -42,25 +42,6 @@ pub struct Capabilities {
     pub decisions: bool,
 }
 
-impl Capabilities {
-    pub fn names(self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        if self.embeddings {
-            names.push("embeddings");
-        }
-        if self.multimodal {
-            names.push("multimodal");
-        }
-        if self.chat {
-            names.push("chat");
-        }
-        if self.decisions {
-            names.push("decisions");
-        }
-        names
-    }
-}
-
 /// A chat message with plain-text content (media parts become placeholders and
 /// are carried separately).
 #[derive(Debug, Clone)]
@@ -139,6 +120,9 @@ pub struct EmbedBatchRequest {
     pub prompt: Option<String>,
     /// MRL truncation; supported by Emb2.
     pub dim: Option<usize>,
+    /// Per-request prompt cap (Ollama `options.num_ctx`), already capped by the
+    /// server's `--max-tokens`; `None` uses the server cap.
+    pub num_ctx: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -603,6 +587,7 @@ impl Qwen3Engine {
         if req.inputs.is_empty() {
             return Err(ApiError::bad_request("input must not be empty"));
         }
+        let max_tokens = req.num_ctx.unwrap_or(self.max_tokens).min(self.max_tokens);
         let mut vectors = Vec::with_capacity(req.inputs.len());
         let mut tokens = 0;
         let mut cache_hit_rows = 0usize;
@@ -627,8 +612,8 @@ impl Qwen3Engine {
                         .encode(text.as_str(), true)
                         .map_err(|e| ApiError::bad_request(format!("tokenize: {e}")))?;
                     let mut ids = enc.get_ids().to_vec();
-                    if ids.len() > self.max_tokens {
-                        ids.truncate(self.max_tokens);
+                    if ids.len() > max_tokens {
+                        ids.truncate(max_tokens);
                     }
                     if ids.is_empty() {
                         return Err(ApiError::bad_request("input must not be empty"));
@@ -639,11 +624,11 @@ impl Qwen3Engine {
                     if ids.is_empty() {
                         return Err(ApiError::bad_request("input must not be empty"));
                     }
-                    if ids.len() > self.max_tokens {
+                    if ids.len() > max_tokens {
                         return Err(ApiError::bad_request(format!(
                             "raw token input has {} tokens, over the server limit of {}",
                             ids.len(),
-                            self.max_tokens
+                            max_tokens
                         )));
                     }
                     ids.iter().map(|&t| t as i64).collect()
@@ -709,6 +694,7 @@ impl Emb2Engine {
 
     fn embed_texts(&mut self, req: EmbedBatchRequest) -> Result<EmbedResult, ApiError> {
         let prefix = self.prompt_prefix(req.prompt.as_deref())?;
+        let max_tokens = req.num_ctx.unwrap_or(self.max_tokens).min(self.max_tokens);
         enum Item {
             Text(String),
             Block(AssembledBlock),
@@ -758,9 +744,15 @@ impl Emb2Engine {
         let mut tokens = 0;
         for item in items {
             let (vector, n) = match &item {
-                Item::Text(text) => {
-                    self.embed_one(Some(text.clone()), Vec::new(), None, None, &prefix, req.dim)?
-                }
+                Item::Text(text) => self.embed_one(
+                    Some(text.clone()),
+                    Vec::new(),
+                    None,
+                    None,
+                    &prefix,
+                    req.dim,
+                    max_tokens,
+                )?,
                 // The block (and its media guards) stays alive through the
                 // forward; only the paths are cloned into the input assembly.
                 Item::Block(block) => self.embed_one(
@@ -770,6 +762,7 @@ impl Emb2Engine {
                     block.audio.clone(),
                     &prefix,
                     req.dim,
+                    max_tokens,
                 )?,
             };
             tokens += n;
@@ -819,6 +812,7 @@ impl Emb2Engine {
             req.audio,
             &prefix,
             req.dim,
+            self.max_tokens,
         )?;
         if !need.is_empty() {
             self.tower_use.mark(need);
@@ -842,6 +836,7 @@ impl Emb2Engine {
         audio: Option<PathBuf>,
         prompt_prefix: &str,
         dim: Option<usize>,
+        max_tokens: usize,
     ) -> Result<(Vec<f32>, usize), ApiError> {
         let has_media = !images.is_empty() || video.is_some() || audio.is_some();
         let req = MediaInputs {
@@ -850,11 +845,7 @@ impl Emb2Engine {
             video,
             audio,
             prompt_prefix: prompt_prefix.to_string(),
-            max_tokens: if has_media {
-                None
-            } else {
-                Some(self.max_tokens)
-            },
+            max_tokens: if has_media { None } else { Some(max_tokens) },
             image_soft_tokens: self.image_soft_tokens,
             video_soft_tokens: self.video_soft_tokens,
             video_fps: self.video_fps,

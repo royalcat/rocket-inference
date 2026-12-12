@@ -18,8 +18,13 @@
 # architectures: `serve` picks the NPU on aarch64 builds that have it (pass
 # `--no-npu` for the flex CPU path) and stays on flex elsewhere.
 
-FROM --platform=$BUILDPLATFORM rust:1.98-trixie AS build
-RUN apt-get update && apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+# inference-router's workspace requires rustc >= 1.99 (edition 2024).
+FROM --platform=$BUILDPLATFORM rust:1.100-trixie AS build
+# `git` fetches the pinned inference-router crates (the official image normally
+# ships it; installing it explicitly keeps the build independent of the tag).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
 WORKDIR /src
 

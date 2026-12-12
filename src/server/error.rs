@@ -1,9 +1,10 @@
-//! HTTP error plumbing shared by every endpoint.
+//! HTTP error plumbing shared by the native routes.
 //!
-//! Compute errors carry only a status and a message; the API flavor (OpenAI vs
-//! Ollama JSON shapes) is applied by the handler via [`OpenAiError`] /
-//! [`OllamaError`]. Panics inside a forward are contained and mapped to errors
-//! (hard NPU device failures still log + exit for a clean supervisor restart).
+//! Compute errors carry only a status and a message; the canonical
+//! `inference_api` adapter maps them with [`to_api`], and the native `/embed`
+//! route renders the OpenAI shape through [`ApiError`]'s `IntoResponse`.
+//! Panics inside a forward are contained and mapped to errors (hard NPU device
+//! failures still log + exit for a clean supervisor restart).
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,7 +14,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde_json::json;
 
 use crate::util::http::panic_message;
 
@@ -41,62 +42,41 @@ impl ApiError {
     }
 }
 
-/// OpenAI-style error body: `{"error": {"message", "type"}}`.
-pub struct OpenAiError(pub ApiError);
-
-impl From<ApiError> for OpenAiError {
-    fn from(error: ApiError) -> Self {
-        Self(error)
-    }
-}
-
-#[derive(Serialize)]
-struct OpenAiErrorBody {
-    error: OpenAiErrorDetail,
-}
-
-#[derive(Serialize)]
-struct OpenAiErrorDetail {
-    message: String,
-    r#type: &'static str,
-}
-
-impl IntoResponse for OpenAiError {
+impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let ApiError { status, message } = self.0;
-        let body = OpenAiErrorBody {
-            error: OpenAiErrorDetail {
-                message,
-                r#type: if status.is_server_error() {
-                    "server_error"
-                } else {
-                    "invalid_request_error"
-                },
-            },
+        let status = self.status;
+        let error_type = if status.is_server_error() {
+            "server_error"
+        } else {
+            "invalid_request_error"
         };
-        (status, Json(body)).into_response()
+        (
+            status,
+            Json(json!({"error": {"message": self.message, "type": error_type}})),
+        )
+            .into_response()
     }
 }
 
-/// Ollama-style error body: `{"error": "..."}`.
-pub struct OllamaError(pub ApiError);
-
-impl From<ApiError> for OllamaError {
-    fn from(error: ApiError) -> Self {
-        Self(error)
-    }
-}
-
-#[derive(Serialize)]
-struct OllamaErrorBody {
-    error: String,
-}
-
-impl IntoResponse for OllamaError {
-    fn into_response(self) -> Response {
-        let ApiError { status, message } = self.0;
-        (status, Json(OllamaErrorBody { error: message })).into_response()
-    }
+/// Map a local error onto the canonical API error, preserving the HTTP status
+/// (the crate's `ErrorKind` would otherwise pick its own default for 422/503).
+pub(crate) fn to_api(error: ApiError) -> inference_api::ApiError {
+    use inference_api::ErrorKind;
+    let status = error.status.as_u16();
+    let kind = match status {
+        400 | 422 => ErrorKind::InvalidRequest,
+        401 => ErrorKind::Authentication,
+        403 => ErrorKind::PermissionDenied,
+        404 => ErrorKind::NotFound,
+        429 => ErrorKind::RateLimit,
+        499 => ErrorKind::Cancelled,
+        501 => ErrorKind::Unsupported,
+        502 => ErrorKind::Upstream,
+        503 => ErrorKind::Overloaded,
+        504 => ErrorKind::Timeout,
+        _ => ErrorKind::Internal,
+    };
+    inference_api::ApiError::new(kind, error.message).with_status(status)
 }
 
 /// Run a blocking compute closure on a worker thread, converting panics and
@@ -168,5 +148,19 @@ mod tests {
         let err = catch_compute::<()>(|| Err(ApiError::bad_request("bad input"))).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.message, "bad input");
+    }
+
+    #[test]
+    fn to_api_keeps_the_status() {
+        let error = to_api(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid questions",
+        ));
+        assert_eq!(error.status, 422);
+        assert_eq!(error.kind, inference_api::ErrorKind::InvalidRequest);
+
+        let error = to_api(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy"));
+        assert_eq!(error.status, 503);
+        assert_eq!(error.kind, inference_api::ErrorKind::Overloaded);
     }
 }

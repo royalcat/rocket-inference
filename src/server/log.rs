@@ -8,11 +8,11 @@
 use tracing::info;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use super::AppState;
+use super::Settings;
 use super::engine::{ClefPeaks, Completion};
 use crate::util::mem::rss_mib;
 
-/// Timings captured around one model call by [`AppState::compute`].
+/// Timings captured around one model call by [`super::ServerCtx::compute`].
 pub(crate) struct RequestTiming {
     /// Request arrival -> model lock acquired (queueing + worker scheduling).
     pub queue_s: f64,
@@ -33,7 +33,7 @@ fn round(v: f64, scale: f64) -> f64 {
 /// (both absent for text-only requests).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn embedding(
-    state: &AppState,
+    settings: &Settings,
     endpoint: &'static str,
     inputs: usize,
     tokens: usize,
@@ -77,7 +77,7 @@ pub(crate) fn embedding(
     let cache_write_mib = (cache_write_mib > 0.0).then(|| round(cache_write_mib, 10.0));
     info!(
         endpoint = %endpoint,
-        model = %state.settings.model_name,
+        model = %settings.model_name,
         inputs,
         tokens,
         queue_s = round(timing.queue_s, 1000.0),
@@ -96,7 +96,7 @@ pub(crate) fn embedding(
 /// OpenAI/Ollama chat endpoints: the prefill/decode split comes from the model's
 /// own timings; `compute_s` also covers rendering/tokenization/readback.
 pub(crate) fn chat(
-    state: &AppState,
+    settings: &Settings,
     endpoint: &'static str,
     completion: &Completion,
     timing: &RequestTiming,
@@ -138,7 +138,7 @@ pub(crate) fn chat(
         (completion.cache_write_mib > 0.0).then(|| round(completion.cache_write_mib, 10.0));
     info!(
         endpoint = %endpoint,
-        model = %state.settings.model_name,
+        model = %settings.model_name,
         prompt_tokens = completion.prompt_tokens,
         prefill_s = round(prefill_raw, 1000.0),
         prefill_tok_s,
@@ -163,7 +163,12 @@ fn as_i64(value: usize) -> i64 {
 /// `/v1/systemone`: one line per decision request. `questions` counts the
 /// questions that were answered (a per-question error still counts as a 200 but
 /// not as a prompt); `tokens` is `usage.input_tokens`, matching the same set.
-pub(crate) fn decision(state: &AppState, questions: usize, tokens: usize, timing: &RequestTiming) {
+pub(crate) fn decision(
+    settings: &Settings,
+    questions: usize,
+    tokens: usize,
+    timing: &RequestTiming,
+) {
     const ENDPOINT: &str = "/v1/systemone";
     let tok_s = round(tokens as f64 / timing.compute_s.max(1e-9), 10.0);
     let rss = rss_mib();
@@ -179,7 +184,7 @@ pub(crate) fn decision(state: &AppState, questions: usize, tokens: usize, timing
 
     info!(
         endpoint = %ENDPOINT,
-        model = %state.settings.model_name,
+        model = %settings.model_name,
         questions,
         tokens,
         queue_s = round(timing.queue_s, 1000.0),
@@ -196,7 +201,7 @@ pub(crate) fn decision(state: &AppState, questions: usize, tokens: usize, timing
 /// omitted when zero, like the cache fields.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clef_decision(
-    state: &AppState,
+    settings: &Settings,
     questions: usize,
     tokens: usize,
     queue_s: f64,
@@ -239,7 +244,7 @@ pub(crate) fn clef_decision(
     let npu_bo_mib = (peaks.npu_bo_mib > 0.0).then(|| round(peaks.npu_bo_mib, 10.0));
     info!(
         endpoint = %ENDPOINT,
-        model = %state.settings.model_name,
+        model = %settings.model_name,
         questions,
         tokens,
         queue_s = round(queue_s, 1000.0),
